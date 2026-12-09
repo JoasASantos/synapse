@@ -66,6 +66,11 @@ export interface ModelInfo {
   name: string;
   contextWindow?: number;
   maxOutput?: number;
+  /** Learned from use or a test: 'ok' = answered, 'unavailable' = this account/plan can't use it. */
+  status?: 'ok' | 'unavailable';
+  /** Why it is unavailable (the provider's message). */
+  note?: string;
+  checkedAt?: number;
 }
 
 export interface ProviderRecord {

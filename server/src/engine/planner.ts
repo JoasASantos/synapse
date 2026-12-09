@@ -24,7 +24,7 @@ function plannerSystem(userId: string, current: Graph | null, team: ModelRef[] =
     .filter(Boolean);
   const models = teamRows.length
     ? teamRows.join('\n')
-    : providers.flatMap((p) => p.models.slice(0, 40).map((m) => `${p.id}::${m.id}  (${p.name})`)).join('\n');
+    : providers.flatMap((p) => p.models.filter((m) => m.status !== 'unavailable').slice(0, 40).map((m) => `${p.id}::${m.id}  (${p.name})`)).join('\n');
   const teamRule = teamRows.length
     ? `- MODEL TEAM: the user picked the ${teamRows.length} models listed below as the team for this workflow. Set "model" on EVERY agent and worker, using only these. Cast each model where it is strongest, by what you know of it: the most capable model takes the hardest work (architecture, backend logic, building or integrating the final deliverable); fast models take research, copy, data and parallel workers. Use every model in the team at least once when there are enough agents, and make the agents' roles reflect the split.\n`
     : '';

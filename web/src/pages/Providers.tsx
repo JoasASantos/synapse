@@ -1,9 +1,9 @@
 import clsx from 'clsx';
 import { motion } from 'motion/react';
-import { Check, Copy, ExternalLink, KeyRound, LogIn, Plug, Plus, RefreshCw, Search, Trash2, Loader2, AlertTriangle, Terminal, CircleDashed } from 'lucide-react';
+import { Check, Copy, ExternalLink, KeyRound, LogIn, Plug, Plus, RefreshCw, Search, Trash2, Loader2, AlertTriangle, Terminal, CircleDashed, FlaskConical } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CircleCheck, CircleX, CircleHelp } from 'lucide-react';
-import { api } from '@/lib/api';
+import { api, streamNdjson } from '@/lib/api';
 import { useApp } from '@/lib/store';
 import type { CliStatus, ModelInfo, Preset, Provider } from '@/lib/types';
 import { PageHeader } from '@/components/Shell';
@@ -274,7 +274,31 @@ function ProviderCard({ p, open, onToggle, def, onDefault, onChange }: { p: Prov
   const [busy, setBusy] = useState(false);
   const [q, setQ] = useState('');
   const [manual, setManual] = useState('');
+  const [testing, setTesting] = useState<{ done: number; total: number; ok: number; unavailable: number; errors: number } | null>(null);
+  const [live, setLive] = useState<Record<string, { status: string; note: string }>>({});
   const models = p.models.filter((m) => !q || (m.id + m.name).toLowerCase().includes(q.toLowerCase()));
+  const counts = { ok: p.models.filter((m) => m.status === 'ok').length, unavailable: p.models.filter((m) => m.status === 'unavailable').length };
+  const testModels = async () => {
+    const total = p.models.filter((m) => m.id !== 'default').length;
+    setTesting({ done: 0, total, ok: 0, unavailable: 0, errors: 0 });
+    setLive({});
+    try {
+      await streamNdjson(`/providers/${p.id}/models/test`, {
+        method: 'POST',
+        body: {},
+        onLine: (o: any) => {
+          if (!o.model) return;
+          setLive((l) => ({ ...l, [o.model]: { status: o.status, note: o.note } }));
+          setTesting((t) => t && { ...t, done: t.done + 1, ok: t.ok + (o.status === 'ok' ? 1 : 0), unavailable: t.unavailable + (o.status === 'unavailable' ? 1 : 0), errors: t.errors + (o.status === 'error' ? 1 : 0) });
+        },
+      });
+      await onChange();
+    } catch (e: any) {
+      toast(e.message, 'error');
+    } finally {
+      setTesting((t) => t && { ...t, done: t.total });
+    }
+  };
   const isCli = p.protocol === 'cli';
   const refresh = async () => {
     setBusy(true);
@@ -309,7 +333,10 @@ function ProviderCard({ p, open, onToggle, def, onDefault, onChange }: { p: Prov
             )}
           </div>
         </div>
-        <span className="text-[12px] text-ink-300 tabular-nums">{p.models.length} models</span>
+        <span className="text-[12px] text-ink-300 tabular-nums">
+          {p.models.length - counts.unavailable} models
+          {counts.unavailable > 0 && <span className="text-ink-500" title="Models this account or plan can't use — hidden from pickers"> · {counts.unavailable} unavailable</span>}
+        </span>
         {!p.builtin && (
           <div className="flex" onClick={(e) => e.stopPropagation()}>
             <IconButton title="Refresh models" onClick={refresh}>
@@ -336,6 +363,11 @@ function ProviderCard({ p, open, onToggle, def, onDefault, onChange }: { p: Prov
               <input className="bg-transparent outline-none flex-1 py-2" placeholder="Filter models" value={q} onChange={(e) => setQ(e.target.value)} />
             </div>
             {!p.builtin && (
+              <Button onClick={testModels} disabled={!!testing && testing.done < testing.total} icon={<FlaskConical className="size-3.5" />}>
+                {testing && testing.done < testing.total ? `Testing ${testing.done}/${testing.total}…` : 'Test models'}
+              </Button>
+            )}
+            {!p.builtin && (
               <>
                 <input className="field !w-56 font-mono !text-[12px]" placeholder="Add model id manually" value={manual} onChange={(e) => setManual(e.target.value)} />
                 <Button
@@ -351,14 +383,29 @@ function ProviderCard({ p, open, onToggle, def, onDefault, onChange }: { p: Prov
               </>
             )}
           </div>
+          {testing && (
+            <div className="mb-3 rounded-lg border border-white/[0.06] bg-ink-800/60 px-3 py-2 text-[12px] text-ink-300 flex items-center gap-3">
+              <span>{testing.done < testing.total ? `Sending a one-line prompt to each model… ${testing.done}/${testing.total}` : `Tested ${testing.total} models`}</span>
+              <span className="text-ok">{testing.ok} work</span>
+              <span className="text-ink-400">{testing.unavailable} not on this plan (hidden)</span>
+              {testing.errors > 0 && <span className="text-warn">{testing.errors} failed for another reason (kept)</span>}
+            </div>
+          )}
           <div className="grid grid-cols-2 gap-1.5 max-h-[360px] overflow-auto">
             {models.map((m) => {
               const isDef = def?.providerId === p.id && def?.model === m.id;
+              const st = live[m.id]?.status || m.status;
+              const note = live[m.id]?.note || m.note;
               return (
-                <div key={m.id} className={clsx('group flex items-center gap-2.5 rounded-lg border px-3 py-2', isDef ? 'border-lav-400/40 bg-lav-400/[0.06]' : 'border-white/[0.05] bg-ink-800/50')}>
+                <div key={m.id} title={note || undefined} className={clsx('group flex items-center gap-2.5 rounded-lg border px-3 py-2', isDef ? 'border-lav-400/40 bg-lav-400/[0.06]' : 'border-white/[0.05] bg-ink-800/50', st === 'unavailable' && 'opacity-45')}>
                   <ProviderGlyph color={p.color} logo={modelLogo(m.id) || p.logo} className="!size-4" />
                   <div className="min-w-0 flex-1">
-                    <div className="text-[12.5px] text-ink-50 truncate">{m.name}</div>
+                    <div className="text-[12.5px] text-ink-50 truncate flex items-center gap-1.5">
+                      {st === 'ok' && <span className="size-1.5 rounded-full bg-ok shrink-0" title="Verified: answers for this account" />}
+                      {st === 'error' && <span className="size-1.5 rounded-full bg-warn shrink-0" title={note} />}
+                      <span className="truncate">{m.name}</span>
+                      {st === 'unavailable' && <span className="text-[10px] text-ink-400 shrink-0">not on this plan</span>}
+                    </div>
                     <div className="text-[10.5px] font-mono text-ink-400 truncate">
                       {m.id}
                       {m.contextWindow ? ` · ${Math.round(m.contextWindow / 1000)}k ctx` : ''}

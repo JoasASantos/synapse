@@ -207,12 +207,14 @@ export function ModelPicker({
   const providers = useApp((s) => s.providers);
   const [q, setQ] = useState('');
   const lbl = modelLabel(providers, providerId, model);
+  const [showAll, setShowAll] = useState(false);
+  const hiddenCount = providers.reduce((n, p) => n + p.models.filter((m) => m.status === 'unavailable').length, 0);
   const groups = useMemo(
     () =>
       providers
-        .map((p) => ({ p, models: p.models.filter((m) => !q || `${m.id} ${m.name} ${p.name}`.toLowerCase().includes(q.toLowerCase())) }))
+        .map((p) => ({ p, models: p.models.filter((m) => (showAll || m.status !== 'unavailable' || (p.id === providerId && m.id === model)) && (!q || `${m.id} ${m.name} ${p.name}`.toLowerCase().includes(q.toLowerCase()))) }))
         .filter((g) => g.models.length),
-    [providers, q],
+    [providers, q, showAll, providerId, model],
   );
   return (
     <Popover
@@ -266,13 +268,20 @@ export function ModelPicker({
                     }}
                   >
                     <ProviderGlyph color="#5b5b66" logo={modelLogo(m.id) || p.logo} className="!size-3.5 opacity-90" />
-                    <span className="truncate">{m.name}</span>
+                    <span className={clsx('truncate', m.status === 'unavailable' && 'opacity-50')}>{m.name}</span>
+                    {m.status === 'ok' && <span className="size-1.5 rounded-full bg-ok shrink-0" title="Verified for this account" />}
+                    {m.status === 'unavailable' && <span className="text-[10px] text-ink-500 shrink-0" title={m.note}>not on plan</span>}
                     {m.name !== m.id && <span className="ml-auto pl-2 font-mono text-[10px] text-ink-400 truncate max-w-[120px]">{m.id}</span>}
                   </PickRow>
                 ))}
               </div>
             ))}
             {!groups.length && <div className="px-3 py-6 text-center text-[12px] text-ink-400">No models. Connect a provider first.</div>}
+            {hiddenCount > 0 && (
+              <button onMouseDown={(e) => e.preventDefault()} onClick={() => setShowAll((v) => !v)} className="w-full mt-1 px-2.5 py-2 text-left text-[11.5px] text-ink-400 hover:text-ink-100 border-t border-white/[0.05]">
+                {showAll ? 'Hide' : 'Show'} {hiddenCount} model{hiddenCount === 1 ? '' : 's'} your plans can't use
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -287,12 +296,14 @@ export function TeamPicker({ value, onChange }: { value: { providerId: string; m
   const valid = value.filter((t) => providers.some((p) => p.id === t.providerId && p.models.some((m) => m.id === t.model)));
   const has = (pid: string, mid: string) => valid.some((t) => t.providerId === pid && t.model === mid);
   const toggle = (pid: string, mid: string) => onChange(has(pid, mid) ? valid.filter((t) => !(t.providerId === pid && t.model === mid)) : [...valid, { providerId: pid, model: mid }].slice(0, 8));
+  const [showAll, setShowAll] = useState(false);
+  const hiddenCount = providers.reduce((n, p) => n + p.models.filter((m) => m.status === 'unavailable').length, 0);
   const groups = useMemo(
     () =>
       providers
-        .map((p) => ({ p, models: p.models.filter((m) => m.id !== 'default' && (!q || `${m.id} ${m.name} ${p.name}`.toLowerCase().includes(q.toLowerCase()))) }))
+        .map((p) => ({ p, models: p.models.filter((m) => m.id !== 'default' && (showAll || m.status !== 'unavailable' || has(p.id, m.id)) && (!q || `${m.id} ${m.name} ${p.name}`.toLowerCase().includes(q.toLowerCase()))) }))
         .filter((g) => g.models.length),
-    [providers, q],
+    [providers, q, showAll, value],
   );
   const labels = valid.map((t) => {
     const p = providers.find((x) => x.id === t.providerId)!;
@@ -364,13 +375,20 @@ export function TeamPicker({ value, onChange }: { value: { providerId: string; m
                 {models.map((m) => (
                   <PickRow key={m.id} active={has(p.id, m.id)} onClick={() => toggle(p.id, m.id)}>
                     <ProviderGlyph color="#5b5b66" logo={modelLogo(m.id) || p.logo} className="!size-3.5 opacity-90" />
-                    <span className="truncate">{m.name}</span>
+                    <span className={clsx('truncate', m.status === 'unavailable' && 'opacity-50')}>{m.name}</span>
+                    {m.status === 'ok' && <span className="size-1.5 rounded-full bg-ok shrink-0" title="Verified for this account" />}
+                    {m.status === 'unavailable' && <span className="text-[10px] text-ink-500 shrink-0" title={m.note}>not on plan</span>}
                     {m.name !== m.id && <span className="ml-auto pl-2 font-mono text-[10px] text-ink-400 truncate max-w-[110px]">{m.id}</span>}
                   </PickRow>
                 ))}
               </div>
             ))}
             {!groups.length && <div className="px-3 py-6 text-center text-[12px] text-ink-400">No models. Connect a provider first.</div>}
+            {hiddenCount > 0 && (
+              <button onMouseDown={(e) => e.preventDefault()} onClick={() => setShowAll((v) => !v)} className="w-full mt-1 px-2.5 py-2 text-left text-[11.5px] text-ink-400 hover:text-ink-100 border-t border-white/[0.05]">
+                {showAll ? 'Hide' : 'Show'} {hiddenCount} model{hiddenCount === 1 ? '' : 's'} your plans can't use
+              </button>
+            )}
           </div>
         </div>
       )}

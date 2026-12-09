@@ -1,7 +1,7 @@
 import { skillsByName } from '../routes/library.ts';
 import { all, get, id as newId, now, parse, run as sqlRun } from '../db.ts';
 import { estimateTokens, streamChat } from '../providers/llm.ts';
-import { resolveModel, userSettings } from '../providers/registry.ts';
+import { markModel, MODEL_UNAVAILABLE, resolveModel, userSettings } from '../providers/registry.ts';
 import { cliSupportsNativeFiles, isCliKind } from '../providers/cli.ts';
 import { dockerStatus, formatSandboxResult, RUN_TOOL_DEF, runInSandbox } from './sandbox.ts';
 import { stringifyResult, toolByName } from '../tools/index.ts';
@@ -148,7 +148,7 @@ export function resumeInterruptedRuns() {
 }
 
 /** Errors that another attempt won't fix. */
-const PERMANENT = /not installed|not on PATH|not signed in|sign in with|unknown (cli )?provider|not supported|invalid api key|incorrect api key|unauthorized|\b40[13]\b|model .* (not found|does not exist)|is not enabled for this agent|balance is empty|billed from your balance/i;
+const PERMANENT = /balance is empty|insufficient (credits|balance|quota)|not supported when using|does not exist|no access to (the )?model|not installed|not on PATH|not signed in|sign in with|unknown (cli )?provider|not supported|invalid api key|incorrect api key|unauthorized|\b40[13]\b|model .* (not found|does not exist)|is not enabled for this agent|balance is empty|billed from your balance/i;
 
 async function execute(runId: string, lr: LiveRun, o: StartRunOptions, resumed = false) {
   const { graph } = o;
@@ -479,7 +479,9 @@ async function agentLoop(
     if (step > 0) ctx.emit({ type: 'node:delta', nodeId: n.id, workerId: opts.workerId, text: '\n\n' });
     const snapshot = ctx.project ? currentProject(ctx) : undefined;
     const cwd = snapshot ? syncWorkingCopy(ctx.runId, snapshot, slot) : undefined;
-    const res = await streamChat(provider, {
+    let res;
+    try {
+      res = await streamChat(provider, {
       model,
       system: opts.system,
       messages,
@@ -491,6 +493,13 @@ async function agentLoop(
       nativeFiles: native,
       onDelta: (text) => ctx.emit({ type: 'node:delta', nodeId: n.id, workerId: opts.workerId, text }),
     });
+    } catch (e: any) {
+      // Learn which models this account can't use, so pickers and the planner stop offering them.
+      const msg = String(e?.message || e);
+      if (MODEL_UNAVAILABLE.test(msg)) markModel(ctx.userId, provider.id, model, 'unavailable', msg);
+      throw e;
+    }
+    markModel(ctx.userId, provider.id, model, 'ok');
     ctx.emit({ type: 'node:usage', nodeId: n.id, workerId: opts.workerId, usage: res.usage });
     if (native && cwd && snapshot) {
       // Collect what the CLI changed in its working copy.

@@ -36,6 +36,8 @@ interface Driver {
   listModels?: (bin: string) => Promise<ModelInfo[]>;
   /** Extra environment for headless runs (e.g. to lock down the CLI's own tools). */
   env?: Record<string, string> | ((native: boolean) => Record<string, string>);
+  /** At most this many headless processes at once (OpenCode's local database can't take parallel writers). */
+  maxParallel?: number;
   /** Added to the system prompt: what the CLI's own tools may and may not do here. */
   note?: string | ((native: boolean) => string);
   auth?: (bin: string) => Promise<AuthState>;
@@ -162,6 +164,7 @@ const DRIVERS: Record<string, Driver> = {
   },
   'cli-opencode': {
     parser: 'opencode',
+    maxParallel: 1,
     build: (model, prompt) => ({ args: ['run', '--format', 'json', '--pure', ...(model ? ['-m', model] : []), prompt] }),
     // Read-only: no shell, no edits, nothing outside its folder. Synapse's own tools are bridged in instead.
     nativeFiles: true,
@@ -419,7 +422,27 @@ const IDLE_TIMEOUT = 180_000;
 // Once it has started streaming, a reasoning model can think quietly for a long time on a big task.
 const ACTIVE_IDLE_TIMEOUT = 900_000;
 
+// Per-CLI queues for drivers that can't run in parallel.
+const slots = new Map<string, { active: number; waiting: (() => void)[] }>();
+async function withSlot<T>(kind: string, max: number | undefined, fn: () => Promise<T>): Promise<T> {
+  if (!max) return fn();
+  const s = slots.get(kind) || { active: 0, waiting: [] };
+  slots.set(kind, s);
+  while (s.active >= max) await new Promise<void>((r) => s.waiting.push(r));
+  s.active++;
+  try {
+    return await fn();
+  } finally {
+    s.active--;
+    s.waiting.shift()?.();
+  }
+}
+
 export async function cliStream(p: ProviderRecord, o: StreamOptions): Promise<StreamResult> {
+  return withSlot(p.kind, DRIVERS[p.kind]?.maxParallel, () => cliStreamGuarded(p, o));
+}
+
+async function cliStreamGuarded(p: ProviderRecord, o: StreamOptions): Promise<StreamResult> {
   try {
     return await cliStreamOnce(p, o);
   } catch (e: any) {

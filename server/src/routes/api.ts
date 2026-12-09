@@ -11,12 +11,12 @@ import { dockerStatus } from '../engine/sandbox.ts';
 import { describeSchedule } from '../engine/schedule.ts';
 import { templates } from '../engine/templates.ts';
 import { DEMO_PRESET, PRESETS, presetOf } from '../providers/catalog.ts';
-import { listModels } from '../providers/llm.ts';
+import { listModels, streamChat } from '../providers/llm.ts';
 import { bumpSkillUse, invokedSkills, library, uploadsFor } from './library.ts';
 import { attachmentsBlock } from '../uploads.ts';
 import { bundleHtml, runFiles } from '../engine/reducer.ts';
 import { allCliStatus, cliLogin, cliStatus, isCliKind } from '../providers/cli.ts';
-import { getProvider, listProviders, userSettings } from '../providers/registry.ts';
+import { getProvider, listProviders, userSettings, mergeModelStatus, markModel, MODEL_UNAVAILABLE } from '../providers/registry.ts';
 import { encrypt, hashPassword, requireAuth, signToken, userIdOf, verifyPassword } from '../security.ts';
 import { toolCatalog } from '../tools/index.ts';
 import type { Graph } from '../types.ts';
@@ -230,7 +230,7 @@ async function detectCustom(b: { name: string; baseUrl?: string; apiKey?: string
 
 async function refreshModels(userId: string, pid: string) {
   const p = getProvider(userId, pid)!;
-  const models = await listModels(p);
+  const models = mergeModelStatus(p.models, await listModels(p));
   sqlRun('UPDATE providers SET models_json=? WHERE id=?', JSON.stringify(models), pid);
   return models;
 }
@@ -297,6 +297,43 @@ api.patch('/providers/:id', wrap(async (req, res) => {
   if (b.apiKey) sqlRun('UPDATE providers SET api_key_enc=? WHERE id=?', encrypt(b.apiKey), p.id);
   if (b.headers) sqlRun('UPDATE providers SET headers_json=? WHERE id=?', JSON.stringify(b.headers), p.id);
   res.json(providerOut(getProvider(uid, p.id)!));
+}));
+
+/**
+ * Try each model with a one-line prompt and record which ones this account can use. Streams one NDJSON
+ * line per model ({ model, status, note, ms }) so the UI can show progress; ends with { done: true }.
+ */
+api.post('/providers/:id/models/test', wrap(async (req, res) => {
+  const uid = userIdOf(req);
+  const p = getProvider(uid, String(req.params.id));
+  if (!p) return res.status(404).json({ error: 'Not found' });
+  const only = z.object({ models: z.array(z.string()).max(200).optional() }).parse(req.body ?? {}).models;
+  const targets = p.models.filter((m) => m.id !== 'default' && (!only || only.includes(m.id)));
+  res.setHeader('Content-Type', 'application/x-ndjson');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.flushHeaders();
+  const ctrl = new AbortController();
+  res.on('close', () => !res.writableEnded && ctrl.abort());
+  const queue = [...targets];
+  const worker = async () => {
+    for (let m = queue.shift(); m && !ctrl.signal.aborted; m = queue.shift()) {
+      const t0 = Date.now();
+      let status: 'ok' | 'unavailable' | 'error' = 'ok';
+      let note = '';
+      try {
+        await streamChat(p, { model: m.id, system: 'Reply with exactly: OK', messages: [{ role: 'user', content: 'OK?' }], maxTokens: 16, signal: AbortSignal.any([ctrl.signal, AbortSignal.timeout(90_000)]) });
+        markModel(uid, p.id, m.id, 'ok');
+      } catch (e: any) {
+        note = String(e?.message || e).slice(0, 300);
+        // Only a clear "your plan/account can't use this" hides a model; other failures may be passing.
+        status = MODEL_UNAVAILABLE.test(note) ? 'unavailable' : 'error';
+        if (status === 'unavailable') markModel(uid, p.id, m.id, 'unavailable', note);
+      }
+      res.write(JSON.stringify({ model: m.id, status, note, ms: Date.now() - t0 }) + '\n');
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(3, targets.length) }, worker));
+  res.end(JSON.stringify({ done: true, tested: targets.length }) + '\n');
 }));
 
 api.post('/providers/:id/refresh', wrap(async (req, res) => {

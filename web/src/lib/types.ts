@@ -38,6 +38,10 @@ export interface ModelInfo {
   name: string;
   contextWindow?: number;
   maxOutput?: number;
+  /** 'ok' = verified to answer for this account; 'unavailable' = the account/plan can't use it. */
+  status?: 'ok' | 'unavailable';
+  note?: string;
+  checkedAt?: number;
 }
 
 export interface Provider {
