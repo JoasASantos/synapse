@@ -3,11 +3,16 @@ import net from 'node:net';
 import tls from 'node:tls';
 import type { ToolDef } from '../types.ts';
 
+export interface ToolRunOpts {
+  /** Let tools reach loopback, private and link-local addresses (off by default). */
+  allowPrivate?: boolean;
+}
+
 export interface ToolImpl {
   def: ToolDef;
   category: 'web' | 'security' | 'data';
   label: string;
-  run: (args: Record<string, any>, signal?: AbortSignal) => Promise<unknown>;
+  run: (args: Record<string, any>, signal?: AbortSignal, opts?: ToolRunOpts) => Promise<unknown>;
 }
 
 const MAX_OUT = 12000;
@@ -36,6 +41,52 @@ function htmlToText(html: string): string {
 }
 
 const normHost = (h: string) => String(h || '').trim().replace(/^https?:\/\//, '').split('/')[0].split(':')[0];
+// ---------------------------------------------------------------- network guard
+// Agents read untrusted text (web pages, files), which can try to steer them at internal services
+// (SSRF). Unless the user allows it, tools only reach public addresses, checked again on every redirect.
+
+const v4ToInt = (ip: string) => ip.split('.').reduce((n, o) => (n << 8) + Number(o), 0) >>> 0;
+const V4_BLOCKED: [string, number][] = [
+  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16], ['172.16.0.0', 12],
+  ['192.0.0.0', 24], ['192.168.0.0', 16], ['198.18.0.0', 15], ['224.0.0.0', 4], ['240.0.0.0', 4],
+];
+export function isPrivateAddress(ip: string): boolean {
+  const addr = ip.replace(/^\[|\]$/g, '').toLowerCase();
+  const mapped = addr.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+  if (mapped) return isPrivateAddress(mapped[1]);
+  if (net.isIPv4(addr)) {
+    const n = v4ToInt(addr);
+    return V4_BLOCKED.some(([base, bits]) => (n >>> (32 - bits)) === (v4ToInt(base) >>> (32 - bits)));
+  }
+  if (net.isIPv6(addr)) return addr === '::' || addr === '::1' || /^f[cd]/.test(addr) || /^fe[89ab]/.test(addr) || addr.startsWith('ff');
+  return false;
+}
+
+/** Throw unless every address `host` resolves to is public (or private access is allowed). */
+export async function assertReachable(host: string, opts?: ToolRunOpts) {
+  if (opts?.allowPrivate) return;
+  const h = host.replace(/^\[|\]$/g, '');
+  if (!h) throw new Error('No host given');
+  if (/^localhost$|\.localhost$|\.local$|\.internal$/i.test(h)) throw new Error(`Blocked: ${h} is a local/internal name. Allow private networks in Settings to reach it.`);
+  const addrs = net.isIP(h) ? [h] : (await dns.lookup(h, { all: true })).map((a) => a.address);
+  const bad = addrs.find(isPrivateAddress);
+  if (bad) throw new Error(`Blocked: ${h} resolves to a private/internal address (${bad}). Allow private networks in Settings to reach it.`);
+}
+
+/** fetch() that re-checks the destination on every redirect hop. */
+async function guardedFetch(url: string, init: RequestInit, opts?: ToolRunOpts, follow = true): Promise<Response> {
+  let current = url;
+  for (let hop = 0; hop < 6; hop++) {
+    await assertReachable(new URL(current).hostname, opts);
+    const res = await fetch(current, { ...init, redirect: 'manual' });
+    const loc = res.headers.get('location');
+    if (!follow || res.status < 300 || res.status >= 400 || !loc) return res;
+    await res.body?.cancel();
+    current = new URL(loc, current).toString();
+  }
+  throw new Error('Too many redirects');
+}
+
 const normUrl = (u: string) => (/^https?:\/\//i.test(String(u).trim()) ? String(u).trim() : `https://${String(u).trim()}`);
 
 function timeoutSignal(ms: number, outer?: AbortSignal) {
@@ -106,8 +157,8 @@ export const TOOLS: ToolImpl[] = [
         required: ['url'],
       },
     },
-    async run(a, signal) {
-      const res = await fetch(normUrl(a.url), { headers: { 'user-agent': UA }, redirect: 'follow', signal: timeoutSignal(20000, signal) });
+    async run(a, signal, opts) {
+      const res = await guardedFetch(normUrl(a.url), { headers: { 'user-agent': UA }, signal: timeoutSignal(20000, signal) }, opts);
       const ct = res.headers.get('content-type') || '';
       const body = await res.text();
       const text = ct.includes('html') ? htmlToText(body) : body;
@@ -132,16 +183,20 @@ export const TOOLS: ToolImpl[] = [
         required: ['url'],
       },
     },
-    async run(a, signal) {
+    async run(a, signal, opts) {
       const method = String(a.method || 'GET').toUpperCase();
       const started = Date.now();
-      const res = await fetch(normUrl(a.url), {
-        method,
-        headers: { 'user-agent': UA, ...(a.headers && typeof a.headers === 'object' ? a.headers : {}) },
-        body: ['GET', 'HEAD'].includes(method) ? undefined : a.body,
-        redirect: 'manual',
-        signal: timeoutSignal(20000, signal),
-      });
+      const res = await guardedFetch(
+        normUrl(a.url),
+        {
+          method,
+          headers: { 'user-agent': UA, ...(a.headers && typeof a.headers === 'object' ? a.headers : {}) },
+          body: ['GET', 'HEAD'].includes(method) ? undefined : a.body,
+          signal: timeoutSignal(20000, signal),
+        },
+        opts,
+        false,
+      );
       const body = method === 'HEAD' ? '' : await res.text();
       return { status: res.status, durationMs: Date.now() - started, headers: Object.fromEntries(res.headers), body: body.slice(0, 6000) };
     },
@@ -187,8 +242,9 @@ export const TOOLS: ToolImpl[] = [
         required: ['host'],
       },
     },
-    async run(a) {
+    async run(a, _signal, opts) {
       const host = normHost(a.host);
+      await assertReachable(host, opts);
       const ports = parsePorts(a.ports);
       const results: { port: number; open: boolean; banner?: string }[] = [];
       const queue = [...ports];
@@ -215,8 +271,9 @@ export const TOOLS: ToolImpl[] = [
       description: 'Inspect the TLS handshake and certificate of host:port (protocol, cipher, issuer, validity, SANs).',
       parameters: { type: 'object', properties: { host: { type: 'string' }, port: { type: 'number' } }, required: ['host'] },
     },
-    run(a) {
+    async run(a, _signal, opts) {
       const host = normHost(a.host);
+      await assertReachable(host, opts);
       const port = Number(a.port) || 443;
       return new Promise((resolve, reject) => {
         const sock = tls.connect({ host, port, servername: host, rejectUnauthorized: false, timeout: 10000 }, () => {
@@ -255,8 +312,8 @@ export const TOOLS: ToolImpl[] = [
       description: 'Audit HTTP security headers of a URL and grade them (A–F), listing missing headers and cookie flags.',
       parameters: { type: 'object', properties: { url: { type: 'string' } }, required: ['url'] },
     },
-    async run(a, signal) {
-      const res = await fetch(normUrl(a.url), { headers: { 'user-agent': UA }, redirect: 'follow', signal: timeoutSignal(20000, signal) });
+    async run(a, signal, opts) {
+      const res = await guardedFetch(normUrl(a.url), { headers: { 'user-agent': UA }, signal: timeoutSignal(20000, signal) }, opts);
       await res.body?.cancel();
       const h = res.headers;
       let score = 0;

@@ -3,7 +3,7 @@ import { api } from '@/lib/api';
 import { useApp } from '@/lib/store';
 import type { User } from '@/lib/types';
 import { PageHeader } from '@/components/Shell';
-import { Button, ModelPicker, toast } from '@/components/ui';
+import { Button, ModelPicker, Toggle, toast } from '@/components/ui';
 
 function Section({ title, sub, children }: { title: string; sub?: string; children: ReactNode }) {
   return (
@@ -60,6 +60,15 @@ export function SettingsPage() {
             {sandbox === null ? 'Checking…' : sandbox.ok ? `Available · ${sandbox.detail}` : 'Not available — start Docker (Docker Desktop on macOS) to let agents run code.'}
           </div>
           {sandbox && !sandbox.ok && <div className="text-[11.5px] text-ink-500 font-mono">{sandbox.detail}</div>}
+        </Section>
+        <Section title="Agent network access" sub="Web pages and files can carry instructions aimed at agents. By default, tools only reach public internet addresses — never this machine, your private network or cloud metadata endpoints.">
+          <label className="flex items-start justify-between gap-4 cursor-pointer">
+            <span>
+              <span className="block text-[13px] text-ink-100">Allow private networks</span>
+              <span className="block text-[11.5px] text-ink-400 mt-0.5">Let tools reach localhost, 10.x / 172.16.x / 192.168.x and link-local addresses — for scanning your own internal systems. Keep off unless you need it.</span>
+            </span>
+            <Toggle checked={s.allowPrivateNetwork === true} onChange={(v) => save({ settings: { allowPrivateNetwork: v } }, v ? 'Agents can now reach private networks' : 'Private networks blocked')} />
+          </label>
         </Section>
         <Section title="Models" sub="Agents without an explicit model use the default. The planner designs workflows from chat.">
           <div>

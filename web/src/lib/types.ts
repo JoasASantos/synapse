@@ -24,7 +24,7 @@ export interface User {
   id: string;
   email: string;
   name: string;
-  settings: { defaultModel?: ModelRef; plannerModel?: ModelRef };
+  settings: { defaultModel?: ModelRef; plannerModel?: ModelRef; allowPrivateNetwork?: boolean };
   createdAt: number;
 }
 

@@ -34,6 +34,8 @@ export function listProviders(userId: string): ProviderRecord[] {
 export interface UserSettings {
   defaultModel?: ModelRef;
   plannerModel?: ModelRef;
+  /** Tools may reach loopback/private/link-local addresses (internal scans). Off by default. */
+  allowPrivateNetwork?: boolean;
 }
 
 export function userSettings(userId: string): UserSettings {
