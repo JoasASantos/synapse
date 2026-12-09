@@ -17,7 +17,22 @@ interface LiveRun {
   controller: AbortController;
   approvals: Map<string, (approved: boolean) => void>;
   userId: string;
+  /** Why the run was stopped by a limit (rather than cancelled by the user). */
+  stopReason?: string;
 }
+
+/** Per-user run limits (Settings → Run limits); 0 / unset = default. */
+export function runLimits(userId: string) {
+  const l = (userSettings(userId) as any).limits || {};
+  const num = (v: unknown, d: number) => (Number(v) > 0 ? Number(v) : d);
+  return {
+    /** Fresh tokens: input not served from cache + output. */
+    maxTokens: num(l.maxTokensPerRun, 2_000_000),
+    maxMinutes: num(l.maxMinutesPerRun, 45),
+    maxConcurrent: num(l.maxConcurrentRuns, 3),
+  };
+}
+const freshTokens = (u: { input: number; output: number; cached?: number }) => Math.max(0, u.input - (u.cached || 0)) + u.output;
 
 const live = new Map<string, LiveRun>();
 
@@ -139,8 +154,13 @@ async function execute(runId: string, lr: LiveRun, o: StartRunOptions, resumed =
   const { graph } = o;
   const signal = lr.controller.signal;
   let lastPersist = 0;
+  const limits = runLimits(o.userId);
   const emit = (e: RunEvent) => {
     applyEvent(lr.state, e);
+    if (e.type === 'node:usage' && !lr.stopReason && freshTokens(lr.state.usage) > limits.maxTokens) {
+      lr.stopReason = `Stopped: this run used more than its budget of ${limits.maxTokens.toLocaleString('en')} tokens (change it in Settings → Run limits)`;
+      lr.controller.abort();
+    }
     for (const fn of lr.listeners) {
       try {
         fn(e);
@@ -160,6 +180,17 @@ async function execute(runId: string, lr: LiveRun, o: StartRunOptions, resumed =
   const incoming = new Map<string, GraphEdge[]>();
   for (const n of graph.nodes) incoming.set(n.id, []);
   for (const e of graph.edges) if (nodes.has(e.source) && nodes.has(e.target)) incoming.get(e.target)!.push(e);
+
+  // At most N runs per user at once; others wait for a free slot.
+  const busy = () => [...live.entries()].filter(([id, r]) => id !== runId && r.userId === o.userId && ['running', 'waiting'].includes(r.state.status) && r.state.startedAt < lr.state.startedAt).length;
+  if (busy() >= limits.maxConcurrent) {
+    log(`Waiting for a free slot — ${limits.maxConcurrent} of your runs are already running`, 'warn');
+    while (busy() >= limits.maxConcurrent && !signal.aborted) await sleep(2000);
+  }
+  const deadline = setTimeout(() => {
+    lr.stopReason = `Stopped: this run reached its time limit of ${limits.maxMinutes} minutes (change it in Settings → Run limits)`;
+    lr.controller.abort();
+  }, limits.maxMinutes * 60_000);
 
   const settled = new Set<string>();
   if (resumed) {
@@ -240,8 +271,10 @@ async function execute(runId: string, lr: LiveRun, o: StartRunOptions, resumed =
     log(errors.length ? 'Run finished with errors' : 'Run completed', errors.length ? 'warn' : 'info');
   } catch (err: any) {
     await Promise.allSettled(running.values());
-    emit({ type: 'run:done', status: signal.aborted ? 'cancelled' : 'failed', ts: now(), error: String(err?.message || err) });
+    if (lr.stopReason) log(lr.stopReason, 'error');
+    emit({ type: 'run:done', status: lr.stopReason ? 'failed' : signal.aborted ? 'cancelled' : 'failed', ts: now(), error: lr.stopReason || String(err?.message || err) });
   } finally {
+    clearTimeout(deadline);
     if (o.base) dropWorkingCopy(runId);
     persist(runId, lr.state);
     try {

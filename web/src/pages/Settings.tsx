@@ -61,6 +61,34 @@ export function SettingsPage() {
           </div>
           {sandbox && !sandbox.ok && <div className="text-[11.5px] text-ink-500 font-mono">{sandbox.detail}</div>}
         </Section>
+        <Section title="Run limits" sub="Guard rails for every run, including scheduled ones. A run that goes over is stopped and marked failed, keeping what it finished. Tokens count fresh input plus output; input served from a prompt cache is not counted.">
+          <div className="grid grid-cols-3 gap-3">
+            {(
+              [
+                ['maxTokensPerRun', 'Tokens per run', 2000000, 10000],
+                ['maxMinutesPerRun', 'Minutes per run', 45, 1],
+                ['maxConcurrentRuns', 'Runs at once', 3, 1],
+              ] as const
+            ).map(([key, label, def, min]) => (
+              <div key={key}>
+                <label className="label">{label}</label>
+                <input
+                  className="field mt-1.5"
+                  type="number"
+                  min={min}
+                  defaultValue={(s as any).limits?.[key] ?? ''}
+                  placeholder={def.toLocaleString('en')}
+                  onBlur={(e) => {
+                    const v = e.target.value === '' ? undefined : Math.max(min, Number(e.target.value));
+                    if (v === ((s as any).limits?.[key] ?? undefined)) return;
+                    save({ settings: { limits: { ...((s as any).limits || {}), [key]: v } } }, `${label}: ${v ?? `default (${def.toLocaleString('en')})`}`);
+                  }}
+                />
+              </div>
+            ))}
+          </div>
+          <div className="text-[11.5px] text-ink-500">Leave a field empty for the default. Extra runs wait for a free slot instead of failing.</div>
+        </Section>
         <Section title="Agent network access" sub="Web pages and files can carry instructions aimed at agents. By default, tools only reach public internet addresses — never this machine, your private network or cloud metadata endpoints.">
           <label className="flex items-start justify-between gap-4 cursor-pointer">
             <span>
