@@ -183,6 +183,11 @@ The project already exists; its file tree is in your input. Read what you need w
 Make changes with the edit_file tool (replace an exact, unique excerpt; best for large files) or write_file (new files, or full rewrites of small ones). Changes made by earlier steps are already applied: read_file shows the current state. Editing files with any built-in tool of your own has no effect — only edit_file / write_file change the project. Do not paste code snippets as a substitute for edits: fenced blocks in your answer are ignored unless their info string names a file path, and a named block replaces that whole file.
 Finish with a short Markdown summary of what you changed (files and why). If your step only investigates or reviews, do not edit: report findings with file paths and line numbers, and say clearly whether the requested change is actually present.`;
 
+/** Patch rules for CLI agents that work on the files directly with their own tools. */
+export const NATIVE_PATCH_RULES = `# Patch mode: you are changing an existing project
+Your current folder is a working copy of the project (its file tree is in your input). Read, search and edit the files there directly with your own file tools, keeping the project's structure, style and conventions; changes made by earlier steps are already in it. Only edits to files in this folder count — they are collected when you finish. Do not paste whole files into your answer.
+Finish with a short Markdown summary of what you changed (files and why). If your step only investigates or reviews, do not edit: report findings with file paths and line numbers, and say clearly whether the requested change is actually present.`;
+
 // ---------------------------------------------------------------- a working copy for CLI agents
 
 const COPIES = path.join(DATA_DIR, 'cli-workspace', 'projects');
@@ -194,8 +199,8 @@ fs.rmSync(COPIES, { recursive: true, force: true });
  * tools finds the real code. Only the files an agent returns in its answer count; anything a CLI
  * writes into this copy is thrown away with it.
  */
-export function syncWorkingCopy(runId: string, files: Map<string, string>): string {
-  const root = path.join(COPIES, runId.replace(/[^\w-]/g, ''));
+export function syncWorkingCopy(runId: string, files: Map<string, string>, slot = 'shared'): string {
+  const root = path.join(COPIES, runId.replace(/[^\w-]/g, ''), slot.replace(/[^\w-]/g, '') || 'shared');
   fs.mkdirSync(root, { recursive: true });
   for (const [p, content] of files) {
     const target = path.resolve(root, p);
@@ -203,7 +208,38 @@ export function syncWorkingCopy(runId: string, files: Map<string, string>): stri
     fs.mkdirSync(path.dirname(target), { recursive: true });
     if (!fs.existsSync(target) || fs.readFileSync(target, 'utf8') !== content) fs.writeFileSync(target, content);
   }
+  // Files the project no longer has (reverted, deleted) must not linger in the copy.
+  for (const p of scanWorkingCopy(root).keys()) if (!files.has(p)) fs.rmSync(path.join(root, p), { force: true });
   return root;
+}
+
+const SKIP_DIRS = new Set(['.git', 'node_modules', '.claude', '.codex', '.opencode', '.gemini', '.cache', '__pycache__', '.venv', 'dist', '.next']);
+
+/** Text files in a working copy (what a CLI left there), relative path → content. */
+export function scanWorkingCopy(root: string): Map<string, string> {
+  const out = new Map<string, string>();
+  const walk = (dir: string, rel: string) => {
+    let entries: fs.Dirent[] = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      const r = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isDirectory()) {
+        if (!SKIP_DIRS.has(e.name)) walk(path.join(dir, e.name), r);
+      } else if (e.isFile()) {
+        const full = path.join(dir, e.name);
+        if (fs.statSync(full).size > 2_000_000) continue;
+        const buf = fs.readFileSync(full);
+        if (buf.includes(0)) continue; // binary
+        out.set(r, buf.toString('utf8'));
+      }
+    }
+  };
+  walk(root, '');
+  return out;
 }
 
 export function dropWorkingCopy(runId: string) {

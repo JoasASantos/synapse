@@ -2,10 +2,11 @@ import { skillsByName } from '../routes/library.ts';
 import { get, id as newId, now, run as sqlRun } from '../db.ts';
 import { estimateTokens, streamChat } from '../providers/llm.ts';
 import { resolveModel } from '../providers/registry.ts';
+import { cliSupportsNativeFiles, isCliKind } from '../providers/cli.ts';
 import { stringifyResult, toolByName } from '../tools/index.ts';
 import type { ChatMessage, Graph, GraphEdge, GraphNode, ModelRef, ToolDef } from '../types.ts';
 import { applyEvent, bundleHtml, extractHtml, initialRunState, runFiles, type RunEvent, type RunState } from './reducer.ts';
-import { applyEditTool, commitRun, dropWorkingCopy, EDIT_TOOL_DEFS, isEditTool, isProjectTool, rememberRun, PATCH_RULES, PROJECT_TOOL_DEFS, projectTree, runProjectTool, saveBaseFiles, syncWorkingCopy, type ProjectFile } from './project.ts';
+import { applyEditTool, commitRun, dropWorkingCopy, EDIT_TOOL_DEFS, isEditTool, isProjectTool, NATIVE_PATCH_RULES, scanWorkingCopy, rememberRun, PATCH_RULES, PROJECT_TOOL_DEFS, projectTree, runProjectTool, saveBaseFiles, syncWorkingCopy, type ProjectFile } from './project.ts';
 
 // ---------------------------------------------------------------- live run registry
 
@@ -346,12 +347,19 @@ async function agentLoop(
   opts: { system: string; user: string; ref: ModelRef; tools: string[]; workerId?: string; maxSteps?: number; temperature?: number },
 ): Promise<string> {
   const { provider, model } = resolveModel(ctx.userId, opts.ref, ctx.defaultModel);
-  const defs = [...toolDefs(opts.tools), ...(ctx.project ? [...PROJECT_TOOL_DEFS, ...EDIT_TOOL_DEFS] : [])];
+  // Patch runs on a CLI that can work on files itself: it reads and edits a working copy with its own
+  // confined tools in one process, instead of one CLI process per emulated tool call.
+  const native = !!ctx.project && isCliKind(provider.kind) && cliSupportsNativeFiles(provider.kind);
+  const defs = [...toolDefs(opts.tools), ...(ctx.project && !native ? [...PROJECT_TOOL_DEFS, ...EDIT_TOOL_DEFS] : [])];
+  if (native) opts = { ...opts, system: opts.system.replace(PATCH_RULES, NATIVE_PATCH_RULES) };
+  const slot = opts.workerId || n.id;
   const messages: ChatMessage[] = [{ role: 'user', content: opts.user }];
   const maxSteps = opts.maxSteps || 8;
   let finalText = '';
   for (let step = 0; step < maxSteps; step++) {
     if (step > 0) ctx.emit({ type: 'node:delta', nodeId: n.id, workerId: opts.workerId, text: '\n\n' });
+    const snapshot = ctx.project ? currentProject(ctx) : undefined;
+    const cwd = snapshot ? syncWorkingCopy(ctx.runId, snapshot, slot) : undefined;
     const res = await streamChat(provider, {
       model,
       system: opts.system,
@@ -360,10 +368,15 @@ async function agentLoop(
       temperature: opts.temperature,
       maxTokens: Number(n.data?.maxTokens) || undefined,
       signal: ctx.signal,
-      cwd: ctx.project ? syncWorkingCopy(ctx.runId, currentProject(ctx)) : undefined,
+      cwd,
+      nativeFiles: native,
       onDelta: (text) => ctx.emit({ type: 'node:delta', nodeId: n.id, workerId: opts.workerId, text }),
     });
     ctx.emit({ type: 'node:usage', nodeId: n.id, workerId: opts.workerId, usage: res.usage });
+    if (native && cwd && snapshot) {
+      // Collect what the CLI changed in its working copy.
+      for (const [p, content] of scanWorkingCopy(cwd)) if (snapshot.get(p) !== content) ctx.emit({ type: 'node:file', nodeId: n.id, path: p, content });
+    }
     finalText += (finalText && res.text ? '\n\n' : '') + res.text;
     if (!res.toolCalls.length) break;
 
@@ -410,7 +423,7 @@ async function runAgentNode(ctx: ExecCtx, n: GraphNode) {
     `# Task\n${instruction}`,
     `# Workflow input\n${ctx.input || '(none)'}`,
     ctx.memory ? `# Project memory (what earlier runs in this project decided and delivered)\n${ctx.memory}` : '',
-    ctx.project ? `# Existing project files (read them with read_file)\n${projectTree([...currentProject(ctx)].map(([path, content]) => ({ path, content })))}` : '',
+    ctx.project ? `# Existing project files (also in your working folder)\n${projectTree([...currentProject(ctx)].map(([path, content]) => ({ path, content })))}` : '',
     upstream ? `# Context from previous steps\n${upstream}` : '',
   ]
     .filter(Boolean)

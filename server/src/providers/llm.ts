@@ -15,6 +15,8 @@ export interface StreamOptions {
   onDelta?: (text: string) => void;
   /** CLI providers: folder to run the CLI in (patch runs put a copy of the project there). */
   cwd?: string;
+  /** CLI providers: let the CLI read and edit files in `cwd` with its own (confined) tools. */
+  nativeFiles?: boolean;
 }
 
 export interface StreamResult {

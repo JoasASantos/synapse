@@ -35,6 +35,8 @@ export interface Graph {
 export interface Usage {
   input: number;
   output: number;
+  /** Part of `input` read from the prompt cache. */
+  cached?: number;
 }
 
 export interface ToolCall {

@@ -52,7 +52,9 @@ export function RunHeader({ run, runId, title, extra }: { run: RunState; runId: 
       <StatusBadge status={run.status} />
       <span className="font-mono text-[11px] text-ink-300">{fmtDuration(dur)}</span>
       <span className="font-mono text-[11px] text-ink-300" title="Input / output tokens">
-        <span className="text-ink-500">in</span> {run.usage.input.toLocaleString()} <span className="text-ink-500 ml-1">out</span> {run.usage.output.toLocaleString()}
+        <span className="text-ink-500">in</span> {run.usage.input.toLocaleString()}
+        {!!run.usage.cached && <span className="text-ink-500" title="Input served from the provider's prompt cache, billed at a fraction of fresh input"> ({Math.round((run.usage.cached / Math.max(1, run.usage.input)) * 100)}% cached)</span>}
+        <span className="text-ink-500 ml-1">out</span> {run.usage.output.toLocaleString()}
       </span>
       <div className="ml-auto flex items-center gap-2">
         {extra}
@@ -319,8 +321,9 @@ function TokensTab({ run, graph }: { run: RunState; graph: Graph }) {
   const max = Math.max(1, ...rows.map((r) => r.st!.usage.input + r.st!.usage.output));
   return (
     <div className="p-5">
-      <div className="grid grid-cols-3 gap-3 mb-5">
+      <div className="grid grid-cols-4 gap-3 mb-5">
         <Stat label="Input tokens" value={run.usage.input.toLocaleString()} />
+        <Stat label="of which cached" value={run.usage.cached ? `${run.usage.cached.toLocaleString()} · ${Math.round((run.usage.cached / Math.max(1, run.usage.input)) * 100)}%` : '—'} />
         <Stat label="Output tokens" value={run.usage.output.toLocaleString()} />
         <Stat label="Total" value={(run.usage.input + run.usage.output).toLocaleString()} />
       </div>

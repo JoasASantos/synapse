@@ -9,6 +9,8 @@ export type RunStatus = 'running' | 'waiting' | 'completed' | 'failed' | 'cancel
 export interface TokenUsage {
   input: number;
   output: number;
+  /** Part of `input` served from the provider's prompt cache (much cheaper than fresh input). */
+  cached?: number;
 }
 
 export interface ToolTrace {
@@ -149,17 +151,21 @@ export function applyEvent(s: RunState, e: RunEvent): RunState {
     case 'node:usage': {
       const n = node(e.nodeId);
       const target = e.workerId ? n.workers[e.workerId]?.usage : n.usage;
+      const c = e.usage.cached || 0;
       if (target) {
         target.input += e.usage.input;
         target.output += e.usage.output;
+        if (c) target.cached = (target.cached || 0) + c;
       }
       if (e.workerId) {
         // node totals include workers
         n.usage.input += e.usage.input;
         n.usage.output += e.usage.output;
+        if (c) n.usage.cached = (n.usage.cached || 0) + c;
       }
       s.usage.input += e.usage.input;
       s.usage.output += e.usage.output;
+      if (c) s.usage.cached = (s.usage.cached || 0) + c;
       break;
     }
     case 'node:done': {

@@ -26,13 +26,18 @@ interface Driver {
   parser: Parser;
   /** System prompt is passed natively (otherwise it is folded into the prompt). */
   nativeSystem?: boolean;
-  build(model: string | undefined, prompt: string, system: string): Built;
+  build(model: string | undefined, prompt: string, system: string, native?: boolean): Built;
+  /**
+   * The CLI can read, search and edit files in its working folder with its own tools, confined to that
+   * folder (used for patch runs: one CLI process does the whole job instead of one per emulated tool call).
+   */
+  nativeFiles?: boolean;
   models: ModelInfo[];
   listModels?: (bin: string) => Promise<ModelInfo[]>;
   /** Extra environment for headless runs (e.g. to lock down the CLI's own tools). */
-  env?: Record<string, string>;
+  env?: Record<string, string> | ((native: boolean) => Record<string, string>);
   /** Added to the system prompt: what the CLI's own tools may and may not do here. */
-  note?: string;
+  note?: string | ((native: boolean) => string);
   auth?: (bin: string) => Promise<AuthState>;
   login?: string[];
   loginHint: string;
@@ -51,10 +56,13 @@ const DRIVERS: Record<string, Driver> = {
   'cli-claude': {
     parser: 'claude',
     nativeSystem: true,
-    build: (model, prompt, system) => ({
+    nativeFiles: true,
+    build: (model, prompt, system, native) => ({
       args: [
         '-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
-        '--tools', '', '--strict-mcp-config', '--setting-sources', '', '--no-session-persistence',
+        // Native: file tools only, confined to the working folder (--restricted removes Bash & co).
+        ...(native ? ['--restricted', '--tools', 'Read,Edit,Write,Glob,Grep', '--permission-mode', 'acceptEdits'] : ['--tools', '']),
+        '--strict-mcp-config', '--setting-sources', '', '--no-session-persistence',
         '--system-prompt', system || 'You are a helpful assistant.',
         ...(model ? ['--model', model] : []),
       ],
@@ -83,8 +91,16 @@ const DRIVERS: Record<string, Driver> = {
   },
   'cli-codex': {
     parser: 'codex',
-    build: (model, prompt) => ({
-      args: ['exec', '--json', '--skip-git-repo-check', '--sandbox', 'read-only', '--color', 'never', ...(model ? ['-m', model] : []), '-'],
+    nativeFiles: true,
+    build: (model, prompt, _system, native) => ({
+      args: [
+        'exec', '--json', '--skip-git-repo-check',
+        // Native: writes only inside the working folder (no /tmp exceptions), no network.
+        ...(native
+          ? ['--sandbox', 'workspace-write', '-c', 'sandbox_workspace_write.exclude_slash_tmp=true', '-c', 'sandbox_workspace_write.exclude_tmpdir_env_var=true', '-c', 'sandbox_workspace_write.network_access=false']
+          : ['--sandbox', 'read-only']),
+        '--color', 'never', ...(model ? ['-m', model] : []), '-',
+      ],
       stdin: prompt,
     }),
     models: [DEFAULT],
@@ -148,8 +164,12 @@ const DRIVERS: Record<string, Driver> = {
     parser: 'opencode',
     build: (model, prompt) => ({ args: ['run', '--format', 'json', '--pure', ...(model ? ['-m', model] : []), prompt] }),
     // Read-only: no shell, no edits, nothing outside its folder. Synapse's own tools are bridged in instead.
-    note: 'Your own shell, file-editing and web tools are switched off here: do not try them. You may read and search files in the current folder only, using relative paths.',
-    env: { OPENCODE_CONFIG_CONTENT: JSON.stringify({ permission: { bash: 'deny', edit: 'deny', webfetch: 'deny', external_directory: 'deny' } }) },
+    nativeFiles: true,
+    note: (native) =>
+      native
+        ? 'Your shell and web tools are switched off here: do not try them. Read, search and edit files in the current folder only, using relative paths.'
+        : 'Your own shell, file-editing and web tools are switched off here: do not try them. You may read and search files in the current folder only, using relative paths.',
+    env: (native) => ({ OPENCODE_CONFIG_CONTENT: JSON.stringify({ permission: { bash: 'deny', edit: native ? 'allow' : 'deny', webfetch: 'deny', external_directory: 'deny' } }) }),
     models: [DEFAULT],
     listModels: async (bin) => {
       const out = await run(bin, ['models'], 30_000);
@@ -424,14 +444,16 @@ async function cliStreamOnce(p: ProviderRecord, o: StreamOptions): Promise<Strea
   } else argv0 = resolveBin(p.baseUrl) || '';
   if (!argv0) throw new Error(`\`${p.baseUrl}\` is not installed or not on PATH${d.install ? `. Install: ${d.install}` : ''}`);
 
-  const system = [o.system, d.note || '', o.tools?.length ? toolProtocol(o.tools) : ''].filter(Boolean).join('\n\n');
+  const native = !!o.nativeFiles && !!d.nativeFiles;
+  const note = typeof d.note === 'function' ? d.note(native) : d.note || '';
+  const system = [o.system, note, o.tools?.length ? toolProtocol(o.tools) : ''].filter(Boolean).join('\n\n');
   const transcript = renderTranscript(o.messages);
   const prompt = d.nativeSystem || !system ? transcript : `<instructions>\n${system}\n</instructions>\n\n${transcript}`;
   const model = o.model && o.model !== 'default' ? o.model : undefined;
-  const built = d.build(model, prompt, system);
+  const built = d.build(model, prompt, system, native);
 
   const cwd = o.cwd && fs.existsSync(o.cwd) ? o.cwd : WORKDIR;
-  const child = spawn(argv0, [...extra, ...built.args], { cwd, env: { ...childEnv(cwd), ...d.env }, stdio: ['pipe', 'pipe', 'pipe'] });
+  const child = spawn(argv0, [...extra, ...built.args], { cwd, env: { ...childEnv(cwd), ...(typeof d.env === 'function' ? d.env(native) : d.env) }, stdio: ['pipe', 'pipe', 'pipe'] });
   let full = '';
   let shown = 0;
   let usage: Usage | null = null;
@@ -478,7 +500,7 @@ async function cliStreamOnce(p: ProviderRecord, o: StreamOptions): Promise<Strea
         if (j.type === 'stream_event' && j.event?.type === 'content_block_delta' && j.event.delta?.type === 'text_delta') push(j.event.delta.text);
         else if (j.type === 'result' || (j.duration_api_ms !== undefined && j.usage)) {
           const u = j.usage || {};
-          usage = { input: (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0), output: u.output_tokens || 0 };
+          usage = { input: (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0), output: u.output_tokens || 0, cached: u.cache_read_input_tokens || 0 };
           if (j.is_error) error = String(j.result || j.error || 'Claude Code returned an error');
           if (!full && typeof j.result === 'string') push(j.result);
         }
@@ -493,7 +515,7 @@ async function cliStreamOnce(p: ProviderRecord, o: StreamOptions): Promise<Strea
         break;
       case 'codex':
         if (j.type === 'item.completed' && j.item?.type === 'agent_message') push((full ? '\n\n' : '') + (j.item.text || ''));
-        else if (j.type === 'turn.completed' && j.usage) usage = { input: j.usage.input_tokens || 0, output: j.usage.output_tokens || 0 };
+        else if (j.type === 'turn.completed' && j.usage) usage = { input: j.usage.input_tokens || 0, output: j.usage.output_tokens || 0, cached: j.usage.cached_input_tokens || 0 };
         else if (j.type === 'turn.failed' || j.type === 'error') error = String(j.error?.message || j.message || 'Codex error');
         break;
       case 'cursor':
@@ -508,7 +530,7 @@ async function cliStreamOnce(p: ProviderRecord, o: StreamOptions): Promise<Strea
         if (j.type === 'text' && j.part?.text) push((full ? '\n' : '') + j.part.text);
         else if (j.type === 'step_finish' && j.part?.tokens) {
           const t = j.part.tokens;
-          usage = { input: (usage?.input || 0) + (t.input || 0) + (t.cache?.read || 0), output: (usage?.output || 0) + (t.output || 0) + (t.reasoning || 0) };
+          usage = { input: (usage?.input || 0) + (t.input || 0) + (t.cache?.read || 0), output: (usage?.output || 0) + (t.output || 0) + (t.reasoning || 0), cached: (usage?.cached || 0) + (t.cache?.read || 0) };
         } else if (j.type === 'error') error = String(j.error?.data?.message || j.error?.message || 'OpenCode error');
         break;
     }
@@ -561,3 +583,6 @@ async function cliStreamOnce(p: ProviderRecord, o: StreamOptions): Promise<Strea
 
 /** For unit tests. */
 export const __test = { parseToolCalls, visible };
+
+/** Whether this provider can work on files natively in a working folder (patch runs). */
+export const cliSupportsNativeFiles = (kind: string) => !!DRIVERS[kind]?.nativeFiles;
