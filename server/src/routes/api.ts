@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { all, get, id as newId, now, parse, run as sqlRun } from '../db.ts';
 import { cancelRun, decideApproval, getLiveRun, startRun, subscribe } from '../engine/executor.ts';
 import { layoutGraph, planWorkflow } from '../engine/planner.ts';
-import { applyWorkspaceChange, baseFilesOf, commitEdit, commitRun, rememberRun, ensureWorkspace, latestProject, memoryBlock, projectFiles, projectNotes, projectTree, sessionDigest, workspaceFiles, type FileChange } from '../engine/project.ts';
+import { applyWorkspaceChange, baseFilesOf, commitEdit, commitRun, consolidateMemory, rememberRun, ensureWorkspace, latestProject, memoryBlock, projectFiles, projectNotes, projectTree, sessionDigest, workspaceFiles, type FileChange } from '../engine/project.ts';
 import type { RunEvent } from '../engine/reducer.ts';
 import { fireWorkflow, nextRunOf, scheduleTrigger } from '../engine/scheduler.ts';
 import { dockerStatus } from '../engine/sandbox.ts';
@@ -772,17 +772,30 @@ api.post('/projects/:id/notes', wrap((req, res) => {
   const p = ownedProject(req);
   if (!p) return res.status(404).json({ error: 'Not found' });
   const b = NoteBody.parse(req.body);
-  sqlRun('INSERT INTO project_notes (id,project_id,session_id,run_id,title,content,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)', newId('pnt_'), p.id, null, null, b.title, b.content, now(), now());
+  sqlRun('INSERT INTO project_notes (id,project_id,session_id,run_id,title,content,kind,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)', newId('pnt_'), p.id, null, null, b.title, b.content, 'user', now(), now());
   res.json(projectNotes(p.id));
 }));
 api.patch('/projects/:id/notes/:nid', wrap((req, res) => {
   const p = ownedProject(req);
   if (!p) return res.status(404).json({ error: 'Not found' });
-  const b = NoteBody.partial().parse(req.body);
+  const b = NoteBody.partial().extend({ pinned: z.boolean().optional(), archived: z.boolean().optional() }).parse(req.body);
   const n = get('SELECT * FROM project_notes WHERE id=? AND project_id=?', req.params.nid, p.id);
   if (!n) return res.status(404).json({ error: 'Not found' });
-  sqlRun('UPDATE project_notes SET title=?, content=?, updated_at=? WHERE id=?', b.title ?? n.title, b.content ?? n.content, now(), n.id);
+  sqlRun(
+    'UPDATE project_notes SET title=?, content=?, pinned=?, archived=?, updated_at=? WHERE id=?',
+    b.title ?? n.title, b.content ?? n.content, b.pinned === undefined ? n.pinned : b.pinned ? 1 : 0, b.archived === undefined ? n.archived : b.archived ? 1 : 0, now(), n.id,
+  );
   res.json(projectNotes(p.id));
+}));
+api.post('/projects/:id/memory/consolidate', wrap(async (req, res) => {
+  const p = ownedProject(req);
+  if (!p) return res.status(404).json({ error: 'Not found' });
+  try {
+    const r = await consolidateMemory(p.id, userIdOf(req));
+    res.json({ archived: r.archived, notes: projectNotes(p.id) });
+  } catch (e: any) {
+    res.status(400).json({ error: String(e.message).slice(0, 300) });
+  }
 }));
 api.delete('/projects/:id/notes/:nid', wrap((req, res) => {
   const p = ownedProject(req);

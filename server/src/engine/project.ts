@@ -345,21 +345,26 @@ export interface ProjectNote {
   content: string;
   sessionId: string | null;
   runId: string | null;
+  /** 'run' = written after a run, 'user' = added by hand, 'brief' = the consolidated project brief. */
+  kind: 'run' | 'user' | 'brief';
+  pinned: boolean;
+  /** Superseded by the brief or found outdated: kept for reference, no longer given to agents. */
+  archived: boolean;
   createdAt: number;
   updatedAt: number;
 }
 
 export const projectNotes = (projectId: string, limit = 200): ProjectNote[] =>
-  all('SELECT * FROM project_notes WHERE project_id=? ORDER BY created_at DESC LIMIT ?', projectId, limit).map((n) => ({
-    id: n.id, title: n.title, content: n.content, sessionId: n.session_id, runId: n.run_id, createdAt: n.created_at, updatedAt: n.updated_at,
+  all('SELECT * FROM project_notes WHERE project_id=? ORDER BY (kind=\'brief\') DESC, pinned DESC, archived ASC, created_at DESC LIMIT ?', projectId, limit).map((n) => ({
+    id: n.id, title: n.title, content: n.content, sessionId: n.session_id, runId: n.run_id, kind: n.kind, pinned: !!n.pinned, archived: !!n.archived, createdAt: n.created_at, updatedAt: n.updated_at,
   }));
 
-/** Project memory as a prompt section, newest first, within a character budget. */
+/** Project memory as a prompt section — the brief, then pinned notes, then the newest notes — within a character budget. */
 export function memoryBlock(projectId: string, budget = 9000): string {
   const out: string[] = [];
   let used = 0;
-  for (const n of projectNotes(projectId, 60)) {
-    const block = `## ${n.title} (${new Date(n.createdAt).toISOString().slice(0, 10)})\n${n.content}`;
+  for (const n of projectNotes(projectId, 60).filter((x) => !x.archived)) {
+    const block = `## ${n.kind === 'brief' ? 'Project brief (consolidated, most reliable)' : n.title} (${new Date(n.updatedAt).toISOString().slice(0, 10)})\n${n.content}`;
     if (used + block.length > budget) break;
     out.push(block);
     used += block.length;
@@ -402,6 +407,56 @@ export async function rememberRun(runId: string, userId: string) {
     'INSERT INTO project_notes (id,project_id,session_id,run_id,title,content,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)',
     newId('pnt_'), r.project_id, r.session_id, runId, title, content, now(), now(),
   );
+  // Once run notes pile up, fold them into the brief so agents get one coherent, current picture.
+  const active = get(`SELECT COUNT(*) AS n FROM project_notes WHERE project_id=? AND kind='run' AND archived=0`, r.project_id)!.n;
+  if (active > 5) await consolidateMemory(r.project_id, userId).catch((e) => console.error('[memory] consolidate', e.message));
+}
+
+/**
+ * Rewrite the project's memory as one brief, checked against the actual code, and archive the notes
+ * it replaces or that turned out to be wrong. The newest two run notes stay active as recent context.
+ */
+export async function consolidateMemory(projectId: string, userId: string): Promise<{ archived: number; brief: string }> {
+  const notes = projectNotes(projectId, 200).filter((n) => !n.archived);
+  if (!notes.length) throw new Error('No memory to consolidate yet');
+  const files = workspaceFiles(projectId);
+  const peek = (p: string, n: number) => clip(files.find((f) => f.path.toLowerCase() === p)?.content || '', n);
+  const evidence = [
+    `File tree (${files.length} files):\n${projectTree(files, 200)}`,
+    peek('package.json', 1500) && `package.json:\n${peek('package.json', 1500)}`,
+    peek('readme.md', 2500) && `README.md:\n${peek('readme.md', 2500)}`,
+  ].filter(Boolean).join('\n\n');
+  const listed = notes.map((n) => `[${n.id}] (${n.kind}${n.pinned ? ', pinned' : ''}, ${new Date(n.updatedAt).toISOString().slice(0, 10)}) ${n.title}\n${n.content}`).join('\n\n');
+  const { provider, model } = resolveModel(userId);
+  const res = await streamChat(provider, {
+    model,
+    system:
+      'You maintain the memory of a software project that several chats and agents work on. Rewrite the notes into ONE accurate project brief for future agents, and flag notes that are wrong or superseded. Check every claim against the evidence about the actual code: when a note contradicts the code, the code wins (say so in the brief if it matters). Reply with ONLY JSON: {"brief": "markdown, ≤350 words, sections: Stack & structure · Conventions & contracts · Delivered · Open items", "outdated": ["note ids that are wrong or fully superseded"]}.',
+    messages: [{ role: 'user', content: `Evidence about the code:\n${evidence}\n\nCurrent notes (newest first):\n${clip(listed, 24000)}` }],
+  });
+  const j = JSON.parse(res.text.slice(res.text.indexOf('{'), res.text.lastIndexOf('}') + 1));
+  const brief = String(j.brief || '').trim();
+  if (!brief) throw new Error('The model returned no brief');
+  const existing = get(`SELECT id FROM project_notes WHERE project_id=? AND kind='brief'`, projectId);
+  if (existing) sqlRun('UPDATE project_notes SET content=?, archived=0, updated_at=? WHERE id=?', brief, now(), existing.id);
+  else
+    sqlRun(
+      'INSERT INTO project_notes (id,project_id,title,content,kind,pinned,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)',
+      newId('pnt_'), projectId, 'Project brief', brief, 'brief', 1, now(), now(),
+    );
+  const outdated = new Set<string>((Array.isArray(j.outdated) ? j.outdated : []).map(String));
+  const runNotes = notes.filter((n) => n.kind === 'run');
+  const keepRecent = new Set(runNotes.slice(0, 2).map((n) => n.id));
+  let archived = 0;
+  for (const n of notes) {
+    if (n.kind === 'brief' || n.pinned) continue;
+    // Run notes are folded into the brief (except the newest two); anything flagged wrong is archived too.
+    if (outdated.has(n.id) || (n.kind === 'run' && !keepRecent.has(n.id))) {
+      sqlRun('UPDATE project_notes SET archived=1, updated_at=? WHERE id=?', now(), n.id);
+      archived++;
+    }
+  }
+  return { archived, brief };
 }
 
 /** What another chat produced, for "@chat" references: its memory notes and its latest result. */

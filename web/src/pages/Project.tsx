@@ -1,6 +1,6 @@
 import clsx from 'clsx';
 import { motion } from 'motion/react';
-import { Brain, ChevronRight, Download, Folder, GitBranch, GitCommitHorizontal, MessageSquare, Pencil, Plus, Trash2, Undo2, UploadCloud } from 'lucide-react';
+import { Brain, ChevronRight, Download, Folder, GitBranch, GitCommitHorizontal, MessageSquare, Pencil, Plus, Sparkles, Trash2, Undo2, UploadCloud } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { languageOf } from '@shared/reducer.ts';
@@ -28,6 +28,9 @@ interface Note {
   content: string;
   sessionId: string | null;
   runId: string | null;
+  kind: 'run' | 'user' | 'brief';
+  pinned: boolean;
+  archived: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -102,7 +105,7 @@ export function ProjectPage() {
           <span><b className="text-ink-100 font-medium">{ov.sessions.length}</b> chats</span>
           <span><b className="text-ink-100 font-medium">{ov.stats.runs}</b> runs</span>
           <span><b className="text-ink-100 font-medium">{ov.stats.files}</b> files · {(ov.stats.bytes / 1024).toFixed(1)} KB</span>
-          <span><b className="text-ink-100 font-medium">{ov.notes.length}</b> memory notes</span>
+          <span><b className="text-ink-100 font-medium">{ov.notes.filter((n) => !n.archived).length}</b> memory notes</span>
           <span><b className="text-ink-100 font-medium">{fmtTokens(ov.stats.tokensIn + ov.stats.tokensOut)}</b> tokens</span>
         </div>
         <div className="flex gap-1 mt-4">
@@ -162,7 +165,7 @@ function OverviewTab({ ov, onTab, onNewChat }: { ov: Overview; onTab: (t: Tab) =
             <Heading icon={Brain} title="Memory" sub="What earlier runs decided and delivered — given to every planner and agent here." action={<LinkBtn onClick={() => onTab('memory')}>All notes</LinkBtn>} />
             {ov.notes.length ? (
               <div className="space-y-1.5">
-                {ov.notes.slice(0, 4).map((n) => (
+                {ov.notes.filter((n) => !n.archived).slice(0, 4).map((n) => (
                   <div key={n.id} className="rounded-xl border border-white/[0.06] bg-ink-850 px-3.5 py-2.5">
                     <div className="flex items-center gap-2">
                       <span className="text-[12.5px] text-ink-50 font-medium truncate">{n.title}</span>
@@ -338,27 +341,70 @@ function Timeline({ projectId, changes, onChanged }: { projectId: string; change
 
 function MemoryTab({ projectId, notes, onChange }: { projectId: string; notes: Note[]; onChange: (n: Note[]) => void }) {
   const [editing, setEditing] = useState<Note | 'new' | null>(null);
+  const [showArchived, setShowArchived] = useState(false);
+  const [busy, setBusy] = useState(false);
   const remove = async (n: Note) => onChange(await api.del<Note[]>(`/projects/${projectId}/notes/${n.id}`));
+  const patch = async (n: Note, body: Partial<Note>) => onChange(await api.patch<Note[]>(`/projects/${projectId}/notes/${n.id}`, body));
+  const consolidate = async () => {
+    setBusy(true);
+    try {
+      const r = await api.post<{ archived: number; notes: Note[] }>(`/projects/${projectId}/memory/consolidate`);
+      onChange(r.notes);
+      toast(`Brief updated · ${r.archived} note${r.archived === 1 ? '' : 's'} folded in or archived`, 'ok');
+    } catch (e: any) {
+      toast(e.message, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+  const archivedCount = notes.filter((n) => n.archived).length;
+  const shown = notes.filter((n) => showArchived || !n.archived);
   return (
     <div className="h-full overflow-auto">
       <div className="max-w-[880px] px-8 py-6">
-        <div className="flex items-center mb-4">
-          <div className="text-[12.5px] text-ink-400 max-w-[600px]">
-            After every run in this project, a short note records what was decided and delivered. Planners and agents in every chat of the project read these notes, newest first. Edit them to correct course, or add your own decisions.
+        <div className="flex items-start gap-3 mb-4">
+          <div className="text-[12.5px] text-ink-400 max-w-[560px]">
+            After every run a short note records what was decided and delivered. When they pile up they are folded into one <b className="text-ink-200 font-medium">project brief</b>, checked against the actual code. Agents in every chat read the brief, pinned notes and the newest notes; archived notes are kept for reference only.
           </div>
-          <Button className="ml-auto" icon={<Plus className="size-3.5" />} onClick={() => setEditing('new')}>
-            Add note
-          </Button>
+          <div className="ml-auto flex gap-2 shrink-0">
+            <Button loading={busy} onClick={consolidate} icon={<Sparkles className="size-3.5" />}>
+              Consolidate now
+            </Button>
+            <Button icon={<Plus className="size-3.5" />} onClick={() => setEditing('new')}>
+              Add note
+            </Button>
+          </div>
         </div>
-        {notes.length ? (
+        {shown.length ? (
           <div className="space-y-2.5">
-            {notes.map((n, i) => (
-              <motion.div key={n.id} initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: i * 0.02 }} className="group rounded-2xl border border-white/[0.06] bg-ink-850 p-4">
+            {shown.map((n, i) => (
+              <motion.div
+                key={n.id}
+                initial={{ opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ delay: i * 0.02 }}
+                className={clsx('group rounded-2xl border p-4', n.kind === 'brief' ? 'border-lav-400/30 bg-lav-400/[0.05]' : 'border-white/[0.06] bg-ink-850', n.archived && 'opacity-55')}
+              >
                 <div className="flex items-center gap-2">
                   <Brain className="size-3.5 text-lav-300" />
                   <span className="text-[13.5px] font-medium text-ink-50">{n.title}</span>
-                  <span className="text-[10.5px] text-ink-500">{n.runId ? 'from a run' : 'added by you'} · {timeAgo(n.createdAt)}</span>
+                  {n.kind === 'brief' && <span className="text-[10px] rounded bg-lav-400/15 text-lav-200 px-1.5 py-px">Brief</span>}
+                  {n.pinned && n.kind !== 'brief' && <span className="text-[10px] rounded bg-white/[0.07] text-ink-200 px-1.5 py-px">Pinned</span>}
+                  {n.archived && <span className="text-[10px] rounded bg-white/[0.05] text-ink-400 px-1.5 py-px">Archived</span>}
+                  <span className="text-[10.5px] text-ink-500">
+                    {n.kind === 'brief' ? 'consolidated' : n.runId ? 'from a run' : 'added by you'} · {timeAgo(n.updatedAt)}
+                  </span>
                   <div className="ml-auto flex gap-0.5 opacity-0 group-hover:opacity-100 transition">
+                    {n.kind !== 'brief' && (
+                      <button title={n.pinned ? 'Unpin' : 'Pin: always give this note to agents'} onClick={() => patch(n, { pinned: !n.pinned })} className="h-7 px-2 rounded-md text-[11px] text-ink-400 hover:text-ink-50 hover:bg-white/[0.06]">
+                        {n.pinned ? 'Unpin' : 'Pin'}
+                      </button>
+                    )}
+                    {n.kind !== 'brief' && (
+                      <button title={n.archived ? 'Give it to agents again' : 'Stop giving it to agents'} onClick={() => patch(n, { archived: !n.archived })} className="h-7 px-2 rounded-md text-[11px] text-ink-400 hover:text-ink-50 hover:bg-white/[0.06]">
+                        {n.archived ? 'Restore' : 'Archive'}
+                      </button>
+                    )}
                     <button onClick={() => setEditing(n)} className="size-7 grid place-items-center rounded-md text-ink-400 hover:text-ink-50 hover:bg-white/[0.06]">
                       <Pencil className="size-3.5" />
                     </button>
@@ -373,6 +419,11 @@ function MemoryTab({ projectId, notes, onChange }: { projectId: string; notes: N
           </div>
         ) : (
           <Empty text="No memory yet. It fills in as runs finish, or add a note yourself." />
+        )}
+        {archivedCount > 0 && (
+          <button onClick={() => setShowArchived((v) => !v)} className="mt-4 text-[12px] text-ink-400 hover:text-ink-100">
+            {showArchived ? 'Hide' : 'Show'} {archivedCount} archived note{archivedCount === 1 ? '' : 's'}
+          </button>
         )}
       </div>
       <NoteModal projectId={projectId} note={editing} onClose={() => setEditing(null)} onSaved={(n) => (onChange(n), setEditing(null))} />
