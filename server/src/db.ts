@@ -92,6 +92,11 @@ if (!cols('sessions').includes('project_id')) db.exec('ALTER TABLE sessions ADD 
 if (!cols('runs').includes('base_run_id')) db.exec('ALTER TABLE runs ADD COLUMN base_run_id TEXT');
 for (const [c, ddl] of [['kind', "TEXT NOT NULL DEFAULT 'run'"], ['pinned', 'INTEGER NOT NULL DEFAULT 0'], ['archived', 'INTEGER NOT NULL DEFAULT 0']] as const)
   if (!cols('project_notes').includes(c)) db.exec(`ALTER TABLE project_notes ADD COLUMN ${c} ${ddl}`);
+if (!cols('workflows').includes('kind')) {
+  db.exec("ALTER TABLE workflows ADD COLUMN kind TEXT NOT NULL DEFAULT 'workflow'");
+  // Workflows made by patch runs (they changed an existing project) are one-off patches.
+  db.exec("UPDATE workflows SET kind='patch' WHERE id IN (SELECT workflow_id FROM runs WHERE base_run_id IS NOT NULL AND workflow_id IS NOT NULL)");
+}
 if (!cols('users').includes('notify_json')) db.exec("ALTER TABLE users ADD COLUMN notify_json TEXT NOT NULL DEFAULT '[]'");
 if (!cols('projects').includes('git_json')) db.exec("ALTER TABLE projects ADD COLUMN git_json TEXT NOT NULL DEFAULT '{}'");
 if (!cols('runs').includes('options_json')) db.exec("ALTER TABLE runs ADD COLUMN options_json TEXT NOT NULL DEFAULT '{}'");

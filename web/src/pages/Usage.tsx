@@ -13,7 +13,8 @@ interface Stats {
   workflows: number;
   sessions: number;
   daily: { day: string; runs: number; tin: number; tout: number }[];
-  byModel: { model: string; provider?: string; input: number; output: number; calls: number }[];
+  byModel: { model: string; provider?: string; input: number; output: number; calls: number; cached?: number }[];
+  tokensCached?: number;
 }
 
 export function UsagePage() {
@@ -42,7 +43,11 @@ export function UsagePage() {
       <div className="max-w-[1100px] mx-auto px-8 py-9">
         <PageHeader title="Usage" sub="Tokens across runs and the chat planner, by day and by model." />
         <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 mb-6">
-          <Stat label="Input tokens" value={fmtTokens(s?.tokensIn)} sub={s ? s.tokensIn.toLocaleString() : ''} />
+          <Stat
+            label="Input tokens"
+            value={fmtTokens(s?.tokensIn)}
+            sub={s ? (s.tokensCached ? `${Math.round((s.tokensCached / Math.max(1, s.tokensIn)) * 100)}% from prompt cache (cheaper)` : s.tokensIn.toLocaleString()) : ''}
+          />
           <Stat label="Output tokens" value={fmtTokens(s?.tokensOut)} sub={s ? s.tokensOut.toLocaleString() : ''} />
           <Stat label="Runs" value={s?.runs ?? '—'} sub={s ? `${s.completed} ok · ${s.failed} failed` : ''} />
           <Stat label="Workflows" value={s?.workflows ?? '—'} />
@@ -89,6 +94,7 @@ export function UsagePage() {
                 <th className="font-medium px-5 py-2 w-[34%]" />
                 <th className="font-medium px-5 py-2 text-right">Calls</th>
                 <th className="font-medium px-5 py-2 text-right">Input</th>
+                <th className="font-medium px-5 py-2 text-right" title="Share of input served from the provider's prompt cache">Cached</th>
                 <th className="font-medium px-5 py-2 text-right">Output</th>
               </tr>
             </thead>
@@ -107,12 +113,13 @@ export function UsagePage() {
                   </td>
                   <td className="px-5 text-right font-mono text-ink-300">{m.calls}</td>
                   <td className="px-5 text-right font-mono text-ink-200">{m.input.toLocaleString()}</td>
+                  <td className="px-5 text-right font-mono text-ink-400">{m.cached ? `${Math.round((m.cached / Math.max(1, m.input)) * 100)}%` : '—'}</td>
                   <td className="px-5 text-right font-mono text-ink-200">{m.output.toLocaleString()}</td>
                 </tr>
               ))}
               {s && !s.byModel.length && (
                 <tr>
-                  <td colSpan={5} className="px-5 py-8 text-center text-ink-400">No usage yet</td>
+                  <td colSpan={6} className="px-5 py-8 text-center text-ink-400">No usage yet</td>
                 </tr>
               )}
             </tbody>

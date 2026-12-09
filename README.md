@@ -100,7 +100,7 @@ npm install
 npm run dev          # API on :8787, web on http://localhost:5173
 ```
 
-Open http://localhost:5173. The first visitor creates the account. No API key is needed to explore: the built-in **Sandbox** provider simulates models (and still runs the real tools). Add real keys under **Providers**.
+Open http://localhost:5173. On the first start Synapse creates an admin account and prints its email and a random password in the server log — sign in with them and change the password in Settings (lost it? `npm run reset-password -w server -- admin@synapse.local`). No API key is needed to explore: the built-in **Sandbox** provider simulates models (and still runs the real tools). Add real keys under **Providers**.
 
 Production: `npm run build && npm start` (serves the built UI from the API on :8787).
 
@@ -111,7 +111,9 @@ Checks: `npm run typecheck` and `npm test` (Node's built-in test runner; no API 
 | `PORT` / `HOST` | `8787` / `127.0.0.1` | API bind address |
 | `SYNAPSE_DATA_DIR` | `./data` | SQLite DB + generated secret key |
 | `SYNAPSE_SECRET` | auto-generated file | Derives the API-key encryption and session-signing keys |
-| `SYNAPSE_DISABLE_SIGNUP` | off | `1` = only the first account may register |
+| `SYNAPSE_DISABLE_SIGNUP` | off | `1` = no self sign-up once an account exists |
+| `SYNAPSE_ADMIN_EMAIL` / `SYNAPSE_ADMIN_PASSWORD` | `admin@synapse.local` / random | First-run admin account (the password is printed in the log when generated) |
+| `SYNAPSE_PUBLIC_URL` | — | Base URL used in notification links |
 
 Requires Node ≥ 22.18 (uses built-in `node:sqlite` and TypeScript type stripping; developed on Node 26).
 
@@ -119,6 +121,13 @@ Requires Node ≥ 22.18 (uses built-in `node:sqlite` and TypeScript type strippi
 
 ```bash
 docker compose up -d --build      # → http://localhost:8787
+```
+
+Then get the admin credentials created on first start:
+
+```bash
+docker compose logs synapse | grep -A3 "admin account created"
+# lost them later?  docker compose exec synapse node server/src/admin.ts reset-password admin@synapse.local
 ```
 
 One container serves the API and the web app. Everything Synapse keeps — the SQLite database (users, workflows, runs, chats), each project's shared code and memory, uploads and the encryption key — lives in the **`synapse-data` volume**, so it survives restarts, rebuilds and upgrades. SQLite is embedded (a file in that volume), so there is no separate database container to run.

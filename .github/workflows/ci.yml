@@ -43,5 +43,6 @@ jobs:
           docker run -d --name synapse -p 8787:8787 synapse:ci
           for i in $(seq 1 30); do curl -s -o /dev/null http://127.0.0.1:8787/api/health && break; sleep 1; done
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/)" = "200"
+          docker logs synapse | grep -q "admin account created"
           docker exec synapse sh -c 'claude --version && codex --version && opencode --version && gemini --version'
           docker logs synapse | tail -5

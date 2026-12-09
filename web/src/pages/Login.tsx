@@ -66,6 +66,13 @@ export function LoginPage() {
           <Button type="submit" variant="primary" size="lg" className="w-full mt-6" loading={busy}>
             {mode === 'login' ? 'Sign in' : 'Create account'} <ArrowRight className="size-4" />
           </Button>
+          {mode === 'login' && (
+            <div className="text-[11.5px] text-ink-400 mt-4 text-center leading-snug">
+              First run? The admin email and password were printed in the server log
+              <br />
+              (<span className="font-mono">docker compose logs synapse</span> with Docker).
+            </div>
+          )}
           <div className="text-[13px] text-ink-300 mt-6 text-center">
             {mode === 'login' ? "Don't have an account? " : 'Already have an account? '}
             <button type="button" className="text-lav-300 hover:text-lav-200 font-medium" onClick={() => setMode(mode === 'login' ? 'register' : 'login')}>

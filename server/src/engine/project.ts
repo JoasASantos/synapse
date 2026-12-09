@@ -463,7 +463,7 @@ export async function consolidateMemory(projectId: string, userId: string): Prom
 export function sessionDigest(sessionId: string, budget = 6000): string {
   const s = get('SELECT title, project_id FROM sessions WHERE id=?', sessionId);
   if (!s) return '';
-  const notes = all('SELECT title, content FROM project_notes WHERE session_id=? ORDER BY created_at DESC LIMIT 5', sessionId)
+  const notes = all('SELECT title, content FROM project_notes WHERE session_id=? AND archived=0 ORDER BY created_at DESC LIMIT 5', sessionId)
     .map((n) => `- ${n.title}: ${n.content}`)
     .join('\n');
   const run = get(`SELECT state_json, workflow_name FROM runs WHERE session_id=? AND status IN ('completed','failed') ORDER BY started_at DESC LIMIT 1`, sessionId);

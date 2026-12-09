@@ -111,6 +111,13 @@ api.patch('/me', wrap((req, res) => {
   if (b.newPassword) {
     if (!b.currentPassword || !verifyPassword(b.currentPassword, u.password_hash)) return res.status(400).json({ error: 'Current password is incorrect' });
     sqlRun('UPDATE users SET password_hash=? WHERE id=?', hashPassword(b.newPassword), uid);
+    // The generated first-run password is gone once the user picks their own.
+    const st = parse<any>(u.settings_json, {});
+    if (st.passwordGenerated) {
+      delete st.passwordGenerated;
+      sqlRun('UPDATE users SET settings_json=? WHERE id=?', JSON.stringify(st), uid);
+      u.settings_json = JSON.stringify(st);
+    }
   }
   if (b.name) sqlRun('UPDATE users SET name=? WHERE id=?', b.name, uid);
   if (b.settings) sqlRun('UPDATE users SET settings_json=? WHERE id=?', JSON.stringify({ ...parse(u.settings_json, {}), ...b.settings }), uid);
@@ -134,26 +141,31 @@ api.get('/stats', (req, res) => {
   const since = now() - 14 * 86400000;
   const daily = all(`SELECT strftime('%Y-%m-%d', started_at/1000, 'unixepoch', 'localtime') AS day, COUNT(*) AS runs, SUM(tokens_in) AS tin, SUM(tokens_out) AS tout
     FROM runs WHERE user_id=? AND started_at>? GROUP BY day ORDER BY day`, uid, since);
-  const byModel: Record<string, { input: number; output: number; calls: number; provider?: string }> = {};
+  const byModel: Record<string, { input: number; output: number; calls: number; cached: number; provider?: string }> = {};
+  let cachedTotal = 0;
   for (const r of all('SELECT state_json FROM runs WHERE user_id=? ORDER BY started_at DESC LIMIT 300', uid)) {
     const st = parse<any>(r.state_json, {});
+    cachedTotal += st.usage?.cached || 0;
     for (const n of Object.values<any>(st.nodes || {})) {
       const add = (model: string | undefined, provider: string | undefined, u: any) => {
         if (!model || !u || !(u.input || u.output)) return;
         const k = model;
-        byModel[k] ||= { input: 0, output: 0, calls: 0, provider };
+        byModel[k] ||= { input: 0, output: 0, calls: 0, cached: 0, provider };
         byModel[k].input += u.input;
         byModel[k].output += u.output;
+        byModel[k].cached += u.cached || 0;
         byModel[k].calls++;
       };
       let wIn = 0;
       let wOut = 0;
+      let wCached = 0;
       for (const w of Object.values<any>(n.workers || {})) {
         add(w.model || n.model, w.provider || n.provider, w.usage);
         wIn += w.usage?.input || 0;
         wOut += w.usage?.output || 0;
+        wCached += w.usage?.cached || 0;
       }
-      add(n.model, n.provider, { input: (n.usage?.input || 0) - wIn, output: (n.usage?.output || 0) - wOut });
+      add(n.model, n.provider, { input: (n.usage?.input || 0) - wIn, output: (n.usage?.output || 0) - wOut, cached: (n.usage?.cached || 0) - wCached });
     }
   }
   res.json({
@@ -162,6 +174,8 @@ api.get('/stats', (req, res) => {
     failed: totals.failed || 0,
     tokensIn: totals.tin + plannerTotals.tin,
     tokensOut: totals.tout + plannerTotals.tout,
+    /** Input served from prompt caches (recent runs; recorded since cache tracking was added). */
+    tokensCached: cachedTotal,
     workflows: get('SELECT COUNT(*) AS c FROM workflows WHERE user_id=?', uid)!.c,
     sessions: get('SELECT COUNT(*) AS c FROM sessions WHERE user_id=?', uid)!.c,
     daily,
@@ -377,6 +391,7 @@ const workflowOut = (w: Record<string, any>, withGraph = true) => {
     id: w.id,
     name: w.name,
     description: w.description,
+    kind: w.kind || 'workflow',
     ...(withGraph ? { graph } : {}),
     stats: { nodes: graph.nodes.length, agents: graph.nodes.filter((n) => n.type === 'agent').length },
     preview: graph.nodes.map((n) => ({ type: n.type, x: n.position.x, y: n.position.y })),
@@ -939,7 +954,7 @@ api.post('/sessions/:id/messages', async (req, res) => {
     if (plan.workflow && patch) {
       // A patch is its own workflow: the session keeps the workflow that built the project.
       workflowId = newId('wf_');
-      sqlRun('INSERT INTO workflows (id,user_id,name,description,graph_json,webhook_token,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)', workflowId, uid, plan.workflow.name, plan.workflow.description, JSON.stringify(plan.workflow.graph), crypto.randomBytes(18).toString('base64url'), now(), now());
+      sqlRun("INSERT INTO workflows (id,user_id,name,description,graph_json,webhook_token,kind,created_at,updated_at) VALUES (?,?,?,?,?,?,'patch',?,?)", workflowId, uid, plan.workflow.name, plan.workflow.description, JSON.stringify(plan.workflow.graph), crypto.randomBytes(18).toString('base64url'), now(), now());
     } else if (plan.workflow) {
       if (workflowId && get('SELECT 1 AS ok FROM workflows WHERE id=?', workflowId)) {
         sqlRun('UPDATE workflows SET name=?, description=?, graph_json=?, updated_at=? WHERE id=?', plan.workflow.name, plan.workflow.description, JSON.stringify(plan.workflow.graph), now(), workflowId);

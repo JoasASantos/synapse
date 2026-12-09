@@ -1,3 +1,4 @@
+import clsx from 'clsx';
 import { AppWindow, CalendarClock, Copy, Globe, MoreHorizontal, PenLine, Plus, Radar, Shield, Trash2, Webhook, Workflow, Zap } from 'lucide-react';
 import { motion } from 'motion/react';
 import { useEffect, useState } from 'react';
@@ -19,6 +20,9 @@ export function WorkflowsPage() {
   const [name, setName] = useState('');
 
   const load = () => api.get<WorkflowSummary[]>('/workflows').then(setItems);
+  const [showPatches, setShowPatches] = useState(false);
+  const patches = (items || []).filter((w) => w.kind === 'patch').length;
+  const shown = (items || []).filter((w) => showPatches || w.kind !== 'patch');
   useEffect(() => {
     load();
     api.get<Template[]>('/templates').then(setTemplates);
@@ -69,7 +73,14 @@ export function WorkflowsPage() {
           })}
         </div>
 
-        <div className="label mb-3">Your workflows</div>
+        <div className="flex items-center mb-3">
+          <div className="label">Your workflows</div>
+          {patches > 0 && (
+            <button onClick={() => setShowPatches((v) => !v)} className={clsx('ml-auto h-7 px-2.5 rounded-md text-[11.5px] transition', showPatches ? 'bg-lav-400/15 text-lav-200' : 'text-ink-400 hover:text-ink-100 hover:bg-white/[0.05]')} title="One-off workflows that changed a project from a chat follow-up">
+              {showPatches ? 'Hide' : 'Show'} {patches} patch workflow{patches === 1 ? '' : 's'}
+            </button>
+          )}
+        </div>
         {items && !items.length ? (
           <div className="panel">
             <Empty icon={<Workflow className="size-5" />} title="No workflows yet" action={<Button variant="accent" onClick={() => setCreating(true)} icon={<Plus className="size-4" />}>Create workflow</Button>}>
@@ -78,7 +89,7 @@ export function WorkflowsPage() {
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-            {items?.map((w) => (
+            {shown.map((w) => (
               <WorkflowCard key={w.id} w={w} onOpen={() => nav(`/workflows/${w.id}`)} onChange={load} />
             ))}
           </div>

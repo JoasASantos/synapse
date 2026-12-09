@@ -74,7 +74,14 @@ export function Shell({ children }: { children: ReactNode }) {
           </div>
         </div>
       </aside>
-      <main className="flex-1 min-w-0 h-full overflow-hidden">{children}</main>
+      <main className="flex-1 min-w-0 h-full overflow-hidden flex flex-col">
+        {(user?.settings as any)?.passwordGenerated && (
+          <button onClick={() => nav('/settings')} className="shrink-0 w-full bg-warn/10 border-b border-warn/20 px-4 py-1.5 text-[12px] text-warn text-left hover:bg-warn/15">
+            You are signed in with the password generated at setup. Change it in Settings → Password.
+          </button>
+        )}
+        <div className="flex-1 min-h-0">{children}</div>
+      </main>
     </div>
   );
 }

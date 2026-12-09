@@ -93,6 +93,7 @@ export interface ToolInfo {
 }
 
 export interface WorkflowSummary {
+  kind?: 'workflow' | 'patch';
   id: string;
   name: string;
   description: string;

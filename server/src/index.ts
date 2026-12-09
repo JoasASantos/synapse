@@ -1,6 +1,7 @@
 import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
+import { ensureAdmin } from './bootstrap.ts';
 import { resumeInterruptedRuns } from './engine/executor.ts';
 import { startScheduler } from './engine/scheduler.ts';
 import { api } from './routes/api.ts';
@@ -24,6 +25,8 @@ if (fs.existsSync(dist)) {
   app.use(express.static(dist, { index: false, maxAge: '1h' }));
   app.get(/^(?!\/api).*/, (_req, res) => res.sendFile(path.join(dist, 'index.html')));
 }
+
+ensureAdmin();
 
 const port = Number(process.env.PORT) || 8787;
 const host = process.env.HOST || '127.0.0.1';
