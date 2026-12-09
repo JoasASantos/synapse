@@ -52,6 +52,7 @@ A project folder in the chat sidebar is more than a folder: all its chats share 
 - **References with `@`.** Type `@` in the chat box to pull another chat's memory and latest result into this one: *“implement the screens from @Architecture”*.
 - **Example** ([watch](docs/media/synapse-projects.mp4)): a second chat in the Tasko project asked for a light/dark theme toggle “following @Tasko — full-stack build”. The planner read the memory, saw that the first attempt had not delivered the toggle, and planned a patch of the shared `index.html`; the implementer made eight targeted `edit_file` changes to the 1,900-line file, and the memory gained a note of the decisions (the `tasko.theme.v1` key, a pre-paint script to avoid a flash, `[data-theme]` overrides).
 - **Edits, not rewrites.** Patch agents change files with `edit_file` (replace an exact excerpt) and `write_file`, so even very large files are changed surgically; unnamed code snippets in an answer never become files. Any change can be reverted from the timeline.
+- **Git.** Each project is a real git repository: every run, edit and revert becomes a commit. Push it to GitHub (or any HTTPS remote) on demand or automatically after every change — the token is stored encrypted and sent as a header, never in the URL — or import an existing repository and keep improving it from the chats.
 - **The Project page** (open it from the folder or the chat header) shows the chats, the memory, the shared code in the editor, a **timeline** of every change with a side-by-side diff, and a *Download .zip* of the whole project.
 
 ### Schedule work
@@ -171,6 +172,7 @@ server/src
   engine/schedule.ts    schedule maths shared with the web UI (next run, descriptions)
   engine/scheduler.ts   fires due schedules (checked every 30s) and posts runs to their chat
   engine/sandbox.ts     Docker sandbox for run_command
+  engine/gitsync.ts     per-project git repository: commits, push, import
   providers/llm.ts      streaming adapters: OpenAI-compatible, Anthropic (official SDK), Gemini
   providers/cli.ts      subscription CLIs: detection, sign-in, headless streaming, tool-call bridge
   providers/demo.ts     Sandbox simulator

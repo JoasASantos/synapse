@@ -90,6 +90,7 @@ CREATE INDEX IF NOT EXISTS idx_msgs_session ON messages(session_id, created_at);
 const cols = (t: string) => (db.prepare(`PRAGMA table_info(${t})`).all() as { name: string }[]).map((c) => c.name);
 if (!cols('sessions').includes('project_id')) db.exec('ALTER TABLE sessions ADD COLUMN project_id TEXT');
 if (!cols('runs').includes('base_run_id')) db.exec('ALTER TABLE runs ADD COLUMN base_run_id TEXT');
+if (!cols('projects').includes('git_json')) db.exec("ALTER TABLE projects ADD COLUMN git_json TEXT NOT NULL DEFAULT '{}'");
 if (!cols('runs').includes('options_json')) db.exec("ALTER TABLE runs ADD COLUMN options_json TEXT NOT NULL DEFAULT '{}'");
 if (!cols('runs').includes('resumes')) db.exec('ALTER TABLE runs ADD COLUMN resumes INTEGER NOT NULL DEFAULT 0');
 

@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { all, DATA_DIR, get, id as newId, now, parse, run as sqlRun } from '../db.ts';
 import { streamChat } from '../providers/llm.ts';
+import { recordCommit } from './gitsync.ts';
 import { resolveModel } from '../providers/registry.ts';
 import type { ToolDef } from '../types.ts';
 import { getLiveRun } from './executor.ts';
@@ -286,6 +287,9 @@ export function applyWorkspaceChange(
       newId('pch_'), projectId, o.sessionId ?? null, o.runId ?? null, o.source, o.summary, JSON.stringify(changes), now(),
     );
     sqlRun('UPDATE projects SET updated_at=? WHERE id=?', now(), projectId);
+    // The project's git repository gets the same change as a commit (and is pushed if set to).
+    const counts = ['A', 'C', 'D'].map((k) => changes.filter((c) => c.kind === k).length);
+    recordCommit(projectId, `${o.summary}\n\n${o.source === 'run' ? 'Run' : o.source === 'edit' ? 'Edit' : 'Import'}: +${counts[0]} ~${counts[1]} -${counts[2]} files${o.runId ? `\nSynapse-Run: ${o.runId}` : ''}`);
   }
   return changes;
 }

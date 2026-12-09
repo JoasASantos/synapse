@@ -1,6 +1,6 @@
 import clsx from 'clsx';
 import { motion } from 'motion/react';
-import { Brain, ChevronRight, Download, Folder, GitCommitHorizontal, MessageSquare, Pencil, Plus, Trash2, Undo2 } from 'lucide-react';
+import { Brain, ChevronRight, Download, Folder, GitBranch, GitCommitHorizontal, MessageSquare, Pencil, Plus, Trash2, Undo2, UploadCloud } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { languageOf } from '@shared/reducer.ts';
@@ -8,7 +8,7 @@ import { api, auth } from '@/lib/api';
 import { fmtTokens, timeAgo } from '@/lib/format';
 import type { Graph, Project, RunState, SessionSummary } from '@/lib/types';
 import { CodeTab, type MergedFile } from '@/components/code/CodeTab';
-import { Button, Markdown, Modal, toast } from '@/components/ui';
+import { Button, Markdown, Modal, Toggle, toast } from '@/components/ui';
 
 const CodeDiff = lazy(() => import('@/components/code/CodeEditor').then((m) => ({ default: m.CodeDiff })));
 
@@ -39,7 +39,7 @@ interface Overview {
   stats: { files: number; bytes: number; runs: number; tokensIn: number; tokensOut: number };
 }
 
-type Tab = 'overview' | 'code' | 'timeline' | 'memory';
+type Tab = 'overview' | 'code' | 'timeline' | 'memory' | 'git';
 const KIND = { A: 'text-ok', C: 'text-lav-300', D: 'text-bad' } as const;
 const SOURCE = { run: 'Run', edit: 'Edit', import: 'Imported' } as const;
 
@@ -72,6 +72,7 @@ export function ProjectPage() {
     { key: 'code', label: 'Code', count: ov.stats.files },
     { key: 'timeline', label: 'Timeline', count: ov.changes.length },
     { key: 'memory', label: 'Memory', count: ov.notes.length },
+    { key: 'git', label: 'Git' },
   ];
 
   return (
@@ -122,6 +123,7 @@ export function ProjectPage() {
         {tab === 'overview' && <OverviewTab ov={ov} onTab={setTab} onNewChat={newChat} />}
         {tab === 'code' && <ProjectCode projectId={p.id} onChanged={load} />}
         {tab === 'timeline' && <Timeline projectId={p.id} changes={ov.changes} onChanged={load} />}
+        {tab === 'git' && <GitTab projectId={p.id} onImported={load} />}
         {tab === 'memory' && <MemoryTab projectId={p.id} notes={ov.notes} onChange={(notes) => setOv({ ...ov, notes })} />}
       </div>
     </div>
@@ -413,3 +415,143 @@ function NoteModal({ projectId, note, onClose, onSaved }: { projectId: string; n
   );
 }
 
+
+// ---------------------------------------------------------------- git
+
+interface GitInfo {
+  remoteUrl: string;
+  branch: string;
+  autoPush: boolean;
+  hasToken: boolean;
+  lastPush: { at: number; ok: boolean; sha?: string; error?: string } | null;
+  commits: { sha: string; at: number; message: string; stat: string }[];
+}
+
+function GitTab({ projectId, onImported }: { projectId: string; onImported: () => void }) {
+  const [g, setG] = useState<GitInfo | null>(null);
+  const [url, setUrl] = useState('');
+  const [branch, setBranch] = useState('main');
+  const [token, setToken] = useState('');
+  const [pushing, setPushing] = useState(false);
+  const [imp, setImp] = useState({ url: '', branch: '', token: '' });
+  const [importing, setImporting] = useState(false);
+  const load = useCallback(
+    () =>
+      api.get<GitInfo>(`/projects/${projectId}/git`).then((x) => {
+        setG(x);
+        setUrl(x.remoteUrl);
+        setBranch(x.branch);
+      }),
+    [projectId],
+  );
+  useEffect(() => {
+    load();
+  }, [load]);
+  const save = async (extra: Record<string, unknown> = {}) => {
+    try {
+      await api.put(`/projects/${projectId}/git`, { remoteUrl: url, branch, ...(token ? { token } : {}), ...extra });
+      setToken('');
+      await load();
+      toast('Git settings saved', 'ok');
+    } catch (e: any) {
+      toast(e.message, 'error');
+    }
+  };
+  const push = async () => {
+    setPushing(true);
+    try {
+      const r = await api.post<{ sha: string }>(`/projects/${projectId}/git/push`);
+      toast(`Pushed ${r.sha} to ${branch}`, 'ok');
+    } catch (e: any) {
+      toast(e.message, 'error');
+    } finally {
+      setPushing(false);
+      load();
+    }
+  };
+  const doImport = async () => {
+    setImporting(true);
+    try {
+      const r = await api.post<{ imported: number; changed: number; skipped: number }>(`/projects/${projectId}/git/import`, imp);
+      toast(`Imported ${r.imported} files (${r.changed} new or changed${r.skipped ? `, ${r.skipped} binary/large skipped` : ''})`, 'ok');
+      setImp({ url: '', branch: '', token: '' });
+      onImported();
+      load();
+    } catch (e: any) {
+      toast(e.message, 'error');
+    } finally {
+      setImporting(false);
+    }
+  };
+  if (!g) return <div className="p-8 text-[13px] text-ink-400">Loading…</div>;
+  return (
+    <div className="h-full overflow-auto">
+      <div className="max-w-[1180px] px-8 py-6 grid grid-cols-[1fr_400px] gap-6">
+        <section>
+          <Heading icon={GitCommitHorizontal} title="History" sub="Every change to the project's code is a commit in its own git repository." />
+          {g.commits.length ? (
+            <div className="rounded-xl border border-white/[0.06] divide-y divide-white/[0.05] bg-ink-850">
+              {g.commits.map((c) => (
+                <div key={c.sha} className="flex items-center gap-3 px-3.5 py-2.5">
+                  <span className="font-mono text-[11px] text-lav-300 shrink-0">{c.sha}</span>
+                  <span className="text-[12.5px] text-ink-100 truncate flex-1">{c.message}</span>
+                  <span className="text-[10.5px] text-ink-500 font-mono shrink-0">{c.stat.replace(/ files? changed/, 'f').replace(/ insertions?\(\+\)/, '+').replace(/ deletions?\(-\)/, '−')}</span>
+                  <span className="text-[10.5px] text-ink-500 shrink-0 w-16 text-right">{timeAgo(c.at)}</span>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <Empty text="No commits yet — the first run that writes code creates one." />
+          )}
+        </section>
+        <section className="space-y-6">
+          <div>
+            <Heading icon={UploadCloud} title="Push to a remote" sub="GitHub, GitLab or any Git server over HTTPS." />
+            <div className="space-y-2.5 rounded-xl border border-white/[0.06] bg-ink-850 p-3.5">
+              <input className="field" placeholder="https://github.com/you/repo.git" value={url} onChange={(e) => setUrl(e.target.value)} />
+              <div className="grid grid-cols-[110px_1fr] gap-2">
+                <input className="field font-mono !text-[12px]" placeholder="main" value={branch} onChange={(e) => setBranch(e.target.value)} />
+                <input className="field" type="password" autoComplete="off" placeholder={g.hasToken ? 'Token saved — type to replace' : 'Access token (repo write)'} value={token} onChange={(e) => setToken(e.target.value)} />
+              </div>
+              <div className="text-[11px] text-ink-500 leading-snug">For GitHub, a fine-grained token with <span className="font-mono">Contents: read and write</span> on this one repository. It is stored encrypted and sent only to the remote.</div>
+              <label className="flex items-center justify-between text-[12.5px] text-ink-200">
+                Push automatically after every change
+                <Toggle checked={g.autoPush} onChange={(v) => save({ autoPush: v })} />
+              </label>
+              <div className="flex gap-2">
+                <Button onClick={() => save()}>Save</Button>
+                {g.hasToken && (
+                  <Button variant="ghost" onClick={() => save({ token: null })}>
+                    Remove token
+                  </Button>
+                )}
+                <Button variant="accent" className="ml-auto" loading={pushing} disabled={!g.remoteUrl} icon={<UploadCloud className="size-3.5" />} onClick={push}>
+                  Push now
+                </Button>
+              </div>
+              {g.lastPush && (
+                <div className={clsx('text-[11.5px] rounded-md px-2.5 py-1.5', g.lastPush.ok ? 'bg-ok/10 text-ok' : 'bg-bad/10 text-bad')}>
+                  {g.lastPush.ok ? `Pushed ${g.lastPush.sha} · ${timeAgo(g.lastPush.at)}` : `Last push failed ${timeAgo(g.lastPush.at)}: ${g.lastPush.error}`}
+                </div>
+              )}
+            </div>
+          </div>
+          <div>
+            <Heading icon={GitBranch} title="Import a repository" sub="Bring an existing codebase in, then improve it from any chat in this project." />
+            <div className="space-y-2.5 rounded-xl border border-white/[0.06] bg-ink-850 p-3.5">
+              <input className="field" placeholder="https://github.com/owner/repo.git" value={imp.url} onChange={(e) => setImp({ ...imp, url: e.target.value })} />
+              <div className="grid grid-cols-[110px_1fr] gap-2">
+                <input className="field font-mono !text-[12px]" placeholder="branch" value={imp.branch} onChange={(e) => setImp({ ...imp, branch: e.target.value })} />
+                <input className="field" type="password" autoComplete="off" placeholder="Token (private repos only)" value={imp.token} onChange={(e) => setImp({ ...imp, token: e.target.value })} />
+              </div>
+              <div className="text-[11px] text-ink-500">Text files only (binaries, files over 1 MB, node_modules, build output are skipped). Files with the same path are replaced; it shows up in the timeline and can be reverted.</div>
+              <Button loading={importing} disabled={!imp.url.trim()} onClick={doImport} icon={<GitBranch className="size-3.5" />}>
+                Import
+              </Button>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+}

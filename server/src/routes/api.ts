@@ -8,6 +8,7 @@ import { applyWorkspaceChange, baseFilesOf, commitEdit, commitRun, rememberRun, 
 import type { RunEvent } from '../engine/reducer.ts';
 import { fireWorkflow, nextRunOf, scheduleTrigger } from '../engine/scheduler.ts';
 import { dockerStatus } from '../engine/sandbox.ts';
+import { ensureProjectRepo, projectLog, publicGitSettings, pushProject, readRemoteRepo, updateGitSettings } from '../engine/gitsync.ts';
 import { describeSchedule } from '../engine/schedule.ts';
 import { templates } from '../engine/templates.ts';
 import { DEMO_PRESET, PRESETS, presetOf } from '../providers/catalog.ts';
@@ -730,6 +731,42 @@ api.get('/projects/:id/download', wrap(async (req, res) => {
   res.setHeader('Content-Disposition', `attachment; filename="${String(p.name).replace(/[^\w.-]+/g, '-').toLowerCase() || 'project'}.zip"`);
   res.type('application/zip').send(buf);
 }));
+// ---- git: the project's repository, remote and import
+api.get('/projects/:id/git', wrap(async (req, res) => {
+  const p = ownedProject(req);
+  if (!p) return res.status(404).json({ error: 'Not found' });
+  await ensureProjectRepo(p.id);
+  res.json({ ...publicGitSettings(p.id), commits: await projectLog(p.id) });
+}));
+api.put('/projects/:id/git', wrap((req, res) => {
+  const p = ownedProject(req);
+  if (!p) return res.status(404).json({ error: 'Not found' });
+  const b = z.object({ remoteUrl: z.string().max(500).optional(), branch: z.string().regex(/^[\w./-]{1,100}$/).optional(), autoPush: z.boolean().optional(), token: z.string().max(500).nullable().optional() }).parse(req.body);
+  res.json(updateGitSettings(p.id, b));
+}));
+api.post('/projects/:id/git/push', wrap(async (req, res) => {
+  const p = ownedProject(req);
+  if (!p) return res.status(404).json({ error: 'Not found' });
+  try {
+    res.json(await pushProject(p.id));
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+}));
+/** Bring an existing repository into the project (its files become the project's code). */
+api.post('/projects/:id/git/import', wrap(async (req, res) => {
+  const p = ownedProject(req);
+  if (!p) return res.status(404).json({ error: 'Not found' });
+  const b = z.object({ url: z.string().min(8).max(500), branch: z.string().max(100).optional(), token: z.string().max(500).optional() }).parse(req.body);
+  try {
+    const { files, skipped } = await readRemoteRepo(b.url, { branch: b.branch || undefined, token: b.token || undefined });
+    const changes = applyWorkspaceChange(p.id, { source: 'import', summary: `Imported ${b.url.replace(/^https:\/\//, '').replace(/\.git$/, '')}${b.branch ? `@${b.branch}` : ''}`, files: files.map((f) => ({ path: f.path, after: f.content })) });
+    res.json({ imported: files.length, changed: changes.length, skipped });
+  } catch (e: any) {
+    res.status(400).json({ error: String(e.message).slice(0, 500) });
+  }
+}));
+
 const NoteBody = z.object({ title: z.string().trim().min(1).max(120), content: z.string().trim().min(1).max(8000) });
 api.post('/projects/:id/notes', wrap((req, res) => {
   const p = ownedProject(req);
