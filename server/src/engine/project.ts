@@ -181,12 +181,12 @@ export function runProjectTool(files: Map<string, string>, name: string, args: R
 export const PATCH_RULES = `# Patch mode: you are changing an existing project
 The project already exists; its file tree is in your input. Read what you need with list_files, read_file and search_files before you change anything, and keep its structure, style and conventions.
 Make changes with the edit_file tool (replace an exact, unique excerpt; best for large files) or write_file (new files, or full rewrites of small ones). Changes made by earlier steps are already applied: read_file shows the current state. Editing files with any built-in tool of your own has no effect — only edit_file / write_file change the project. Do not paste code snippets as a substitute for edits: fenced blocks in your answer are ignored unless their info string names a file path, and a named block replaces that whole file.
-Finish with a short Markdown summary of what you changed (files and why). If your step only investigates or reviews, do not edit: report findings with file paths and line numbers, and say clearly whether the requested change is actually present.`;
+If the run_command tool is available, use it to install dependencies and run the project's tests or build after your changes, and fix what fails before you finish. Finish with a short Markdown summary of what you changed (files and why). If your step only investigates or reviews, do not edit: report findings with file paths and line numbers, and say clearly whether the requested change is actually present.`;
 
 /** Patch rules for CLI agents that work on the files directly with their own tools. */
 export const NATIVE_PATCH_RULES = `# Patch mode: you are changing an existing project
 Your current folder is a working copy of the project (its file tree is in your input). Read, search and edit the files there directly with your own file tools, keeping the project's structure, style and conventions; changes made by earlier steps are already in it. Only edits to files in this folder count — they are collected when you finish. Do not paste whole files into your answer.
-Finish with a short Markdown summary of what you changed (files and why). If your step only investigates or reviews, do not edit: report findings with file paths and line numbers, and say clearly whether the requested change is actually present.`;
+If the run_command tool is available, use it to install dependencies and run the project's tests or build after your changes, and fix what fails before you finish. Finish with a short Markdown summary of what you changed (files and why). If your step only investigates or reviews, do not edit: report findings with file paths and line numbers, and say clearly whether the requested change is actually present.`;
 
 // ---------------------------------------------------------------- a working copy for CLI agents
 

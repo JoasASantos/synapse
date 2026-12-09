@@ -1,0 +1,117 @@
+/**
+ * Running project code safely: commands execute in a throwaway Docker container that only sees the
+ * project's working copy (mounted at /work), with CPU, memory, process and time limits. Without
+ * Docker, agents get a clear error instead of running anything on the host.
+ */
+import { execFile, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { ToolDef } from '../types.ts';
+
+const IMAGES: Record<string, string> = {
+  node: 'node:22-bookworm-slim',
+  python: 'python:3.13-slim',
+  go: 'golang:1.24-bookworm',
+};
+const MAX_OUT = 14_000;
+
+let dockerCache: { ok: boolean; at: number; detail: string } | null = null;
+
+/** Is a Docker daemon reachable? (cached for a minute) */
+export function dockerStatus(): Promise<{ ok: boolean; detail: string }> {
+  if (dockerCache && Date.now() - dockerCache.at < 60_000) return Promise.resolve(dockerCache);
+  return new Promise((resolve) => {
+    execFile('docker', ['info', '--format', '{{.ServerVersion}}'], { timeout: 8000 }, (err, stdout, stderr) => {
+      const ok = !err && !!stdout.trim();
+      dockerCache = { ok, at: Date.now(), detail: ok ? `Docker ${stdout.trim()}` : (stderr || String(err?.message || 'docker not found')).split('\n')[0].slice(0, 200) };
+      resolve(dockerCache);
+    });
+  });
+}
+
+/** Pick a toolchain from the project's files. */
+export function detectRuntime(dir: string): keyof typeof IMAGES {
+  const has = (f: string) => fs.existsSync(path.join(dir, f));
+  if (has('package.json')) return 'node';
+  if (has('requirements.txt') || has('pyproject.toml') || has('setup.py')) return 'python';
+  if (has('go.mod')) return 'go';
+  return 'node';
+}
+
+export interface SandboxResult {
+  exitCode: number | null;
+  output: string;
+  timedOut: boolean;
+  durationMs: number;
+}
+
+/** Run one shell command in a container over `dir`. */
+export function runInSandbox(o: {
+  dir: string;
+  command: string;
+  runtime?: string;
+  timeoutMs?: number;
+  network?: boolean;
+  signal?: AbortSignal;
+}): Promise<SandboxResult> {
+  const runtime = o.runtime && IMAGES[o.runtime] ? o.runtime : detectRuntime(o.dir);
+  const image = IMAGES[runtime];
+  const timeout = Math.min(Math.max(o.timeoutMs || 180_000, 5_000), 900_000);
+  const name = `synapse-sbx-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  const args = [
+    'run', '--rm', '--name', name,
+    '--network', o.network === false ? 'none' : 'bridge',
+    '--cpus', '2', '--memory', '2g', '--pids-limit', '512',
+    '--security-opt', 'no-new-privileges', '--cap-drop', 'ALL',
+    '-e', 'CI=1', '-e', 'npm_config_update_notifier=false', '-e', 'npm_config_fund=false', '-e', 'npm_config_audit=false',
+    '-v', `${o.dir}:/work`, '-w', '/work',
+    image, 'sh', '-lc', o.command,
+  ];
+  const started = Date.now();
+  return new Promise((resolve) => {
+    const child = spawn('docker', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    const take = (c: Buffer) => {
+      out += c.toString('utf8');
+      if (out.length > MAX_OUT * 4) out = out.slice(-MAX_OUT * 2);
+    };
+    child.stdout.on('data', take);
+    child.stderr.on('data', take);
+    let timedOut = false;
+    const kill = () => execFile('docker', ['rm', '-f', name], () => {});
+    const timer = setTimeout(() => {
+      timedOut = true;
+      kill();
+    }, timeout);
+    const onAbort = () => kill();
+    o.signal?.addEventListener('abort', onAbort, { once: true });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      o.signal?.removeEventListener('abort', onAbort);
+      const text = out.length > MAX_OUT ? `…[${out.length - MAX_OUT} earlier characters cut]\n${out.slice(-MAX_OUT)}` : out;
+      resolve({ exitCode: timedOut ? null : code, output: text.trimEnd(), timedOut, durationMs: Date.now() - started });
+    });
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      resolve({ exitCode: null, output: `Could not start Docker: ${e.message}`, timedOut: false, durationMs: Date.now() - started });
+    });
+  });
+}
+
+export const RUN_TOOL_DEF: ToolDef = {
+  name: 'run_command',
+  description:
+    'Run a shell command on the project in an isolated container (Linux, the project mounted at /work; Node, Python or Go picked from the project, or set runtime). Use it to install dependencies, run the tests, a build, a linter or a script, and read the output to find and fix problems. Dependencies you install stay for later commands in this run. Nothing you create here changes the project — make changes with your file tools.',
+  parameters: {
+    type: 'object',
+    properties: {
+      command: { type: 'string', description: 'e.g. "npm install && npm test"' },
+      runtime: { type: 'string', enum: ['node', 'python', 'go'] },
+      timeout_seconds: { type: 'number', description: 'default 180, max 900' },
+    },
+    required: ['command'],
+  },
+};
+
+export const formatSandboxResult = (r: SandboxResult) =>
+  `${r.timedOut ? 'TIMED OUT' : `exit code ${r.exitCode}`} · ${(r.durationMs / 1000).toFixed(1)}s\n${r.output || '(no output)'}`;

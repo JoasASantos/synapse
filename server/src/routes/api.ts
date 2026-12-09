@@ -7,6 +7,7 @@ import { layoutGraph, planWorkflow } from '../engine/planner.ts';
 import { applyWorkspaceChange, baseFilesOf, commitEdit, commitRun, rememberRun, ensureWorkspace, latestProject, memoryBlock, projectFiles, projectNotes, projectTree, sessionDigest, workspaceFiles, type FileChange } from '../engine/project.ts';
 import type { RunEvent } from '../engine/reducer.ts';
 import { fireWorkflow, nextRunOf, scheduleTrigger } from '../engine/scheduler.ts';
+import { dockerStatus } from '../engine/sandbox.ts';
 import { describeSchedule } from '../engine/schedule.ts';
 import { templates } from '../engine/templates.ts';
 import { DEMO_PRESET, PRESETS, presetOf } from '../providers/catalog.ts';
@@ -184,6 +185,7 @@ const providerOut = (p: ReturnType<typeof listProviders>[number]) => ({
 
 // Bring-your-own-subscription CLIs: installed? signed in?
 api.get('/cli/status', wrap(async (_req, res) => res.json(await allCliStatus())));
+api.get('/sandbox/status', wrap(async (_req, res) => res.json(await dockerStatus())));
 api.get('/cli/:kind/status', wrap(async (req, res) => {
   const kind = String(req.params.kind);
   if (!isCliKind(kind)) return res.status(404).json({ error: 'Unknown CLI' });

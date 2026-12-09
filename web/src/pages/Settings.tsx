@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { api } from '@/lib/api';
 import { useApp } from '@/lib/store';
 import type { User } from '@/lib/types';
@@ -33,6 +33,10 @@ export function SettingsPage() {
     }
   };
   const s = user?.settings || {};
+  const [sandbox, setSandbox] = useState<{ ok: boolean; detail: string } | null>(null);
+  useEffect(() => {
+    api.get<{ ok: boolean; detail: string }>('/sandbox/status').then(setSandbox).catch(() => {});
+  }, []);
   return (
     <div className="h-full overflow-auto">
       <div className="max-w-[860px] mx-auto px-8 py-9 space-y-4">
@@ -49,6 +53,13 @@ export function SettingsPage() {
           <Button variant="primary" onClick={() => save({ name }, 'Profile saved')}>
             Save
           </Button>
+        </Section>
+        <Section title="Code execution" sub="In project chats, agents can install dependencies and run tests or builds in a throwaway Docker container (2 CPUs, 2 GB, time-limited) that only sees a copy of the project.">
+          <div className="flex items-center gap-2 text-[13px]">
+            <span className={`size-2 rounded-full ${sandbox?.ok ? 'bg-ok' : 'bg-warn'}`} />
+            {sandbox === null ? 'Checking…' : sandbox.ok ? `Available · ${sandbox.detail}` : 'Not available — start Docker (Docker Desktop on macOS) to let agents run code.'}
+          </div>
+          {sandbox && !sandbox.ok && <div className="text-[11.5px] text-ink-500 font-mono">{sandbox.detail}</div>}
         </Section>
         <Section title="Models" sub="Agents without an explicit model use the default. The planner designs workflows from chat.">
           <div>

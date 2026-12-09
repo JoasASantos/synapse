@@ -3,6 +3,7 @@ import { get, id as newId, now, run as sqlRun } from '../db.ts';
 import { estimateTokens, streamChat } from '../providers/llm.ts';
 import { resolveModel } from '../providers/registry.ts';
 import { cliSupportsNativeFiles, isCliKind } from '../providers/cli.ts';
+import { dockerStatus, formatSandboxResult, RUN_TOOL_DEF, runInSandbox } from './sandbox.ts';
 import { stringifyResult, toolByName } from '../tools/index.ts';
 import type { ChatMessage, Graph, GraphEdge, GraphNode, ModelRef, ToolDef } from '../types.ts';
 import { applyEvent, bundleHtml, extractHtml, initialRunState, runFiles, type RunEvent, type RunState } from './reducer.ts';
@@ -350,7 +351,9 @@ async function agentLoop(
   // Patch runs on a CLI that can work on files itself: it reads and edits a working copy with its own
   // confined tools in one process, instead of one CLI process per emulated tool call.
   const native = !!ctx.project && isCliKind(provider.kind) && cliSupportsNativeFiles(provider.kind);
-  const defs = [...toolDefs(opts.tools), ...(ctx.project && !native ? [...PROJECT_TOOL_DEFS, ...EDIT_TOOL_DEFS] : [])];
+  // Project runs can execute commands (tests, builds) in a sandbox container when Docker is available.
+  const canRun = !!ctx.project && (await dockerStatus()).ok;
+  const defs = [...toolDefs(opts.tools), ...(ctx.project && !native ? [...PROJECT_TOOL_DEFS, ...EDIT_TOOL_DEFS] : []), ...(canRun ? [RUN_TOOL_DEF] : [])];
   if (native) opts = { ...opts, system: opts.system.replace(PATCH_RULES, NATIVE_PATCH_RULES) };
   const slot = opts.workerId || n.id;
   const messages: ChatMessage[] = [{ role: 'user', content: opts.user }];
@@ -388,10 +391,17 @@ async function agentLoop(
         try {
           const projectTool = !!ctx.project && isProjectTool(call.name);
           const editTool = !!ctx.project && isEditTool(call.name);
-          if (!projectTool && !editTool && (!impl || !defs.some((d) => d.name === call.name))) throw new Error(`Tool ${call.name} is not enabled for this agent`);
+          const runTool = canRun && call.name === RUN_TOOL_DEF.name;
+          if (!projectTool && !editTool && !runTool && (!impl || !defs.some((d) => d.name === call.name))) throw new Error(`Tool ${call.name} is not enabled for this agent`);
           if ('__invalid_json' in call.args) throw new Error('Arguments were not valid JSON; re-issue the call.');
           let out: string;
-          if (editTool) {
+          if (runTool) {
+            // Its own copy of the project (dependencies installed there persist for the run; nothing flows back).
+            const dir = syncWorkingCopy(ctx.runId, currentProject(ctx), 'exec');
+            const r = await runInSandbox({ dir, command: String(call.args.command || ''), runtime: call.args.runtime, timeoutMs: (Number(call.args.timeout_seconds) || 180) * 1000, signal: ctx.signal });
+            ctx.log(`${label(n)} ran \`${String(call.args.command).slice(0, 80)}\` → ${r.timedOut ? 'timed out' : `exit ${r.exitCode}`}`, r.exitCode === 0 ? 'info' : 'warn', n.id);
+            out = formatSandboxResult(r);
+          } else if (editTool) {
             const r = applyEditTool(currentProject(ctx), call.name, call.args);
             ctx.emit({ type: 'node:file', nodeId: n.id, path: r.path, content: r.content });
             out = r.message;
