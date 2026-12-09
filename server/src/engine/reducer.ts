@@ -121,7 +121,13 @@ export function applyEvent(s: RunState, e: RunEvent): RunState {
       if (e.workerId) {
         const w = n.workers[e.workerId];
         if (w) w.text = '';
-      } else n.text = '';
+      } else {
+        // A fresh attempt at the whole step: forget what the failed one produced.
+        n.text = '';
+        n.files = undefined;
+        n.workers = {};
+        n.error = undefined;
+      }
       break;
     }
     case 'node:tool':

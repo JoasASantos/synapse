@@ -1,6 +1,7 @@
 import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
+import { resumeInterruptedRuns } from './engine/executor.ts';
 import { startScheduler } from './engine/scheduler.ts';
 import { api } from './routes/api.ts';
 
@@ -29,4 +30,5 @@ const host = process.env.HOST || '127.0.0.1';
 app.listen(port, host, () => {
   console.log(`⚡ Synapse API listening on http://${host}:${port}`);
   startScheduler();
+  resumeInterruptedRuns();
 });

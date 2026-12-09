@@ -33,10 +33,27 @@ async function emit(text: string, o: StreamOptions, speed = 1) {
   }
 }
 
+const failedOnce = new Set<string>();
+
 export async function demoStream(o: StreamOptions): Promise<StreamResult> {
   const sys = o.system || '';
   const lastUser = [...o.messages].reverse().find((m) => m.role === 'user')?.content || '';
   const firstUser = o.messages.find((m) => m.role === 'user')?.content || '';
+  // Simulated failures, for trying retries and "continue on error" without a real provider:
+  // "#fail" in the task always fails; "#fail-once" fails the first time each distinct task runs.
+  // Only the step's own task counts (not failures of earlier steps quoted in its context).
+  const task = (firstUser.match(/# Task\n([\s\S]*?)(?:\n# |$)/)?.[1] ?? firstUser).slice(0, 2000);
+  if (/#fail-once\b/.test(task)) {
+    const key = task.slice(0, 400);
+    if (!failedOnce.has(key)) {
+      failedOnce.add(key);
+      await new Promise((r) => setTimeout(r, 300));
+      throw new Error('Sandbox: simulated temporary failure (#fail-once)');
+    }
+  } else if (/#fail\b/.test(task)) {
+    await new Promise((r) => setTimeout(r, 300));
+    throw new Error('Sandbox: simulated failure (#fail)');
+  }
   const inputTokens = est(sys + o.messages.map((m) => m.content).join('\n'));
 
   let text: string;

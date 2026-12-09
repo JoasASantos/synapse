@@ -1,5 +1,5 @@
 import { skillsByName } from '../routes/library.ts';
-import { get, id as newId, now, run as sqlRun } from '../db.ts';
+import { all, get, id as newId, now, parse, run as sqlRun } from '../db.ts';
 import { estimateTokens, streamChat } from '../providers/llm.ts';
 import { resolveModel } from '../providers/registry.ts';
 import { cliSupportsNativeFiles, isCliKind } from '../providers/cli.ts';
@@ -7,7 +7,7 @@ import { dockerStatus, formatSandboxResult, RUN_TOOL_DEF, runInSandbox } from '.
 import { stringifyResult, toolByName } from '../tools/index.ts';
 import type { ChatMessage, Graph, GraphEdge, GraphNode, ModelRef, ToolDef } from '../types.ts';
 import { applyEvent, bundleHtml, extractHtml, initialRunState, runFiles, type RunEvent, type RunState } from './reducer.ts';
-import { applyEditTool, commitRun, dropWorkingCopy, EDIT_TOOL_DEFS, isEditTool, isProjectTool, NATIVE_PATCH_RULES, scanWorkingCopy, rememberRun, PATCH_RULES, PROJECT_TOOL_DEFS, projectTree, runProjectTool, saveBaseFiles, syncWorkingCopy, type ProjectFile } from './project.ts';
+import { applyEditTool, baseFilesOf, commitRun, dropWorkingCopy, EDIT_TOOL_DEFS, isEditTool, isProjectTool, NATIVE_PATCH_RULES, scanWorkingCopy, rememberRun, PATCH_RULES, PROJECT_TOOL_DEFS, projectTree, runProjectTool, saveBaseFiles, syncWorkingCopy, type ProjectFile } from './project.ts';
 
 // ---------------------------------------------------------------- live run registry
 
@@ -73,6 +73,8 @@ export function startRun(o: StartRunOptions): string {
     `INSERT INTO runs (id,user_id,workflow_id,session_id,workflow_name,trigger,status,input,graph_json,started_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
     runId, o.userId, o.workflowId ?? null, o.sessionId ?? null, o.workflowName, o.trigger, 'running', o.input, JSON.stringify(o.graph), now(),
   );
+  // What's needed to pick the run up again after a restart (graph, input and base files are stored too).
+  sqlRun('UPDATE runs SET options_json=? WHERE id=?', JSON.stringify({ defaultModel: o.defaultModel, memory: o.memory }), runId);
   if (o.base) {
     sqlRun('UPDATE runs SET base_run_id=? WHERE id=?', o.base.runId, runId);
     saveBaseFiles(runId, o.base.files);
@@ -93,7 +95,47 @@ function persist(runId: string, s: RunState) {
   );
 }
 
-async function execute(runId: string, lr: LiveRun, o: StartRunOptions) {
+/**
+ * After a server restart: continue every run that was in progress from where it stopped. Steps that had
+ * finished keep their results; steps that were mid-way start over.
+ */
+export function resumeInterruptedRuns() {
+  for (const r of all(`SELECT * FROM runs WHERE status IN ('running','waiting')`)) {
+    if (live.has(r.id)) continue;
+    try {
+      const state: RunState = parse<RunState | null>(r.state_json, null) || initialRunState(r.id);
+      for (const st of Object.values(state.nodes)) {
+        if (st.status !== 'done' && st.status !== 'skipped' && st.status !== 'error') {
+          st.status = 'queued';
+          st.text = '';
+          st.files = undefined;
+          st.workers = {};
+          st.startedAt = undefined;
+        }
+      }
+      state.status = 'running';
+      const opts = parse<any>(r.options_json, {});
+      const base = r.base_run_id ? { runId: r.base_run_id, files: baseFilesOf(r.id) } : undefined;
+      const o: StartRunOptions = {
+        userId: r.user_id, graph: parse<Graph>(r.graph_json, { nodes: [], edges: [] }), workflowId: r.workflow_id, workflowName: r.workflow_name,
+        sessionId: r.session_id, input: r.input, trigger: r.trigger, defaultModel: opts.defaultModel, memory: opts.memory, base: base?.files.length ? base : undefined,
+      };
+      const lr: LiveRun = { state, listeners: new Set(), controller: new AbortController(), approvals: new Map(), userId: r.user_id };
+      live.set(r.id, lr);
+      sqlRun('UPDATE runs SET resumes=resumes+1, status=? WHERE id=?', 'running', r.id);
+      console.log(`[run] resuming ${r.id} (${r.workflow_name})`);
+      execute(r.id, lr, o, true).catch((err) => console.error('[run]', r.id, err));
+    } catch (e) {
+      console.error('[run] could not resume', r.id, e);
+      sqlRun(`UPDATE runs SET status='failed', error='Interrupted by server restart', finished_at=? WHERE id=?`, now(), r.id);
+    }
+  }
+}
+
+/** Errors that another attempt won't fix. */
+const PERMANENT = /not installed|not on PATH|not signed in|sign in with|unknown (cli )?provider|not supported|invalid api key|incorrect api key|unauthorized|\b40[13]\b|model .* (not found|does not exist)|is not enabled for this agent|balance is empty|billed from your balance/i;
+
+async function execute(runId: string, lr: LiveRun, o: StartRunOptions, resumed = false) {
   const { graph } = o;
   const signal = lr.controller.signal;
   let lastPersist = 0;
@@ -106,7 +148,8 @@ async function execute(runId: string, lr: LiveRun, o: StartRunOptions) {
         /* listener gone */
       }
     }
-    if ((e.type === 'node:done' || e.type === 'node:error' || e.type === 'run:status') && Date.now() - lastPersist > 500) {
+    // Finished steps are always saved (a restart must not redo them); other progress at most twice a second.
+    if (e.type === 'node:done' || e.type === 'node:error' || ((e.type === 'run:status' || e.type === 'node:file') && Date.now() - lastPersist > 500)) {
       lastPersist = Date.now();
       persist(runId, lr.state);
     }
@@ -118,14 +161,21 @@ async function execute(runId: string, lr: LiveRun, o: StartRunOptions) {
   for (const n of graph.nodes) incoming.set(n.id, []);
   for (const e of graph.edges) if (nodes.has(e.source) && nodes.has(e.target)) incoming.get(e.target)!.push(e);
 
-  emit({ type: 'run:start', runId, input: o.input, ts: now(), nodeIds: graph.nodes.map((n) => n.id) });
-  log(`Run started (${o.trigger}) — ${graph.nodes.length} steps`);
-
   const settled = new Set<string>();
+  if (resumed) {
+    for (const [id, st] of Object.entries(lr.state.nodes)) if (st.status === 'done' || st.status === 'skipped' || st.status === 'error') settled.add(id);
+    emit({ type: 'run:status', status: 'running' });
+    log(`Resumed after a server restart — ${settled.size} of ${graph.nodes.length} steps were already finished`, 'warn');
+  } else {
+    emit({ type: 'run:start', runId, input: o.input, ts: now(), nodeIds: graph.nodes.map((n) => n.id) });
+    log(`Run started (${o.trigger}) — ${graph.nodes.length} steps`);
+  }
   const running = new Map<string, Promise<void>>();
 
   const edgeActive = (e: GraphEdge): boolean => {
     const src = lr.state.nodes[e.source];
+    // A failed step marked "continue on error" still lets the steps after it run (they see the failure).
+    if (src?.status === 'error' && nodes.get(e.source)?.data?.continueOnError) return true;
     if (src?.status !== 'done') return false;
     const handle = e.sourceHandle || 'out';
     const srcNode = nodes.get(e.source)!;
@@ -153,7 +203,7 @@ async function execute(runId: string, lr: LiveRun, o: StartRunOptions) {
           progressed = true;
           continue;
         }
-        const p = runNode(ctx, n)
+        const p = runWithRetry(ctx, n)
           .catch((err: any) => {
             const msg = signal.aborted ? 'Cancelled' : String(err?.message || err);
             emit({ type: 'node:error', nodeId: n.id, error: msg, ts: now() });
@@ -171,7 +221,10 @@ async function execute(runId: string, lr: LiveRun, o: StartRunOptions) {
     }
     for (const n of graph.nodes) if (!settled.has(n.id)) emit({ type: 'node:status', nodeId: n.id, status: 'skipped', ts: now() });
 
-    const errors = Object.entries(lr.state.nodes).filter(([, s]) => s.status === 'error');
+    // Failures of steps marked "continue on error" were tolerated: the run still delivered.
+    const failedSteps = Object.entries(lr.state.nodes).filter(([, s]) => s.status === 'error');
+    const errors = failedSteps.filter(([id]) => !nodes.get(id)?.data?.continueOnError);
+    if (failedSteps.length > errors.length) log(`${failedSteps.length - errors.length} step(s) failed but were set to continue on error`, 'warn');
     const { output, html } = finalOutput(ctx);
     emit({
       type: 'run:done',
@@ -254,7 +307,8 @@ function upstreamContext(ctx: ExecCtx, n: GraphNode): string {
       if (inner) parts.push(inner);
       continue;
     }
-    const out = ctx.lr.state.nodes[p.id]?.output;
+    const pst = ctx.lr.state.nodes[p.id];
+    const out = pst?.status === 'error' ? `(this step failed: ${pst.error || 'unknown error'} — work around what it would have produced)` : pst?.output;
     if (out) parts.push(`### ${label(p)}${p.data?.agentName && p.data.agentName !== label(p) ? ` (${p.data.agentName})` : ''}\n${out}`);
   }
   return [...new Set(parts)].join('\n\n');
@@ -267,6 +321,25 @@ function template(s: string, ctx: ExecCtx): string {
     const target = ctx.nodes.get(ref) || ctx.graph.nodes.find((x) => label(x) === ref);
     return target ? ctx.lr.state.nodes[target.id]?.output ?? '' : m;
   });
+}
+
+/** Agents get another attempt (or two) when a step fails for a reason that may not happen again. */
+async function runWithRetry(ctx: ExecCtx, n: GraphNode) {
+  const extra = n.type === 'agent' ? Math.min(3, Math.max(0, n.data?.retries === undefined || n.data?.retries === '' ? 2 : Number(n.data.retries) || 0)) : 0;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await runNode(ctx, n);
+    } catch (err: any) {
+      const msg = String(err?.message || err);
+      if (ctx.signal.aborted || attempt >= extra || PERMANENT.test(msg)) throw err;
+      const wait = [5_000, 20_000, 45_000][attempt];
+      ctx.log(`${label(n)} failed (${msg.slice(0, 160)}) — retrying in ${wait / 1000}s (attempt ${attempt + 2} of ${extra + 1})`, 'warn', n.id);
+      ctx.emit({ type: 'node:reset_text', nodeId: n.id });
+      ctx.emit({ type: 'node:status', nodeId: n.id, status: 'queued', ts: now() });
+      await sleep(wait);
+      if (ctx.signal.aborted) throw err;
+    }
+  }
 }
 
 async function runNode(ctx: ExecCtx, n: GraphNode) {

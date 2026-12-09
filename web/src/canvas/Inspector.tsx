@@ -240,6 +240,18 @@ export function Inspector({
                 </Field>
               </div>
               <div className="text-[11px] text-ink-400 mt-2">Temperature is ignored by models that don't support it.</div>
+              <div className="grid grid-cols-[1fr_auto] items-center gap-x-3 gap-y-2.5 mt-4 pt-3 border-t border-white/[0.05]">
+                <div>
+                  <div className="text-[12px] text-ink-200">Retries on failure</div>
+                  <div className="text-[11px] text-ink-400">Another attempt after 5s, then 20s, for errors that may not repeat.</div>
+                </div>
+                <input className="field !w-16" type="number" min={0} max={3} value={d.retries ?? ''} onChange={set('retries')} placeholder="2" />
+                <div>
+                  <div className="text-[12px] text-ink-200">Continue on error</div>
+                  <div className="text-[11px] text-ink-400">If this step still fails, the next steps run anyway and are told it failed.</div>
+                </div>
+                <Toggle checked={!!d.continueOnError} onChange={(v) => onChange({ continueOnError: v })} />
+              </div>
             </details>
           </>
         )}

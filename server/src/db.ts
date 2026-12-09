@@ -90,9 +90,12 @@ CREATE INDEX IF NOT EXISTS idx_msgs_session ON messages(session_id, created_at);
 const cols = (t: string) => (db.prepare(`PRAGMA table_info(${t})`).all() as { name: string }[]).map((c) => c.name);
 if (!cols('sessions').includes('project_id')) db.exec('ALTER TABLE sessions ADD COLUMN project_id TEXT');
 if (!cols('runs').includes('base_run_id')) db.exec('ALTER TABLE runs ADD COLUMN base_run_id TEXT');
+if (!cols('runs').includes('options_json')) db.exec("ALTER TABLE runs ADD COLUMN options_json TEXT NOT NULL DEFAULT '{}'");
+if (!cols('runs').includes('resumes')) db.exec('ALTER TABLE runs ADD COLUMN resumes INTEGER NOT NULL DEFAULT 0');
 
-// Runs interrupted by a restart can never resume.
-db.prepare(`UPDATE runs SET status='failed', error='Interrupted by server restart', finished_at=? WHERE status IN ('running','waiting')`).run(Date.now());
+// Runs interrupted by a restart are resumed at startup (see resumeInterruptedRuns) — unless they already
+// were twice, which suggests the run itself takes the server down.
+db.prepare(`UPDATE runs SET status='failed', error='Interrupted by server restart', finished_at=? WHERE status IN ('running','waiting') AND resumes >= 2`).run(Date.now());
 
 export const id = (prefix = '') => prefix + crypto.randomBytes(9).toString('base64url');
 export const now = () => Date.now();

@@ -146,6 +146,9 @@ Then connect them on the Providers page as usual. API-key providers need nothing
 - **Tokens everywhere**: input/output per worker, node, run, session, day and model (**Usage** page).
 - **Bring your own subscription**: drive the official CLIs you already pay for — Claude Code (`claude -p`), Codex (`codex exec`), Gemini CLI, Cursor Agent, GitHub Copilot CLI, OpenCode, Qwen Code, Grok CLI. The Providers page detects which are installed and signed in, can start the CLI's browser sign-in, and connects them in one click. Built-in CLI tools are disabled or read-only; Synapse's tools are bridged in through a `<tool_call>` text protocol, and token usage is read from each CLI's JSON stream.
 - **Any API provider** (35+ presets with logos): OpenAI, Anthropic, Gemini, xAI, OpenRouter, Azure OpenAI, Mistral, DeepSeek, Groq, Cerebras, Together, Fireworks, Perplexity, Cohere, Moonshot, Z.ai, Qwen, MiniMax, Hugging Face, NVIDIA, DeepInfra, SambaNova, Novita, Hyperbolic, Venice, GitHub Models, Vercel AI Gateway, local Ollama / LM Studio / vLLM / llama.cpp / LiteLLM — plus one **Custom provider** where you paste a URL + key and the API style (OpenAI or Anthropic) is detected. Keys are AES-256-GCM encrypted at rest and never returned to the browser.
+- **Resilient runs**: agents retry failures that may not repeat (5 s, then 20 s; 0–3 attempts per agent), a step can be set to *continue on error* so later steps still run (and are told what failed), and runs interrupted by a server restart resume from the last finished step. The Sandbox provider simulates failures with `#fail` / `#fail-once` in a task, for trying this without a real model.
+- **Code execution sandbox**: in project runs, agents get a `run_command` tool that installs dependencies and runs tests or builds in a throwaway Docker container (2 CPUs, 2 GB, no capabilities, time-limited) over a copy of the project; nothing it creates flows back. Settings shows whether Docker is available; without it, nothing runs on the host.
+- **Subscriptions work on files natively**: in patch runs, Claude Code, Codex and OpenCode read and edit a per-agent working copy with their own tools, confined to that folder (no shell for Claude/OpenCode; Codex writes only there and has no network), instead of one CLI process per emulated tool call. Token counts show how much input came from the prompt cache.
 - **Projects**: folders in the chat sidebar whose chats share one codebase and one memory. Runs commit their changes to the project's files; a note per run records decisions and deliverables for later planners and agents; `@chat` references pull in another chat's results; the Project page shows chats, memory, code, a timeline with diffs and a zip download. Optional guidelines apply to every chat inside.
 - **Skills library**: named, reusable instructions (+ tools). Invoke with `/name` in the chat (autocomplete), attach to agents in the editor; the planner also knows your library. Five starter skills included.
 - **Attachments**: drop, paste or pick files in the chat. Text/code/data, PDF, Word, Excel, PowerPoint, OpenDocument, RTF, notebooks and ZIP archives are read to text and passed to the workflow; images/media are stored with metadata.
@@ -165,6 +168,7 @@ server/src
   engine/project.ts     project workspaces (shared files, change log, memory notes), patch base files, project tools, CLI working copies
   engine/schedule.ts    schedule maths shared with the web UI (next run, descriptions)
   engine/scheduler.ts   fires due schedules (checked every 30s) and posts runs to their chat
+  engine/sandbox.ts     Docker sandbox for run_command
   providers/llm.ts      streaming adapters: OpenAI-compatible, Anthropic (official SDK), Gemini
   providers/cli.ts      subscription CLIs: detection, sign-in, headless streaming, tool-call bridge
   providers/demo.ts     Sandbox simulator
@@ -177,7 +181,7 @@ web/src
   components/           RunPanel (output/preview/steps/logs/tokens), BrowserPreview, UI kit
 ```
 
-Runs stream to the browser as NDJSON (`/api/runs/:id/stream`): a snapshot, then events, which the client applies with the same reducer as the server. Runs interrupted by a server restart are marked failed.
+Runs stream to the browser as NDJSON (`/api/runs/:id/stream`): a snapshot, then events, which the client applies with the same reducer as the server. Runs interrupted by a server restart resume from their last finished step (at most twice).
 
 ### Notes on providers
 
