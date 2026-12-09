@@ -288,7 +288,7 @@ async function execute(runId: string, lr: LiveRun, o: StartRunOptions, resumed =
         'UPDATE sessions SET tokens_in=tokens_in+?, tokens_out=tokens_out+?, updated_at=? WHERE id=?',
         lr.state.usage.input, lr.state.usage.output, now(), o.sessionId,
       );
-    setTimeout(() => live.delete(runId), 60_000);
+    setTimeout(() => live.delete(runId), 60_000).unref(); // keep finished runs briefly for late subscribers, without holding the process open
   }
 }
 

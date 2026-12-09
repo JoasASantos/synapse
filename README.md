@@ -104,6 +104,8 @@ Open http://localhost:5173. The first visitor creates the account. No API key is
 
 Production: `npm run build && npm start` (serves the built UI from the API on :8787).
 
+Checks: `npm run typecheck` and `npm test` (Node's built-in test runner; no API keys needed — runs use the Sandbox provider). CI runs both, the production build and a Docker image build on every push.
+
 | Env var | Default | |
 |---|---|---|
 | `PORT` / `HOST` | `8787` / `127.0.0.1` | API bind address |
