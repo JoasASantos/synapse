@@ -1,0 +1,672 @@
+import clsx from 'clsx';
+import { AnimatePresence, motion } from 'motion/react';
+import { Folder, File as FileIcon, ArrowUp, Bot, ExternalLink, Globe, Layers, MessageSquare, Plus, RotateCw, Shield, Sparkles, Trash2, Workflow, Radar, LayoutDashboard, Check, Loader2, Wrench, X, CalendarClock, Play } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useLocation, useNavigate, useParams } from 'react-router-dom';
+import { api, streamNdjson } from '@/lib/api';
+import { fmtDuration, fmtTokens, timeAgo } from '@/lib/format';
+import { useApp } from '@/lib/store';
+import type { ChatMessage, Graph, ModelRef, Project, RunState, RunSummary, SessionSummary } from '@/lib/types';
+import { SessionSidebar } from '@/components/SessionSidebar';
+import { Composer, KIND_ICON, fmtSize } from '@/components/Composer';
+import { fmtIn, fmtWhen } from '@/components/ScheduleEditor';
+import { auth } from '@/lib/api';
+import { useRunStream } from '@/lib/useRunStream';
+import { GraphView } from '@/canvas/GraphView';
+import { NODE_META } from '@/canvas/meta';
+import { RunHeader, RunPanel, useLiveHtml, useNow, type RunTab } from '@/components/RunPanel';
+import { Button, IconButton, Markdown, StatusBadge, TeamPicker, Toggle, TokenPill, toast } from '@/components/ui';
+
+interface SessionDetail extends Omit<SessionSummary, "runs"> {
+  messages: ChatMessage[];
+  runs: RunSummary[];
+}
+
+const SUGGESTIONS = [
+  { icon: Globe, text: 'Build a landing page for a specialty coffee shop called Lumen — warm, minimal, with a menu and booking CTA' },
+  { icon: Shield, text: 'Run a security recon on example.com: DNS, TLS, headers and common ports, then write a findings report' },
+  { icon: Radar, text: 'Every Monday, research what Tines, n8n and Zapier shipped this week and send me a 5-point brief' },
+  { icon: LayoutDashboard, text: 'Build an interactive kanban board app with drag and drop and local storage' },
+];
+
+export function ChatPage() {
+  const { sessionId: routeId } = useParams();
+  const nav = useNavigate();
+  const user = useApp((s) => s.user);
+
+  const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [session, setSession] = useState<SessionDetail | null>(null);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [planning, setPlanning] = useState<{ text: string } | null>(null);
+  const [input, setInput] = useState('');
+  // A suggested prompt handed over from another page (e.g. Schedules examples).
+  const location = useLocation();
+  useEffect(() => {
+    const p = (location.state as any)?.prompt;
+    if (typeof p === 'string' && p) setInput(p);
+  }, [location.state]);
+  const [modelRef] = useState<ModelRef>(() => user?.settings.plannerModel || {});
+  const [team, setTeamState] = useState<{ providerId: string; model: string }[]>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('synapse.team') || 'null');
+      if (Array.isArray(saved)) return saved;
+    } catch {}
+    const p = user?.settings.plannerModel;
+    return p?.providerId && p.model ? [{ providerId: p.providerId, model: p.model }] : [];
+  });
+  const setTeam = (t: { providerId: string; model: string }[]) => { setTeamState(t); localStorage.setItem('synapse.team', JSON.stringify(t)); };
+  const [autoRun, setAutoRun] = useState(true);
+  const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  const [revealKey, setRevealKey] = useState<string | undefined>();
+  const [tab, setTab] = useState<'canvas' | RunTab>('canvas');
+  const skipLoad = useRef<string | null>(null);
+  const scroller = useRef<HTMLDivElement>(null);
+
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [newProjectId, setNewProjectId] = useState<string | null>(null);
+  const loadSessions = useCallback(() => {
+    api.get<Project[]>('/projects').then(setProjects).catch(() => {});
+    return api.get<SessionSummary[]>('/sessions').then(setSessions).catch(() => {});
+  }, []);
+  useEffect(() => {
+    loadSessions();
+  }, [loadSessions]);
+
+  // Load the session in the URL.
+  useEffect(() => {
+    if (!routeId) {
+      setSession(null);
+      setMessages([]);
+      setActiveRunId(null);
+      return;
+    }
+    if (skipLoad.current === routeId) return;
+    api
+      .get<SessionDetail>(`/sessions/${routeId}`)
+      .then((s) => {
+        setSession(s);
+        setMessages(s.messages);
+        const lastRun = [...s.messages].reverse().find((m) => m.meta.runId)?.meta.runId || s.runs.at(-1)?.id || null;
+        setActiveRunId(lastRun);
+        setRevealKey(undefined);
+        setTab('canvas');
+      })
+      .catch(() => nav('/chat', { replace: true }));
+  }, [routeId, nav]);
+
+  useEffect(() => {
+    scroller.current?.scrollTo({ top: scroller.current.scrollHeight, behavior: 'smooth' });
+  }, [messages.length, planning?.text.length]);
+
+  const live = useRunStream(activeRunId);
+  const latestWorkflow = useMemo(() => [...messages].reverse().find((m) => m.meta.workflow)?.meta.workflow || null, [messages]);
+  const graph: Graph | null = live.graph || latestWorkflow?.graph || null;
+
+  // Auto-open the browser when an agent starts writing HTML.
+  const liveHtml = useLiveHtml(graph, live.state);
+  const autoSwitched = useRef<string | null>(null);
+  useEffect(() => {
+    if (liveHtml.html && liveHtml.streaming && activeRunId && autoSwitched.current !== activeRunId) {
+      autoSwitched.current = activeRunId;
+      setTab('preview');
+    }
+  }, [liveHtml.html, liveHtml.streaming, activeRunId]);
+
+  // Refresh session totals when a run finishes.
+  const finished = live.state && !['running', 'waiting'].includes(live.state.status);
+  useEffect(() => {
+    if (finished && session) {
+      loadSessions();
+      api.get<SessionDetail>(`/sessions/${session.id}`).then((s) => setSession((cur) => (cur ? { ...cur, ...s, messages: cur.messages } : s))).catch(() => {});
+    }
+  }, [finished]);
+
+  const currentProjectId = session ? session.projectId : newProjectId;
+  const mentionable = useMemo(() => {
+    const others = sessions.filter((x) => x.id !== session?.id && x.runs > 0);
+    const inProject = currentProjectId ? others.filter((x) => x.projectId === currentProjectId) : [];
+    const rest = others.filter((x) => !inProject.includes(x)).slice(0, 20);
+    const pname = projects.find((p) => p.id === currentProjectId)?.name;
+    return [...inProject.map((x) => ({ id: x.id, title: x.title, sub: pname ? `in ${pname}` : undefined })), ...rest.map((x) => ({ id: x.id, title: x.title, sub: timeAgo(x.updatedAt) }))];
+  }, [sessions, session?.id, currentProjectId, projects]);
+
+  const send = async (text?: string, attachments: string[] = [], refs: string[] = []) => {
+    const content = (text ?? input).trim();
+    if (!content || planning) return;
+    setInput('');
+    let sid = session?.id;
+    try {
+      if (!sid) {
+        const s = await api.post<SessionSummary>('/sessions', { title: content.slice(0, 60), projectId: newProjectId });
+        sid = s.id;
+        skipLoad.current = s.id;
+        setSession({ ...s, messages: [], runs: [] });
+        nav(`/chat/${s.id}`, { replace: true });
+      }
+      setMessages((m) => [...m, { id: `tmp_${Date.now()}`, role: 'user', content, meta: { pendingAttachments: attachments.length }, createdAt: Date.now() }]);
+      setPlanning({ text: '' });
+      setTab('canvas');
+      await streamNdjson(`/sessions/${sid}/messages`, {
+        method: 'POST',
+        body: { content, providerId: team[0]?.providerId ?? modelRef.providerId, model: team[0]?.model ?? modelRef.model, autoRun, attachments, refs, team: team.length > 1 ? team : [] },
+        onLine: (o) => {
+          if (o.type === 'planner:start' && o.userMeta) {
+            // Swap the optimistic bubble for the server's (attachment chips, recognised skills).
+            setMessages((m) => m.map((x) => (x.id.startsWith('tmp_') && x.role === 'user' ? { ...x, id: o.userMessageId, meta: o.userMeta } : x)));
+          }
+          if (o.type === 'planner:delta') setPlanning((p) => ({ text: (p?.text || '') + o.text }));
+          if (o.type === 'planner:done') {
+            const msg = o.message as ChatMessage;
+            setMessages((m) => [...m, msg]);
+            if (msg.meta.workflow) setRevealKey(msg.id);
+            if (msg.meta.runId) setActiveRunId(msg.meta.runId);
+          }
+          if (o.type === 'error') {
+            setMessages((m) => [...m, { id: `err_${Date.now()}`, role: 'assistant', content: `⚠️ ${o.error}`, meta: { error: true }, createdAt: Date.now() }]);
+          }
+        },
+      });
+    } catch (e: any) {
+      toast(e.message, 'error');
+    } finally {
+      setPlanning(null);
+      loadSessions();
+    }
+  };
+
+  const rerun = async () => {
+    if (!session) return;
+    try {
+      const r = await api.post<{ runId: string }>(`/sessions/${session.id}/run`, { input: latestWorkflow?.input || '' });
+      setActiveRunId(r.runId);
+      setTab('canvas');
+      setMessages((m) => [...m, { id: `run_${r.runId}`, role: 'assistant', content: 'Re-running the workflow.', meta: { runId: r.runId }, createdAt: Date.now() }]);
+    } catch (e: any) {
+      toast(e.message, 'error');
+    }
+  };
+
+  const approve = useCallback(
+    (nodeId: string, approved: boolean) => {
+      if (activeRunId) api.post(`/runs/${activeRunId}/approve`, { nodeId, approved }).catch((e) => toast(e.message, 'error'));
+    },
+    [activeRunId],
+  );
+
+  const removeSession = async (id: string) => {
+    await api.del(`/sessions/${id}`);
+    if (id === session?.id) nav('/chat');
+    loadSessions();
+  };
+
+  // Session totals are persisted when a run ends; add the live run's usage meanwhile.
+  const liveExtra = live.state && live.live ? live.state.usage : { input: 0, output: 0 };
+  const sessionTokens = { input: (session?.tokensIn || 0) + liveExtra.input, output: (session?.tokensOut || 0) + liveExtra.output };
+
+  return (
+    <div className="h-full flex">
+      <SessionSidebar
+        sessions={sessions}
+        projects={projects}
+        activeId={session?.id}
+        activeProjectId={session ? session.projectId || null : newProjectId}
+        onOpen={(id) => {
+          skipLoad.current = null;
+          nav(`/chat/${id}`);
+        }}
+        onNew={(pid) => {
+          skipLoad.current = null;
+          setNewProjectId(pid);
+          nav('/chat');
+        }}
+        onDelete={removeSession}
+        reload={loadSessions}
+      />
+
+      {/* conversation */}
+      <div className="w-[440px] shrink-0 flex flex-col border-r border-white/[0.05]">
+        <div className="h-12 shrink-0 flex items-center gap-3 px-4 border-b border-white/[0.05]">
+          {(() => {
+            const pr = projects.find((x) => x.id === (session ? session.projectId : newProjectId));
+            return pr ? (
+              <button onClick={() => nav(`/projects/${pr.id}`)} title="Open the project: shared code, memory and timeline" className="inline-flex items-center gap-1.5 text-[12px] text-ink-300 hover:text-ink-50 shrink-0">
+                <Folder className="size-3.5" style={{ color: pr.color }} /> {pr.name} <span className="text-ink-500">/</span>
+              </button>
+            ) : null;
+          })()}
+          <div className="text-[13.5px] font-medium text-ink-50 truncate flex-1">{session?.title || 'New session'}</div>
+          {session && <TokenPill input={sessionTokens.input} output={sessionTokens.output} />}
+        </div>
+        <div ref={scroller} className="flex-1 overflow-auto px-4 py-5 space-y-5">
+          {!messages.length && !planning && <EmptyChat onPick={(t) => send(t)} />}
+          {messages.map((m) => (
+            <Message key={m.id} m={m} active={m.meta.runId === activeRunId} liveState={m.meta.runId === activeRunId ? live.state : null} runs={session?.runs || []} onSelectRun={(id) => { setActiveRunId(id); setTab('canvas'); }} onRerun={rerun} onApprove={approve} />
+          ))}
+          {planning && <PlanningBubble text={planning.text} />}
+        </div>
+        <div className="p-3 pt-0">
+          <Composer
+            value={input}
+            onChange={setInput}
+            busy={!!planning}
+            onSend={(text, ids, refs) => send(text, ids, refs)}
+            mentions={mentionable}
+            placeholder={latestWorkflow ? 'Ask for changes, or describe a new workflow…  (/ skills · @ other chats)' : 'Describe what your agents should do…  (/ skills · @ other chats · drop files)'}
+            left={
+              <>
+                <div className="max-w-[220px]">
+                  <TeamPicker value={team} onChange={setTeam} />
+                </div>
+                <label className="flex items-center gap-1.5 text-[11.5px] text-ink-300 ml-1 cursor-pointer">
+                  <Toggle checked={autoRun} onChange={setAutoRun} /> Auto-run
+                </label>
+              </>
+            }
+          />
+          <div className="text-[10.5px] text-ink-500 text-center mt-2">Pick one or more models: the first plans the workflow, and agents are cast from all of them.</div>
+        </div>
+      </div>
+
+      {/* workspace */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        <div className="h-12 shrink-0 flex items-center gap-1 px-3 border-b border-white/[0.05]">
+          <WsTab active={tab === 'canvas'} onClick={() => setTab('canvas')} icon={Workflow} label="Canvas" />
+          <WsTab active={tab !== 'canvas'} onClick={() => setTab(tab === 'canvas' ? (liveHtml.html || liveHtml.streaming ? 'preview' : 'output') : tab)} icon={Layers} label="Results" dot={liveHtml.streaming} />
+          <div className="flex-1 min-w-0 ml-3">{live.state && activeRunId && <RunHeader run={live.state} runId={activeRunId} />}</div>
+          {session?.workflowId && (
+            <Button size="sm" variant="ghost" icon={<ExternalLink className="size-3.5" />} onClick={() => nav(`/workflows/${session.workflowId}`)}>
+              Editor
+            </Button>
+          )}
+        </div>
+        <div className="flex-1 min-h-0 relative">
+          {tab === 'canvas' ? (
+            graph ? (
+              <div className="absolute inset-0 dots-bg">
+                <GraphView graph={graph} run={live.state} revealKey={revealKey} onApprove={approve} onOpenNode={() => setTab(liveHtml.html ? 'preview' : 'output')} onPreview={() => setTab('preview')} />
+                {live.state && <ProgressStrip run={live.state} graph={graph} />}
+              </div>
+            ) : planning ? (
+              <DesigningCanvas text={planning.text} />
+            ) : (
+              <IdleWorkspace />
+            )
+          ) : (
+            <RunPanel run={live.state} graph={graph} runId={activeRunId} tab={tab} onTab={setTab} onApprove={approve} />
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function WsTab({ active, onClick, icon: I, label, dot }: { active: boolean; onClick: () => void; icon: any; label: string; dot?: boolean }) {
+  return (
+    <button onClick={onClick} className={clsx('h-8 px-3 rounded-lg text-[12.5px] font-medium inline-flex items-center gap-1.5 transition', active ? 'bg-white/[0.08] text-ink-50' : 'text-ink-300 hover:text-ink-100')}>
+      <I className="size-3.5" />
+      {label}
+      {dot && <span className="size-1.5 rounded-full bg-lav-400 animate-pulse" />}
+    </button>
+  );
+}
+
+function EmptyChat({ onPick }: { onPick: (t: string) => void }) {
+  return (
+    <div className="pt-8">
+      <div className="size-11 rounded-2xl bg-gradient-to-br from-lav-300/20 to-lav-600/10 border border-lav-400/20 grid place-items-center mb-5">
+        <Sparkles className="size-5 text-lav-300" />
+      </div>
+      <h2 className="text-[22px] font-semibold tracking-tight text-ink-50 leading-tight">What should your agents do?</h2>
+      <p className="text-[13px] text-ink-300 mt-2 leading-relaxed">Describe a goal. Synapse designs a workflow of specialised agents, wires their models and tools, and runs it live.</p>
+      <div className="mt-6 space-y-2">
+        {SUGGESTIONS.map((s, i) => (
+          <motion.button
+            key={i}
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ delay: 0.06 * i }}
+            onClick={() => onPick(s.text)}
+            className="w-full text-left flex gap-3 rounded-xl border border-white/[0.06] bg-ink-800/60 hover:bg-ink-750 hover:border-white/10 px-3.5 py-3 transition"
+          >
+            <s.icon className="size-4 text-lav-300 shrink-0 mt-0.5" />
+            <span className="text-[12.5px] text-ink-200 leading-snug">{s.text}</span>
+          </motion.button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function parsePlanningSteps(text: string) {
+  const steps: { type: string; label: string }[] = [];
+  const re = /"type"\s*:\s*"(trigger|agent|tool|condition|approval|output)"/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text))) {
+    const win = text.slice(Math.max(0, m.index - 300), m.index + 400);
+    const lab = win.match(/"(?:agentName|label)"\s*:\s*"([^"]{1,60})"/);
+    steps.push({ type: m[1], label: lab?.[1] || m[1] });
+  }
+  return steps;
+}
+
+function PlanningBubble({ text }: { text: string }) {
+  const steps = parsePlanningSteps(text);
+  return (
+    <motion.div initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} className="flex gap-3">
+      <div className="size-7 rounded-lg bg-lav-400/15 grid place-items-center shrink-0">
+        <Sparkles className="size-3.5 text-lav-300" />
+      </div>
+      <div className="flex-1 min-w-0">
+        <div className="text-[13px] text-ink-100 flex items-center gap-2">
+          Designing your workflow <Loader2 className="size-3 animate-spin text-lav-300" />
+        </div>
+        <div className="mt-2.5 flex flex-wrap gap-1.5">
+          <AnimatePresence>
+            {steps.map((s, i) => {
+              const meta = NODE_META[s.type as keyof typeof NODE_META];
+              return (
+                <motion.span key={i} initial={{ opacity: 0, scale: 0.8, y: 4 }} animate={{ opacity: 1, scale: 1, y: 0 }} className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.07] bg-ink-800 px-2 py-1 text-[11.5px] text-ink-100">
+                  <meta.icon className="size-3" style={{ color: meta.color }} />
+                  {s.label}
+                </motion.span>
+              );
+            })}
+          </AnimatePresence>
+          {!steps.length && <span className="h-6 w-40 rounded-lg shimmer bg-white/[0.03]" />}
+        </div>
+        <div className="mt-2 text-[10.5px] font-mono text-ink-500">{text.length ? `${text.length.toLocaleString()} chars streamed` : 'thinking…'}</div>
+      </div>
+    </motion.div>
+  );
+}
+
+function Message({
+  m,
+  active,
+  liveState,
+  runs,
+  onSelectRun,
+  onRerun,
+  onApprove,
+}: {
+  m: ChatMessage;
+  active: boolean;
+  liveState: RunState | null;
+  runs: RunSummary[];
+  onSelectRun: (id: string) => void;
+  onRerun: () => void;
+  onApprove: (nodeId: string, ok: boolean) => void;
+}) {
+  const nav = useNavigate();
+  if (m.role === 'user')
+    return (
+      <motion.div initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} className="flex justify-end">
+        <div className="max-w-[88%] flex flex-col items-end gap-1.5">
+          {((m.meta.attachments?.length ?? 0) > 0 || (m.meta.pendingAttachments ?? 0) > 0) && (
+            <div className="flex flex-wrap justify-end gap-1.5">
+              {(m.meta.attachments || []).map((a: any) => {
+                const I = KIND_ICON[a.kind] || FileIcon;
+                return (
+                  <a
+                    key={a.id}
+                    href={`/api/uploads/${a.id}`}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      downloadUpload(a.id, a.name);
+                    }}
+                    title={a.note || `${a.chars.toLocaleString()} characters extracted`}
+                    className="inline-flex items-center gap-2 rounded-xl border border-white/[0.07] bg-ink-800 px-2.5 py-1.5 text-[11.5px] text-ink-100 hover:border-white/[0.14] max-w-[240px]"
+                  >
+                    <I className="size-4 text-lav-300 shrink-0" />
+                    <span className="min-w-0">
+                      <span className="block truncate">{a.name}</span>
+                      <span className="block text-[10px] text-ink-400">
+                        {fmtSize(a.size)} · {a.chars ? `${a.chars.toLocaleString()} chars read` : a.kind}
+                      </span>
+                    </span>
+                  </a>
+                );
+              })}
+              {!m.meta.attachments && (m.meta.pendingAttachments ?? 0) > 0 && <span className="text-[11px] text-ink-400">{m.meta.pendingAttachments} file(s) attached</span>}
+            </div>
+          )}
+          {(m.meta.refs?.length ?? 0) > 0 && (
+            <div className="flex flex-wrap justify-end gap-1">
+              {m.meta.refs!.map((r) => (
+                <button key={r.id} onClick={() => nav(`/chat/${r.id}`)} title="Referenced chat: its memory and latest result were given to the planner and agents" className="inline-flex items-center gap-1 rounded-md bg-lav-400/12 px-1.5 py-0.5 text-[10.5px] text-lav-200 hover:bg-lav-400/20">
+                  <MessageSquare className="size-2.5" /> {r.title}
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="rounded-2xl rounded-br-md bg-ink-700 border border-white/[0.06] px-3.5 py-2.5 text-[13px] text-ink-50 whitespace-pre-wrap">
+            <SkillText text={m.content} skills={m.meta.skills} />
+          </div>
+        </div>
+      </motion.div>
+    );
+  const wf = m.meta.workflow;
+  return (
+    <motion.div initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} className="flex gap-3">
+      <div className={clsx('size-7 rounded-lg grid place-items-center shrink-0', m.meta.error ? 'bg-bad/15' : 'bg-lav-400/15')}>
+        <Bot className={clsx('size-3.5', m.meta.error ? 'text-bad' : 'text-lav-300')} />
+      </div>
+      <div className="flex-1 min-w-0 space-y-2.5">
+        <Markdown className={clsx('!text-[13px]', m.meta.error && 'text-bad')}>{m.content}</Markdown>
+        {wf && (
+          <div className="rounded-xl border border-white/[0.07] bg-ink-800/70 p-3">
+            <div className="flex items-center gap-2">
+              {m.meta.patch ? <Wrench className="size-3.5 text-ok" /> : <Workflow className="size-3.5 text-lav-300" />}
+              <span className="text-[13px] font-medium text-ink-50 truncate">{wf.name}</span>
+              {m.meta.patch && (
+                <span className="shrink-0 rounded-md bg-ok/10 border border-ok/20 px-1.5 py-px text-[10px] font-medium text-ok" title="Changes the existing project instead of rebuilding it">
+                  Patch · {m.meta.patch.files} files
+                </span>
+              )}
+              <span className="ml-auto text-[10.5px] text-ink-400">{wf.graph.nodes.length} steps</span>
+            </div>
+            <div className="flex flex-wrap gap-1 mt-2.5">
+              {[...wf.graph.nodes]
+                .sort((a, b) => a.position.x - b.position.x)
+                .map((n) => {
+                  const meta = NODE_META[n.type];
+                  return (
+                    <span key={n.id} className="inline-flex items-center gap-1 rounded-md bg-white/[0.03] border border-white/[0.05] px-1.5 py-0.5 text-[10.5px] text-ink-200">
+                      <meta.icon className="size-2.5" style={{ color: meta.color }} />
+                      {n.data.agentName || n.data.label}
+                    </span>
+                  );
+                })}
+            </div>
+            {m.meta.schedule && (
+              <div className="mt-3 flex items-center gap-2 rounded-lg border border-lav-400/20 bg-lav-400/[0.06] px-2.5 py-2">
+                <CalendarClock className="size-3.5 text-lav-300 shrink-0" />
+                <div className="min-w-0 text-[12px] leading-snug">
+                  <div className="text-ink-50">{m.meta.schedule.describe}</div>
+                  <div className="text-ink-400">
+                    {m.meta.schedule.nextRun ? `Next run ${fmtWhen(m.meta.schedule.nextRun)} · ${fmtIn(m.meta.schedule.nextRun)}` : 'No future run'} · listed under Schedules
+                  </div>
+                </div>
+              </div>
+            )}
+            <div className="flex gap-1.5 mt-3">
+              {m.meta.workflowId && (
+                <Button size="sm" variant="secondary" icon={<ExternalLink className="size-3" />} onClick={() => nav(`/workflows/${m.meta.workflowId}`)}>
+                  Open in editor
+                </Button>
+              )}
+              {!m.meta.patch && (
+                <Button size="sm" variant="ghost" icon={m.meta.schedule ? <Play className="size-3" /> : <RotateCw className="size-3" />} onClick={onRerun}>
+                  {m.meta.schedule ? 'Run now' : 'Run again'}
+                </Button>
+              )}
+              {m.meta.schedule && (
+                <Button size="sm" variant="ghost" icon={<CalendarClock className="size-3" />} onClick={() => nav('/schedules')}>
+                  Schedules
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
+        {m.meta.runId && <RunCard runId={m.meta.runId} active={active} state={liveState} summary={runs.find((r) => r.id === m.meta.runId)} onSelect={() => onSelectRun(m.meta.runId!)} onApprove={onApprove} />}
+        {m.meta.usage && (
+          <div className="flex items-center gap-2 text-[10.5px] text-ink-500">
+            <span className="font-mono">planner · {m.meta.model}</span>
+            <TokenPill input={m.meta.usage.input} output={m.meta.usage.output} className="!text-ink-500 !text-[10.5px]" />
+          </div>
+        )}
+      </div>
+    </motion.div>
+  );
+}
+
+function RunCard({ runId, active, state, summary, onSelect, onApprove }: { runId: string; active: boolean; state: RunState | null; summary?: RunSummary; onSelect: () => void; onApprove: (nodeId: string, ok: boolean) => void }) {
+  const status = state?.status || summary?.status || 'running';
+  const isLive = status === 'running' || status === 'waiting';
+  const now = useNow(isLive && active);
+  const total = state ? Object.keys(state.nodes).length : 0;
+  const done = state ? Object.values(state.nodes).filter((n) => ['done', 'skipped', 'error'].includes(n.status)).length : 0;
+  const waiting = state ? Object.entries(state.nodes).find(([, n]) => n.status === 'waiting') : undefined;
+  const tin = state?.usage.input ?? summary?.tokensIn ?? 0;
+  const tout = state?.usage.output ?? summary?.tokensOut ?? 0;
+  const dur = state ? (state.finishedAt || now) - state.startedAt : summary?.finishedAt ? summary.finishedAt - summary.startedAt : undefined;
+  return (
+    <div onClick={onSelect} className={clsx('rounded-xl border p-3 cursor-pointer transition', active ? 'border-lav-400/30 bg-lav-400/[0.04]' : 'border-white/[0.06] bg-ink-800/40 hover:border-white/10')}>
+      <div className="flex items-center gap-2">
+        <StatusBadge status={status} />
+        <span className="font-mono text-[10.5px] text-ink-400">{runId.slice(0, 12)}</span>
+        <span className="ml-auto font-mono text-[10.5px] text-ink-400">{fmtDuration(dur)}</span>
+      </div>
+      {state && total > 0 && (
+        <div className="mt-2.5 h-1 rounded-full bg-white/[0.05] overflow-hidden">
+          <motion.div className={clsx('h-full rounded-full', status === 'failed' ? 'bg-bad' : 'bg-gradient-to-r from-lav-500 to-lav-300')} animate={{ width: `${(done / total) * 100}%` }} />
+        </div>
+      )}
+      <div className="flex items-center justify-between mt-2 text-[11px] text-ink-400">
+        <span>{state ? `${done}/${total} steps` : active ? '' : 'Click to view'}</span>
+        <TokenPill input={tin} output={tout} />
+      </div>
+      {waiting && active && (
+        <div className="mt-2.5 rounded-lg bg-warn/[0.07] border border-warn/20 p-2.5" onClick={(e) => e.stopPropagation()}>
+          <div className="text-[12px] text-ink-50 mb-2">{waiting[1].question}</div>
+          <div className="flex gap-1.5">
+            <Button size="sm" variant="danger" icon={<X className="size-3" />} onClick={() => onApprove(waiting[0], false)}>
+              Reject
+            </Button>
+            <Button size="sm" variant="accent" icon={<Check className="size-3" />} onClick={() => onApprove(waiting[0], true)}>
+              Approve
+            </Button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ProgressStrip({ run, graph }: { run: RunState; graph: Graph }) {
+  const nodes = [...graph.nodes].sort((a, b) => a.position.x - b.position.x || a.position.y - b.position.y);
+  return (
+    <div className="absolute top-3 left-1/2 -translate-x-1/2 panel !rounded-full px-2 py-1.5 flex items-center gap-1 shadow-2xl shadow-black/40 max-w-[90%] overflow-hidden">
+      {nodes.map((n) => {
+        const st = run.nodes[n.id]?.status || 'idle';
+        const meta = NODE_META[n.type];
+        return (
+          <div
+            key={n.id}
+            title={`${n.data.label} — ${st}`}
+            className={clsx(
+              'size-6 rounded-full grid place-items-center border transition-all shrink-0',
+              st === 'done' && 'bg-ok/15 border-ok/30',
+              st === 'running' && 'bg-lav-400/20 border-lav-400/50 shadow-[0_0_12px_rgba(183,156,255,.5)]',
+              st === 'waiting' && 'bg-warn/15 border-warn/40',
+              st === 'error' && 'bg-bad/15 border-bad/40',
+              (st === 'queued' || st === 'idle') && 'bg-white/[0.03] border-white/[0.07]',
+              st === 'skipped' && 'opacity-30 border-white/[0.05]',
+            )}
+          >
+            {st === 'running' ? <Loader2 className="size-3 text-lav-300 animate-spin" /> : <meta.icon className="size-3" style={{ color: st === 'done' ? '#5ee08f' : meta.color }} />}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function DesigningCanvas({ text }: { text: string }) {
+  const steps = parsePlanningSteps(text);
+  return (
+    <div className="absolute inset-0 dots-bg grid place-items-center overflow-hidden">
+      <div className="absolute inset-0 bg-[radial-gradient(circle_at_50%_45%,rgba(183,156,255,.10),transparent_50%)]" />
+      <div className="relative flex items-center gap-6">
+        {steps.length === 0 && (
+          <div className="flex flex-col items-center gap-4">
+            <div className="relative size-16">
+              <div className="absolute inset-0 rounded-2xl border border-lav-400/30 animate-ping" />
+              <div className="absolute inset-0 rounded-2xl bg-ink-800 border border-lav-400/40 grid place-items-center">
+                <Sparkles className="size-6 text-lav-300" />
+              </div>
+            </div>
+            <div className="text-[13px] text-ink-300">Architecting agents…</div>
+          </div>
+        )}
+        <AnimatePresence>
+          {steps.map((s, i) => {
+            const meta = NODE_META[s.type as keyof typeof NODE_META];
+            return (
+              <motion.div key={i} initial={{ opacity: 0, scale: 0.7, y: 20, filter: 'blur(8px)' }} animate={{ opacity: 1, scale: 1, y: 0, filter: 'blur(0px)' }} transition={{ type: 'spring', stiffness: 300, damping: 22 }} className="flex items-center gap-6">
+                {i > 0 && <motion.div initial={{ width: 0 }} animate={{ width: 40 }} className="h-px bg-gradient-to-r from-lav-400/20 to-lav-400 -ml-6 -mr-6" />}
+                <div className="rounded-2xl bg-ink-800 border border-white/[0.08] px-4 py-3 min-w-[120px] shadow-2xl">
+                  <div className="flex items-center gap-1.5 text-[10.5px] text-ink-400 mb-1">
+                    <meta.icon className="size-3" style={{ color: meta.color }} /> {meta.label}
+                  </div>
+                  <div className="text-[12.5px] text-ink-50 font-medium max-w-[140px] truncate">{s.label}</div>
+                </div>
+              </motion.div>
+            );
+          })}
+        </AnimatePresence>
+      </div>
+    </div>
+  );
+}
+
+function IdleWorkspace() {
+  return (
+    <div className="absolute inset-0 dots-bg grid place-items-center">
+      <div className="text-center max-w-sm">
+        <div className="mx-auto size-14 rounded-2xl bg-ink-800 border border-white/[0.07] grid place-items-center mb-4">
+          <Workflow className="size-6 text-ink-300" />
+        </div>
+        <div className="text-[15px] font-medium text-ink-50">Your workflow will appear here</div>
+        <div className="text-[13px] text-ink-300 mt-1.5">Watch agents get wired together, then see each one think, call tools and hand off — live.</div>
+      </div>
+    </div>
+  );
+}
+
+/** Highlight `/skill` tokens the server recognised. */
+function SkillText({ text, skills }: { text: string; skills?: { name: string; color: string }[] }) {
+  if (!skills?.length) return <>{text}</>;
+  const by = new Map(skills.map((s) => [s.name, s.color]));
+  return (
+    <>
+      {text.split(/(\/[a-z0-9][a-z0-9-]*)/g).map((part, i) =>
+        part.startsWith('/') && by.has(part.slice(1)) ? (
+          <span key={i} className="font-mono rounded px-1" style={{ color: by.get(part.slice(1)), background: by.get(part.slice(1)) + '1c' }}>
+            {part}
+          </span>
+        ) : (
+          <span key={i}>{part}</span>
+        ),
+      )}
+    </>
+  );
+}
+
+async function downloadUpload(id: string, name: string) {
+  const res = await fetch(`/api/uploads/${id}`, { headers: auth.token ? { authorization: `Bearer ${auth.token}` } : {} });
+  if (!res.ok) return toast('Download failed', 'error');
+  const url = URL.createObjectURL(await res.blob());
+  Object.assign(document.createElement('a'), { href: url, download: name }).click();
+  URL.revokeObjectURL(url);
+}

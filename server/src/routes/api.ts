@@ -1,0 +1,877 @@
+import { Router, type Request, type Response } from 'express';
+import crypto from 'node:crypto';
+import { z } from 'zod';
+import { all, get, id as newId, now, parse, run as sqlRun } from '../db.ts';
+import { cancelRun, decideApproval, getLiveRun, startRun, subscribe } from '../engine/executor.ts';
+import { layoutGraph, planWorkflow } from '../engine/planner.ts';
+import { applyWorkspaceChange, baseFilesOf, commitEdit, commitRun, rememberRun, ensureWorkspace, latestProject, memoryBlock, projectFiles, projectNotes, projectTree, sessionDigest, workspaceFiles, type FileChange } from '../engine/project.ts';
+import type { RunEvent } from '../engine/reducer.ts';
+import { fireWorkflow, nextRunOf, scheduleTrigger } from '../engine/scheduler.ts';
+import { describeSchedule } from '../engine/schedule.ts';
+import { templates } from '../engine/templates.ts';
+import { DEMO_PRESET, PRESETS, presetOf } from '../providers/catalog.ts';
+import { listModels } from '../providers/llm.ts';
+import { bumpSkillUse, invokedSkills, library, uploadsFor } from './library.ts';
+import { attachmentsBlock } from '../uploads.ts';
+import { bundleHtml, runFiles } from '../engine/reducer.ts';
+import { allCliStatus, cliLogin, cliStatus, isCliKind } from '../providers/cli.ts';
+import { getProvider, listProviders, userSettings } from '../providers/registry.ts';
+import { encrypt, hashPassword, requireAuth, signToken, userIdOf, verifyPassword } from '../security.ts';
+import { toolCatalog } from '../tools/index.ts';
+import type { Graph } from '../types.ts';
+
+export const api = Router();
+
+const wrap = (fn: (req: Request, res: Response) => Promise<any> | any) => async (req: Request, res: Response) => {
+  try {
+    await fn(req, res);
+  } catch (e: any) {
+    if (e instanceof z.ZodError) return res.status(400).json({ error: e.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ') });
+    console.error(e);
+    if (!res.headersSent) res.status(500).json({ error: String(e?.message || e) });
+  }
+};
+
+const publicUser = (u: Record<string, any>) => ({ id: u.id, email: u.email, name: u.name, settings: parse(u.settings_json, {}), createdAt: u.created_at });
+
+// ================================================================ auth
+
+const Creds = z.object({ email: z.string().email().max(200), password: z.string().min(8).max(200), name: z.string().min(1).max(80).optional() });
+
+const attempts = new Map<string, { n: number; until: number }>();
+function throttled(key: string) {
+  const a = attempts.get(key);
+  return a && a.n >= 8 && a.until > Date.now();
+}
+function fail(key: string) {
+  const a = attempts.get(key) || { n: 0, until: 0 };
+  a.n++;
+  a.until = Date.now() + 10 * 60_000;
+  attempts.set(key, a);
+}
+
+api.get('/auth/status', (_req, res) => {
+  res.json({ hasUsers: !!get('SELECT 1 AS ok FROM users LIMIT 1'), allowSignup: process.env.SYNAPSE_DISABLE_SIGNUP !== '1' || !get('SELECT 1 AS ok FROM users LIMIT 1') });
+});
+
+api.post('/auth/register', wrap((req, res) => {
+  if (process.env.SYNAPSE_DISABLE_SIGNUP === '1' && get('SELECT 1 AS ok FROM users LIMIT 1')) return res.status(403).json({ error: 'Sign-ups are disabled' });
+  const b = Creds.parse(req.body);
+  const email = b.email.toLowerCase();
+  if (get('SELECT 1 AS ok FROM users WHERE email=?', email)) return res.status(409).json({ error: 'An account with this email already exists' });
+  const uid = newId('usr_');
+  sqlRun('INSERT INTO users (id,email,name,password_hash,settings_json,created_at) VALUES (?,?,?,?,?,?)', uid, email, b.name || email.split('@')[0], hashPassword(b.password), JSON.stringify({ defaultModel: { providerId: 'sandbox', model: 'sim-pro' } }), now());
+  res.json({ token: signToken(uid), user: publicUser(get('SELECT * FROM users WHERE id=?', uid)!) });
+}));
+
+api.post('/auth/login', wrap((req, res) => {
+  const b = Creds.omit({ name: true }).parse(req.body);
+  const email = b.email.toLowerCase();
+  const key = `${req.ip}|${email}`;
+  if (throttled(key)) return res.status(429).json({ error: 'Too many attempts. Try again in a few minutes.' });
+  const u = get('SELECT * FROM users WHERE email=?', email);
+  if (!u || !verifyPassword(b.password, u.password_hash)) {
+    fail(key);
+    return res.status(401).json({ error: 'Invalid email or password' });
+  }
+  attempts.delete(key);
+  res.json({ token: signToken(u.id), user: publicUser(u) });
+}));
+
+// Webhook trigger (public, token-protected)
+api.post('/hooks/:workflowId/:token', wrap((req, res) => {
+  const w = get('SELECT * FROM workflows WHERE id=?', req.params.workflowId);
+  const digest = (v: string) => crypto.createHash('sha256').update(v).digest();
+  if (!w || !crypto.timingSafeEqual(digest(String(w.webhook_token)), digest(String(req.params.token)))) return res.status(404).json({ error: 'Not found' });
+  const body = req.body ?? {};
+  const input = typeof body === 'string' ? body : body.input ?? JSON.stringify(body);
+  const runId = startRun({ userId: w.user_id, graph: parse(w.graph_json, { nodes: [], edges: [] }), workflowId: w.id, workflowName: w.name, input: String(input), trigger: 'webhook' });
+  res.json({ runId });
+}));
+
+api.use(requireAuth);
+api.use(library);
+
+api.get('/me', (req, res) => res.json(publicUser(get('SELECT * FROM users WHERE id=?', userIdOf(req))!)));
+
+api.patch('/me', wrap((req, res) => {
+  const uid = userIdOf(req);
+  const b = z
+    .object({
+      name: z.string().min(1).max(80).optional(),
+      settings: z.record(z.string(), z.any()).optional(),
+      currentPassword: z.string().optional(),
+      newPassword: z.string().min(8).max(200).optional(),
+    })
+    .parse(req.body);
+  const u = get('SELECT * FROM users WHERE id=?', uid)!;
+  if (b.newPassword) {
+    if (!b.currentPassword || !verifyPassword(b.currentPassword, u.password_hash)) return res.status(400).json({ error: 'Current password is incorrect' });
+    sqlRun('UPDATE users SET password_hash=? WHERE id=?', hashPassword(b.newPassword), uid);
+  }
+  if (b.name) sqlRun('UPDATE users SET name=? WHERE id=?', b.name, uid);
+  if (b.settings) sqlRun('UPDATE users SET settings_json=? WHERE id=?', JSON.stringify({ ...parse(u.settings_json, {}), ...b.settings }), uid);
+  res.json(publicUser(get('SELECT * FROM users WHERE id=?', uid)!));
+}));
+
+// ================================================================ meta
+
+api.get('/meta', (req, res) => {
+  res.json({ presets: [...PRESETS, DEMO_PRESET], tools: toolCatalog() });
+});
+
+api.get('/templates', (req, res) => res.json(templates(userIdOf(req))));
+
+api.get('/stats', (req, res) => {
+  const uid = userIdOf(req);
+  const totals = get(`SELECT COUNT(*) AS runs, COALESCE(SUM(tokens_in),0) AS tin, COALESCE(SUM(tokens_out),0) AS tout,
+    SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END) AS ok, SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed FROM runs WHERE user_id=?`, uid)!;
+  const plannerTotals = get(`SELECT COALESCE(SUM(json_extract(meta_json,'$.usage.input')),0) AS tin, COALESCE(SUM(json_extract(meta_json,'$.usage.output')),0) AS tout
+    FROM messages m JOIN sessions s ON s.id=m.session_id WHERE s.user_id=? AND m.role='assistant'`, uid)!;
+  const since = now() - 14 * 86400000;
+  const daily = all(`SELECT strftime('%Y-%m-%d', started_at/1000, 'unixepoch', 'localtime') AS day, COUNT(*) AS runs, SUM(tokens_in) AS tin, SUM(tokens_out) AS tout
+    FROM runs WHERE user_id=? AND started_at>? GROUP BY day ORDER BY day`, uid, since);
+  const byModel: Record<string, { input: number; output: number; calls: number; provider?: string }> = {};
+  for (const r of all('SELECT state_json FROM runs WHERE user_id=? ORDER BY started_at DESC LIMIT 300', uid)) {
+    const st = parse<any>(r.state_json, {});
+    for (const n of Object.values<any>(st.nodes || {})) {
+      const add = (model: string | undefined, provider: string | undefined, u: any) => {
+        if (!model || !u || !(u.input || u.output)) return;
+        const k = model;
+        byModel[k] ||= { input: 0, output: 0, calls: 0, provider };
+        byModel[k].input += u.input;
+        byModel[k].output += u.output;
+        byModel[k].calls++;
+      };
+      let wIn = 0;
+      let wOut = 0;
+      for (const w of Object.values<any>(n.workers || {})) {
+        add(w.model || n.model, w.provider || n.provider, w.usage);
+        wIn += w.usage?.input || 0;
+        wOut += w.usage?.output || 0;
+      }
+      add(n.model, n.provider, { input: (n.usage?.input || 0) - wIn, output: (n.usage?.output || 0) - wOut });
+    }
+  }
+  res.json({
+    runs: totals.runs,
+    completed: totals.ok || 0,
+    failed: totals.failed || 0,
+    tokensIn: totals.tin + plannerTotals.tin,
+    tokensOut: totals.tout + plannerTotals.tout,
+    workflows: get('SELECT COUNT(*) AS c FROM workflows WHERE user_id=?', uid)!.c,
+    sessions: get('SELECT COUNT(*) AS c FROM sessions WHERE user_id=?', uid)!.c,
+    daily,
+    byModel: Object.entries(byModel).map(([model, v]) => ({ model, ...v })).sort((a, b) => b.input + b.output - (a.input + a.output)),
+  });
+});
+
+// ================================================================ providers
+
+const providerOut = (p: ReturnType<typeof listProviders>[number]) => ({
+  id: p.id,
+  name: p.name,
+  kind: p.kind,
+  baseUrl: p.baseUrl,
+  hasKey: !!p.apiKey,
+  keyPreview: p.apiKey ? `${p.apiKey.slice(0, 4)}…${p.apiKey.slice(-4)}` : '',
+  models: p.models,
+  color: presetOf(p.kind).color,
+  logo: presetOf(p.kind).logo,
+  protocol: presetOf(p.kind).protocol,
+  builtin: p.kind === 'sandbox',
+});
+
+// Bring-your-own-subscription CLIs: installed? signed in?
+api.get('/cli/status', wrap(async (_req, res) => res.json(await allCliStatus())));
+api.get('/cli/:kind/status', wrap(async (req, res) => {
+  const kind = String(req.params.kind);
+  if (!isCliKind(kind)) return res.status(404).json({ error: 'Unknown CLI' });
+  res.json(await cliStatus(kind));
+}));
+api.post('/cli/:kind/login', wrap(async (req, res) => {
+  const kind = String(req.params.kind);
+  if (!isCliKind(kind)) return res.status(404).json({ error: 'Unknown CLI' });
+  res.json(cliLogin(kind));
+}));
+
+api.get('/providers', (req, res) => res.json(listProviders(userIdOf(req)).map(providerOut)));
+
+const ProviderBody = z.object({
+  name: z.string().min(1).max(60),
+  kind: z.string(),
+  baseUrl: z.string().max(500).optional(),
+  apiKey: z.string().max(4000).optional(),
+  headers: z.record(z.string(), z.string()).optional(),
+});
+
+/**
+ * "Custom" providers: figure out whether the endpoint speaks the OpenAI or the Anthropic API
+ * by trying to list models both ways. Returns the concrete kind plus the models found.
+ */
+async function detectCustom(b: { name: string; baseUrl?: string; apiKey?: string; headers?: Record<string, string> }, userId: string) {
+  const base = (b.baseUrl || '').trim().replace(/\/+$/, '');
+  const tries: { kind: string; baseUrl: string }[] = /anthropic|claude/i.test(base)
+    ? [{ kind: 'custom-anthropic', baseUrl: base.replace(/\/v1$/, '') }, { kind: 'custom-openai', baseUrl: base }]
+    : [{ kind: 'custom-openai', baseUrl: base }, ...(/\/v1$/.test(base) ? [] : [{ kind: 'custom-openai', baseUrl: `${base}/v1` }]), { kind: 'custom-anthropic', baseUrl: base.replace(/\/v1$/, '') }];
+  let firstErr = '';
+  for (const t of tries) {
+    try {
+      const models = await listModels({ id: 'test', userId, name: b.name, kind: t.kind, baseUrl: t.baseUrl, apiKey: b.apiKey || '', headers: b.headers || {}, models: [] });
+      return { ...t, models, protocol: t.kind === 'custom-anthropic' ? 'Anthropic' : 'OpenAI' };
+    } catch (e: any) {
+      firstErr ||= String(e?.message || e);
+    }
+  }
+  throw new Error(`Couldn't reach a compatible API at ${base || '(empty URL)'}: ${firstErr}`);
+}
+
+async function refreshModels(userId: string, pid: string) {
+  const p = getProvider(userId, pid)!;
+  const models = await listModels(p);
+  sqlRun('UPDATE providers SET models_json=? WHERE id=?', JSON.stringify(models), pid);
+  return models;
+}
+
+api.post('/providers/test', wrap(async (req, res) => {
+  const b = ProviderBody.parse(req.body);
+  const preset = presetOf(b.kind);
+  if (b.kind === 'custom') {
+    try {
+      const d = await detectCustom(b, userIdOf(req));
+      return res.json({ ok: true, models: d.models, detected: `${d.protocol}-compatible API at ${d.baseUrl}` });
+    } catch (e: any) {
+      return res.json({ ok: false, error: String(e?.message || e) });
+    }
+  }
+  try {
+    const models = await listModels({ id: 'test', userId: userIdOf(req), name: b.name, kind: b.kind, baseUrl: b.baseUrl || preset.baseUrl, apiKey: b.apiKey || '', headers: b.headers || {}, models: [] });
+    res.json({ ok: true, models });
+  } catch (e: any) {
+    res.json({ ok: false, error: String(e?.message || e) });
+  }
+}));
+
+api.post('/providers', wrap(async (req, res) => {
+  const uid = userIdOf(req);
+  const b = ProviderBody.parse(req.body);
+  if (b.kind === 'custom') {
+    if (!b.baseUrl?.trim()) return res.status(400).json({ error: 'Base URL is required' });
+    try {
+      const d = await detectCustom(b, uid);
+      b.kind = d.kind;
+      b.baseUrl = d.baseUrl;
+    } catch (e: any) {
+      return res.status(400).json({ error: String(e?.message || e) });
+    }
+  }
+  const preset = presetOf(b.kind);
+  const baseUrl = (b.baseUrl || preset.baseUrl).trim();
+  if (!baseUrl) return res.status(400).json({ error: 'Base URL is required for custom providers' });
+  if (preset.keyRequired && !b.apiKey) return res.status(400).json({ error: 'API key is required' });
+  const pid = newId('prv_');
+  sqlRun('INSERT INTO providers (id,user_id,name,kind,base_url,api_key_enc,headers_json,created_at) VALUES (?,?,?,?,?,?,?,?)', pid, uid, b.name, b.kind, baseUrl, b.apiKey ? encrypt(b.apiKey) : null, JSON.stringify(b.headers || {}), now());
+  let warning: string | undefined;
+  try {
+    const models = await refreshModels(uid, pid);
+    // First real provider becomes the default.
+    const s = userSettings(uid);
+    if ((!s.defaultModel || s.defaultModel.providerId === 'sandbox') && models.length) {
+      sqlRun('UPDATE users SET settings_json=? WHERE id=?', JSON.stringify({ ...s, defaultModel: { providerId: pid, model: models[0].id } }), uid);
+    }
+  } catch (e: any) {
+    warning = `Saved, but listing models failed: ${e?.message || e}`;
+  }
+  res.json({ provider: providerOut(getProvider(uid, pid)!), warning });
+}));
+
+api.patch('/providers/:id', wrap(async (req, res) => {
+  const uid = userIdOf(req);
+  const p = get('SELECT * FROM providers WHERE id=? AND user_id=?', req.params.id, uid);
+  if (!p) return res.status(404).json({ error: 'Not found' });
+  const b = ProviderBody.partial().parse(req.body);
+  if (b.name) sqlRun('UPDATE providers SET name=? WHERE id=?', b.name, p.id);
+  if (b.baseUrl !== undefined) sqlRun('UPDATE providers SET base_url=? WHERE id=?', b.baseUrl, p.id);
+  if (b.apiKey) sqlRun('UPDATE providers SET api_key_enc=? WHERE id=?', encrypt(b.apiKey), p.id);
+  if (b.headers) sqlRun('UPDATE providers SET headers_json=? WHERE id=?', JSON.stringify(b.headers), p.id);
+  res.json(providerOut(getProvider(uid, p.id)!));
+}));
+
+api.post('/providers/:id/refresh', wrap(async (req, res) => {
+  const uid = userIdOf(req);
+  if (!get('SELECT 1 AS ok FROM providers WHERE id=? AND user_id=?', req.params.id, uid)) return res.status(404).json({ error: 'Not found' });
+  await refreshModels(uid, String(req.params.id));
+  res.json(providerOut(getProvider(uid, String(req.params.id))!));
+}));
+
+api.post('/providers/:id/models', wrap((req, res) => {
+  // manually add a model id (for endpoints without /models)
+  const uid = userIdOf(req);
+  const p = get('SELECT * FROM providers WHERE id=? AND user_id=?', req.params.id, uid);
+  if (!p) return res.status(404).json({ error: 'Not found' });
+  const { id: mid } = z.object({ id: z.string().min(1).max(200) }).parse(req.body);
+  const models = parse<any[]>(p.models_json, []);
+  if (!models.some((m) => m.id === mid)) models.push({ id: mid, name: mid });
+  sqlRun('UPDATE providers SET models_json=? WHERE id=?', JSON.stringify(models), p.id);
+  res.json(providerOut(getProvider(uid, p.id)!));
+}));
+
+api.delete('/providers/:id', wrap((req, res) => {
+  sqlRun('DELETE FROM providers WHERE id=? AND user_id=?', req.params.id, userIdOf(req));
+  res.json({ ok: true });
+}));
+
+// ================================================================ workflows
+
+const GraphSchema = z.object({
+  nodes: z.array(z.object({ id: z.string(), type: z.string(), position: z.object({ x: z.number(), y: z.number() }), data: z.record(z.string(), z.any()) })),
+  edges: z.array(z.object({ id: z.string(), source: z.string(), target: z.string(), sourceHandle: z.string().nullish(), targetHandle: z.string().nullish() })),
+});
+
+const workflowOut = (w: Record<string, any>, withGraph = true) => {
+  const graph = parse<Graph>(w.graph_json, { nodes: [], edges: [] });
+  const trig = graph.nodes.find((n) => n.type === 'trigger');
+  const last = get('SELECT id,status,started_at,tokens_in,tokens_out FROM runs WHERE workflow_id=? ORDER BY started_at DESC LIMIT 1', w.id);
+  return {
+    id: w.id,
+    name: w.name,
+    description: w.description,
+    ...(withGraph ? { graph } : {}),
+    stats: { nodes: graph.nodes.length, agents: graph.nodes.filter((n) => n.type === 'agent').length },
+    preview: graph.nodes.map((n) => ({ type: n.type, x: n.position.x, y: n.position.y })),
+    trigger: trig ? { mode: trig.data?.mode || 'manual', schedule: trig.data?.schedule, enabled: trig.data?.enabled !== false, nextRun: trig.data?.mode === 'schedule' ? nextRunOf(w) : null, describe: trig.data?.mode === 'schedule' ? describeSchedule(trig.data?.schedule) : null } : null,
+    webhookToken: w.webhook_token,
+    lastRun: last ? { id: last.id, status: last.status, startedAt: last.started_at, tokensIn: last.tokens_in, tokensOut: last.tokens_out } : null,
+    createdAt: w.created_at,
+    updatedAt: w.updated_at,
+  };
+};
+
+api.get('/workflows', (req, res) => res.json(all('SELECT * FROM workflows WHERE user_id=? ORDER BY updated_at DESC', userIdOf(req)).map((w) => workflowOut(w, false))));
+
+api.get('/workflows/:id', (req, res) => {
+  const w = get('SELECT * FROM workflows WHERE id=? AND user_id=?', req.params.id, userIdOf(req));
+  if (!w) return res.status(404).json({ error: 'Not found' });
+  res.json(workflowOut(w));
+});
+
+api.post('/workflows', wrap((req, res) => {
+  const uid = userIdOf(req);
+  const b = z.object({ name: z.string().min(1).max(120), description: z.string().max(500).optional(), graph: GraphSchema.optional(), layout: z.boolean().optional() }).parse(req.body);
+  let graph: Graph = (b.graph as Graph) || {
+    nodes: [{ id: newId('tri_'), type: 'trigger', position: { x: 0, y: 0 }, data: { label: 'Trigger', mode: 'manual' } }],
+    edges: [],
+  };
+  if (b.layout) graph = layoutGraph(graph);
+  const wid = newId('wf_');
+  sqlRun('INSERT INTO workflows (id,user_id,name,description,graph_json,webhook_token,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)', wid, uid, b.name, b.description || '', JSON.stringify(graph), crypto.randomBytes(18).toString('base64url'), now(), now());
+  res.json(workflowOut(get('SELECT * FROM workflows WHERE id=?', wid)!));
+}));
+
+api.put('/workflows/:id', wrap((req, res) => {
+  const uid = userIdOf(req);
+  const w = get('SELECT * FROM workflows WHERE id=? AND user_id=?', req.params.id, uid);
+  if (!w) return res.status(404).json({ error: 'Not found' });
+  const b = z.object({ name: z.string().min(1).max(120).optional(), description: z.string().max(500).optional(), graph: GraphSchema.optional() }).parse(req.body);
+  sqlRun('UPDATE workflows SET name=?, description=?, graph_json=?, updated_at=? WHERE id=?', b.name ?? w.name, b.description ?? w.description, b.graph ? JSON.stringify(b.graph) : w.graph_json, now(), w.id);
+  if (b.graph) {
+    // A changed schedule counts from now: no catch-up run for times that passed under the old one.
+    const key = (g: Graph) => { const t = scheduleTrigger(g); return t ? JSON.stringify([t.data?.schedule, t.data?.enabled]) : ''; };
+    if (key(b.graph as Graph) !== key(parse<Graph>(w.graph_json, { nodes: [], edges: [] }))) sqlRun('UPDATE workflows SET last_scheduled_at=? WHERE id=?', now(), w.id);
+  }
+  res.json(workflowOut(get('SELECT * FROM workflows WHERE id=?', w.id)!));
+}));
+
+// ================================================================ schedules
+
+const ScheduleSchema = z.object({
+  every: z.enum(['once', 'interval', 'hourly', 'daily', 'weekdays', 'weekly', 'monthly']),
+  time: z.string().regex(/^\d{1,2}:\d{2}$/).optional(),
+  days: z.array(z.enum(['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'])).max(7).optional(),
+  day: z.string().optional(),
+  minutes: z.number().int().min(1).max(10080).optional(),
+  at: z.string().max(40).optional(),
+  dayOfMonth: z.number().int().min(1).max(31).optional(),
+});
+
+const scheduleOut = (w: Record<string, any>) => {
+  const graph = parse<Graph>(w.graph_json, { nodes: [], edges: [] });
+  const trig = scheduleTrigger(graph)!;
+  const last = get(`SELECT id,status,started_at,finished_at,trigger FROM runs WHERE workflow_id=? ORDER BY started_at DESC LIMIT 1`, w.id);
+  const count = get(`SELECT COUNT(*) AS n FROM runs WHERE workflow_id=? AND trigger='schedule'`, w.id)?.n || 0;
+  const session = get('SELECT id, title FROM sessions WHERE workflow_id=? AND user_id=? ORDER BY updated_at DESC LIMIT 1', w.id, w.user_id);
+  return {
+    workflowId: w.id,
+    name: w.name,
+    description: w.description,
+    schedule: trig.data?.schedule || { every: 'daily', time: '09:00' },
+    enabled: trig.data?.enabled !== false,
+    input: trig.data?.input || '',
+    describe: describeSchedule(trig.data?.schedule),
+    nextRun: nextRunOf(w),
+    lastRun: last ? { id: last.id, status: last.status, startedAt: last.started_at, finishedAt: last.finished_at, trigger: last.trigger } : null,
+    scheduledRuns: count,
+    agents: graph.nodes.filter((n) => n.type === 'agent').length,
+    session: session ? { id: session.id, title: session.title } : null,
+  };
+};
+
+api.get('/schedules', (req, res) => {
+  const rows = all('SELECT * FROM workflows WHERE user_id=? ORDER BY updated_at DESC', userIdOf(req)).filter((w) => scheduleTrigger(parse<Graph>(w.graph_json, { nodes: [], edges: [] })));
+  res.json(rows.map(scheduleOut).sort((a, b) => (a.nextRun ?? Infinity) - (b.nextRun ?? Infinity)));
+});
+
+/** Pause/resume a schedule, change when it runs or what input it starts with. */
+api.patch('/schedules/:id', wrap((req, res) => {
+  const uid = userIdOf(req);
+  const w = get('SELECT * FROM workflows WHERE id=? AND user_id=?', req.params.id, uid);
+  if (!w) return res.status(404).json({ error: 'Not found' });
+  const b = z.object({ enabled: z.boolean().optional(), schedule: ScheduleSchema.optional(), input: z.string().max(20000).optional() }).parse(req.body);
+  const graph = parse<Graph>(w.graph_json, { nodes: [], edges: [] });
+  let trig = graph.nodes.find((n) => n.type === 'trigger');
+  if (!trig) return res.status(400).json({ error: 'This workflow has no trigger' });
+  trig.data = { ...trig.data, mode: 'schedule', ...(b.enabled !== undefined ? { enabled: b.enabled } : {}), ...(b.schedule ? { schedule: b.schedule } : {}), ...(b.input !== undefined ? { input: b.input } : {}) };
+  sqlRun('UPDATE workflows SET graph_json=?, updated_at=?, last_scheduled_at=? WHERE id=?', JSON.stringify(graph), now(), now(), w.id);
+  res.json(scheduleOut(get('SELECT * FROM workflows WHERE id=?', w.id)!));
+}));
+
+/** Remove the schedule (the workflow stays, with a manual trigger). */
+api.delete('/schedules/:id', wrap((req, res) => {
+  const uid = userIdOf(req);
+  const w = get('SELECT * FROM workflows WHERE id=? AND user_id=?', req.params.id, uid);
+  if (!w) return res.status(404).json({ error: 'Not found' });
+  const graph = parse<Graph>(w.graph_json, { nodes: [], edges: [] });
+  const trig = scheduleTrigger(graph);
+  if (trig) trig.data = { ...trig.data, mode: 'manual' };
+  sqlRun('UPDATE workflows SET graph_json=?, updated_at=? WHERE id=?', JSON.stringify(graph), now(), w.id);
+  res.json({ ok: true });
+}));
+
+api.post('/schedules/:id/run', wrap((req, res) => {
+  const uid = userIdOf(req);
+  const w = get('SELECT * FROM workflows WHERE id=? AND user_id=?', req.params.id, uid);
+  if (!w) return res.status(404).json({ error: 'Not found' });
+  res.json({ runId: fireWorkflow(w, 'manual') });
+}));
+
+api.post('/workflows/:id/duplicate', wrap((req, res) => {
+  const uid = userIdOf(req);
+  const w = get('SELECT * FROM workflows WHERE id=? AND user_id=?', req.params.id, uid);
+  if (!w) return res.status(404).json({ error: 'Not found' });
+  const wid = newId('wf_');
+  sqlRun('INSERT INTO workflows (id,user_id,name,description,graph_json,webhook_token,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)', wid, uid, `${w.name} (copy)`, w.description, w.graph_json, crypto.randomBytes(18).toString('base64url'), now(), now());
+  res.json(workflowOut(get('SELECT * FROM workflows WHERE id=?', wid)!));
+}));
+
+api.delete('/workflows/:id', wrap((req, res) => {
+  sqlRun('DELETE FROM workflows WHERE id=? AND user_id=?', req.params.id, userIdOf(req));
+  res.json({ ok: true });
+}));
+
+api.post('/workflows/:id/run', wrap((req, res) => {
+  const uid = userIdOf(req);
+  const w = get('SELECT * FROM workflows WHERE id=? AND user_id=?', req.params.id, uid);
+  if (!w) return res.status(404).json({ error: 'Not found' });
+  const b = z.object({ input: z.string().max(200000).optional(), graph: GraphSchema.optional() }).parse(req.body ?? {});
+  const graph = (b.graph as Graph) || parse<Graph>(w.graph_json, { nodes: [], edges: [] });
+  if (!graph.nodes.length) return res.status(400).json({ error: 'Workflow is empty' });
+  const trig = graph.nodes.find((n) => n.type === 'trigger');
+  const runId = startRun({ userId: uid, graph, workflowId: w.id, workflowName: w.name, input: b.input ?? trig?.data?.input ?? '', trigger: 'manual' });
+  res.json({ runId });
+}));
+
+// ================================================================ runs
+
+const runOut = (r: Record<string, any>, full = false) => ({
+  id: r.id,
+  workflowId: r.workflow_id,
+  sessionId: r.session_id,
+  workflowName: r.workflow_name,
+  trigger: r.trigger,
+  status: getLiveRun(r.id)?.state.status || r.status,
+  input: full ? r.input : String(r.input || '').slice(0, 200),
+  tokensIn: getLiveRun(r.id)?.state.usage.input ?? r.tokens_in,
+  tokensOut: getLiveRun(r.id)?.state.usage.output ?? r.tokens_out,
+  error: r.error,
+  startedAt: r.started_at,
+  finishedAt: r.finished_at,
+  ...(full ? { graph: parse(r.graph_json, { nodes: [], edges: [] }), state: getLiveRun(r.id)?.state || parse(r.state_json, {}) } : {}),
+});
+
+api.get('/runs', (req, res) => {
+  const uid = userIdOf(req);
+  const wf = req.query.workflowId ? String(req.query.workflowId) : null;
+  const rows = wf
+    ? all('SELECT * FROM runs WHERE user_id=? AND workflow_id=? ORDER BY started_at DESC LIMIT 200', uid, wf)
+    : all('SELECT * FROM runs WHERE user_id=? ORDER BY started_at DESC LIMIT 200', uid);
+  res.json(rows.map((r) => runOut(r)));
+});
+
+api.get('/runs/:id', (req, res) => {
+  const r = get('SELECT * FROM runs WHERE id=? AND user_id=?', req.params.id, userIdOf(req));
+  if (!r) return res.status(404).json({ error: 'Not found' });
+  res.json(runOut(r, true));
+});
+
+/** NDJSON stream: a snapshot, then live events until the run ends. */
+api.get('/runs/:id/stream', (req, res) => {
+  const r = get('SELECT * FROM runs WHERE id=? AND user_id=?', req.params.id, userIdOf(req));
+  if (!r) return res.status(404).json({ error: 'Not found' });
+  res.setHeader('Content-Type', 'application/x-ndjson');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders();
+  const lr = getLiveRun(r.id);
+  const write = (o: unknown) => res.write(JSON.stringify(o) + '\n');
+  write({ type: 'snapshot', state: lr?.state || parse(r.state_json, {}), graph: parse(r.graph_json, {}) });
+  if (!lr || ['completed', 'failed', 'cancelled'].includes(lr.state.status)) return res.end();
+  const ping = setInterval(() => write({ type: 'ping' }), 15000);
+  const unsub = subscribe(r.id, (e: RunEvent) => {
+    write(e);
+    if (e.type === 'run:done') {
+      clearInterval(ping);
+      unsub();
+      res.end();
+    }
+  });
+  req.on('close', () => {
+    clearInterval(ping);
+    unsub();
+  });
+});
+
+api.post('/runs/:id/approve', wrap((req, res) => {
+  if (!get('SELECT 1 AS ok FROM runs WHERE id=? AND user_id=?', req.params.id, userIdOf(req))) return res.status(404).json({ error: 'Not found' });
+  const b = z.object({ nodeId: z.string(), approved: z.boolean() }).parse(req.body);
+  res.json({ ok: decideApproval(String(req.params.id), b.nodeId, b.approved) });
+}));
+
+api.post('/runs/:id/cancel', wrap((req, res) => {
+  if (!get('SELECT 1 AS ok FROM runs WHERE id=? AND user_id=?', req.params.id, userIdOf(req))) return res.status(404).json({ error: 'Not found' });
+  res.json({ ok: cancelRun(String(req.params.id)) });
+}));
+
+api.delete('/runs/:id', wrap((req, res) => {
+  sqlRun("DELETE FROM runs WHERE id=? AND user_id=? AND status NOT IN ('running','waiting')", req.params.id, userIdOf(req));
+  res.json({ ok: true });
+}));
+
+/** Serve a run's HTML artifact standalone (open in new tab). */
+// ---- source files: extracted from agent output, editable by the user (edits are stored per run)
+const savedFiles = (runId: string) => all('SELECT path, content, deleted, updated_at FROM run_files WHERE run_id=?', runId).map((f) => ({ path: f.path, content: f.content, deleted: !!f.deleted, updatedAt: f.updated_at }));
+const FilePath = z.string().trim().min(1).max(300).refine((p) => !p.split('/').some((seg) => seg === '..' || seg === ''), 'Invalid path');
+
+api.get('/runs/:id/files', (req, res) => {
+  if (!get('SELECT 1 AS ok FROM runs WHERE id=? AND user_id=?', req.params.id, userIdOf(req))) return res.status(404).json({ error: 'Not found' });
+  const id = String(req.params.id);
+  res.json([...baseFilesOf(id).map((f) => ({ ...f, base: true })), ...savedFiles(id)]);
+});
+api.put('/runs/:id/files', wrap((req, res) => {
+  if (!get('SELECT 1 AS ok FROM runs WHERE id=? AND user_id=?', req.params.id, userIdOf(req))) return res.status(404).json({ error: 'Not found' });
+  const b = z.object({ path: FilePath, content: z.string().max(2_000_000), deleted: z.boolean().optional() }).parse(req.body);
+  const path = b.path.replace(/^\.?\//, '');
+  sqlRun('INSERT INTO run_files (run_id,path,content,deleted,updated_at) VALUES (?,?,?,?,?) ON CONFLICT(run_id,path) DO UPDATE SET content=excluded.content, deleted=excluded.deleted, updated_at=excluded.updated_at', req.params.id, path, b.content, b.deleted ? 1 : 0, now());
+  commitEdit(String(req.params.id), path, b.deleted ? null : b.content);
+  res.json(savedFiles(String(req.params.id)));
+}));
+api.delete('/runs/:id/files', wrap((req, res) => {
+  // Revert: forget the user's edit (the agent's version shows again).
+  if (!get('SELECT 1 AS ok FROM runs WHERE id=? AND user_id=?', req.params.id, userIdOf(req))) return res.status(404).json({ error: 'Not found' });
+  const path = String(req.query.path || '');
+  sqlRun('DELETE FROM run_files WHERE run_id=? AND path=?', req.params.id, path);
+  commitEdit(String(req.params.id), path, projectFiles(String(req.params.id)).find((f) => f.path === path)?.content ?? null);
+  res.json(savedFiles(String(req.params.id)));
+}));
+
+api.get('/runs/:id/artifact', (req, res) => {
+  const r = get('SELECT * FROM runs WHERE id=? AND user_id=?', req.params.id, userIdOf(req));
+  if (!r) return res.status(404).end();
+  const st: any = getLiveRun(r.id)?.state || parse(r.state_json, {});
+  let html = req.query.node ? st.nodes?.[String(req.query.node)]?.html : st.html;
+  if (!req.query.node && (r.base_run_id || savedFiles(r.id).length)) html = bundleHtml(projectFiles(r.id)) || html;
+  if (!html) return res.status(404).send('No artifact');
+  res.setHeader('Content-Security-Policy', 'sandbox allow-scripts allow-forms allow-modals allow-popups');
+  res.type('html').send(html);
+});
+
+// ================================================================ chat sessions
+
+const sessionOut = (s: Record<string, any>) => ({
+  id: s.id,
+  title: s.title,
+  workflowId: s.workflow_id,
+  tokensIn: s.tokens_in,
+  tokensOut: s.tokens_out,
+  createdAt: s.created_at,
+  updatedAt: s.updated_at,
+  projectId: s.project_id || null,
+  runs: get('SELECT COUNT(*) AS c FROM runs WHERE session_id=?', s.id)!.c,
+});
+
+// ---- projects: folders that group chat sessions
+const projectOut = (p: Record<string, any>) => ({ id: p.id, name: p.name, color: p.color, instructions: p.instructions, createdAt: p.created_at, updatedAt: p.updated_at });
+const ProjectBody = z.object({ name: z.string().trim().min(1).max(80), color: z.string().regex(/^#[0-9a-f]{6}$/i).optional(), instructions: z.string().max(8000).optional() });
+
+api.get('/projects', (req, res) => res.json(all('SELECT * FROM projects WHERE user_id=? ORDER BY name COLLATE NOCASE', userIdOf(req)).map(projectOut)));
+api.post('/projects', wrap((req, res) => {
+  const b = ProjectBody.parse(req.body);
+  const pid = newId('prj_');
+  sqlRun('INSERT INTO projects (id,user_id,name,color,instructions,created_at,updated_at) VALUES (?,?,?,?,?,?,?)', pid, userIdOf(req), b.name, b.color || '#b79cff', b.instructions || '', now(), now());
+  res.json(projectOut(get('SELECT * FROM projects WHERE id=?', pid)!));
+}));
+api.patch('/projects/:id', wrap((req, res) => {
+  const uid = userIdOf(req);
+  const p = get('SELECT * FROM projects WHERE id=? AND user_id=?', req.params.id, uid);
+  if (!p) return res.status(404).json({ error: 'Not found' });
+  const b = ProjectBody.partial().parse(req.body);
+  sqlRun('UPDATE projects SET name=?, color=?, instructions=?, updated_at=? WHERE id=?', b.name ?? p.name, b.color ?? p.color, b.instructions ?? p.instructions, now(), p.id);
+  res.json(projectOut(get('SELECT * FROM projects WHERE id=?', p.id)!));
+}));
+api.delete('/projects/:id', wrap((req, res) => {
+  const uid = userIdOf(req);
+  // Sessions are kept; they just move out of the folder.
+  sqlRun('UPDATE sessions SET project_id=NULL WHERE project_id=? AND user_id=?', req.params.id, uid);
+  sqlRun('DELETE FROM projects WHERE id=? AND user_id=?', req.params.id, uid);
+  res.json({ ok: true });
+}));
+const ownedProject = (req: any) => get('SELECT * FROM projects WHERE id=? AND user_id=?', req.params.id, userIdOf(req));
+
+/** Everything the Project page shows except file contents. */
+api.get('/projects/:id/overview', (req, res) => {
+  const p = ownedProject(req);
+  if (!p) return res.status(404).json({ error: 'Not found' });
+  ensureWorkspace(p.id);
+  const sessions = all('SELECT * FROM sessions WHERE project_id=? ORDER BY updated_at DESC', p.id).map(sessionOut);
+  const changes = all('SELECT c.*, s.title AS session_title FROM project_changes c LEFT JOIN sessions s ON s.id=c.session_id WHERE c.project_id=? ORDER BY c.created_at DESC LIMIT 200', p.id).map((c) => ({
+    id: c.id, source: c.source, summary: c.summary, sessionId: c.session_id, sessionTitle: c.session_title, runId: c.run_id, createdAt: c.created_at,
+    files: parse<FileChange[]>(c.files_json, []).map((f) => ({ path: f.path, kind: f.kind })),
+  }));
+  const files = all('SELECT path, LENGTH(content) AS size, updated_at FROM project_files WHERE project_id=?', p.id);
+  const runs = get('SELECT COUNT(*) AS n, COALESCE(SUM(r.tokens_in),0) AS ti, COALESCE(SUM(r.tokens_out),0) AS tout FROM runs r JOIN sessions s ON s.id=r.session_id WHERE s.project_id=?', p.id)!;
+  res.json({
+    project: projectOut(p), sessions, changes, notes: projectNotes(p.id),
+    stats: { files: files.length, bytes: files.reduce((n, f) => n + f.size, 0), runs: runs.n, tokensIn: runs.ti, tokensOut: runs.tout },
+  });
+});
+api.get('/projects/:id/files', (req, res) => {
+  const p = ownedProject(req);
+  if (!p) return res.status(404).json({ error: 'Not found' });
+  ensureWorkspace(p.id);
+  res.json(workspaceFiles(p.id));
+});
+api.put('/projects/:id/files', wrap((req, res) => {
+  const p = ownedProject(req);
+  if (!p) return res.status(404).json({ error: 'Not found' });
+  const b = z.object({ path: FilePath, content: z.string().max(2_000_000), deleted: z.boolean().optional() }).parse(req.body);
+  applyWorkspaceChange(p.id, { source: 'edit', summary: b.deleted ? `Deleted ${b.path}` : `Edited ${b.path}`, files: [{ path: b.path, after: b.deleted ? null : b.content }] });
+  res.json(workspaceFiles(p.id));
+}));
+api.get('/projects/:id/changes/:cid', (req, res) => {
+  const p = ownedProject(req);
+  const c = p && get('SELECT * FROM project_changes WHERE id=? AND project_id=?', req.params.cid, p.id);
+  if (!c) return res.status(404).json({ error: 'Not found' });
+  res.json({ id: c.id, summary: c.summary, createdAt: c.created_at, files: parse<FileChange[]>(c.files_json, []) });
+});
+/** Undo one change: put back each file as it was before it (files changed again since are restored too). */
+api.post('/projects/:id/changes/:cid/revert', wrap((req, res) => {
+  const p = ownedProject(req);
+  const c = p && get('SELECT * FROM project_changes WHERE id=? AND project_id=?', req.params.cid, p.id);
+  if (!c) return res.status(404).json({ error: 'Not found' });
+  const files = parse<FileChange[]>(c.files_json, []).map((f) => ({ path: f.path, after: f.before }));
+  const applied = applyWorkspaceChange(p.id, { source: 'edit', summary: `Reverted: ${c.summary}`, files });
+  res.json({ reverted: applied.length });
+}));
+api.get('/projects/:id/download', wrap(async (req, res) => {
+  const p = ownedProject(req);
+  if (!p) return res.status(404).json({ error: 'Not found' });
+  const { default: JSZip } = await import('jszip');
+  const zip = new JSZip();
+  for (const f of workspaceFiles(p.id)) zip.file(f.path, f.content);
+  const buf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  res.setHeader('Content-Disposition', `attachment; filename="${String(p.name).replace(/[^\w.-]+/g, '-').toLowerCase() || 'project'}.zip"`);
+  res.type('application/zip').send(buf);
+}));
+const NoteBody = z.object({ title: z.string().trim().min(1).max(120), content: z.string().trim().min(1).max(8000) });
+api.post('/projects/:id/notes', wrap((req, res) => {
+  const p = ownedProject(req);
+  if (!p) return res.status(404).json({ error: 'Not found' });
+  const b = NoteBody.parse(req.body);
+  sqlRun('INSERT INTO project_notes (id,project_id,session_id,run_id,title,content,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)', newId('pnt_'), p.id, null, null, b.title, b.content, now(), now());
+  res.json(projectNotes(p.id));
+}));
+api.patch('/projects/:id/notes/:nid', wrap((req, res) => {
+  const p = ownedProject(req);
+  if (!p) return res.status(404).json({ error: 'Not found' });
+  const b = NoteBody.partial().parse(req.body);
+  const n = get('SELECT * FROM project_notes WHERE id=? AND project_id=?', req.params.nid, p.id);
+  if (!n) return res.status(404).json({ error: 'Not found' });
+  sqlRun('UPDATE project_notes SET title=?, content=?, updated_at=? WHERE id=?', b.title ?? n.title, b.content ?? n.content, now(), n.id);
+  res.json(projectNotes(p.id));
+}));
+api.delete('/projects/:id/notes/:nid', wrap((req, res) => {
+  const p = ownedProject(req);
+  if (!p) return res.status(404).json({ error: 'Not found' });
+  sqlRun('DELETE FROM project_notes WHERE id=? AND project_id=?', req.params.nid, p.id);
+  res.json(projectNotes(p.id));
+}));
+
+const ownProject = (uid: string, pid: unknown) => (typeof pid === 'string' && pid && get('SELECT 1 AS ok FROM projects WHERE id=? AND user_id=?', pid, uid) ? pid : null);
+
+api.get('/sessions', (req, res) => res.json(all('SELECT * FROM sessions WHERE user_id=? ORDER BY updated_at DESC LIMIT 300', userIdOf(req)).map(sessionOut)));
+
+api.post('/sessions', wrap((req, res) => {
+  const uid = userIdOf(req);
+  const sid = newId('ses_');
+  sqlRun('INSERT INTO sessions (id,user_id,title,project_id,created_at,updated_at) VALUES (?,?,?,?,?,?)', sid, uid, String(req.body?.title || 'New session').slice(0, 120), ownProject(uid, req.body?.projectId), now(), now());
+  res.json(sessionOut(get('SELECT * FROM sessions WHERE id=?', sid)!));
+}));
+
+api.get('/sessions/:id', (req, res) => {
+  const s = get('SELECT * FROM sessions WHERE id=? AND user_id=?', req.params.id, userIdOf(req));
+  if (!s) return res.status(404).json({ error: 'Not found' });
+  const messages = all('SELECT * FROM messages WHERE session_id=? ORDER BY created_at', s.id).map((m) => ({ id: m.id, role: m.role, content: m.content, meta: parse(m.meta_json, {}), createdAt: m.created_at }));
+  const runs = all('SELECT * FROM runs WHERE session_id=? ORDER BY started_at', s.id).map((r) => runOut(r));
+  res.json({ ...sessionOut(s), messages, runs });
+});
+
+api.patch('/sessions/:id', wrap((req, res) => {
+  const uid = userIdOf(req);
+  const b = z.object({ title: z.string().min(1).max(120).optional(), projectId: z.string().nullable().optional() }).parse(req.body);
+  if (b.title) sqlRun('UPDATE sessions SET title=? WHERE id=? AND user_id=?', b.title, req.params.id, uid);
+  if (b.projectId !== undefined) {
+    const pid = b.projectId ? ownProject(uid, b.projectId) : null;
+    sqlRun('UPDATE sessions SET project_id=? WHERE id=? AND user_id=?', pid, req.params.id, uid);
+    // A chat moved into a project brings what it built into the project's shared code.
+    if (pid) {
+      ensureWorkspace(pid);
+      for (const r of all(`SELECT id FROM runs WHERE session_id=? AND status IN ('completed','failed') ORDER BY started_at`, req.params.id)) {
+        commitRun(r.id, 'import', true);
+        rememberRun(r.id, uid).catch(() => {});
+      }
+    }
+  }
+  res.json({ ok: true });
+}));
+
+api.delete('/sessions/:id', wrap((req, res) => {
+  sqlRun('DELETE FROM sessions WHERE id=? AND user_id=?', req.params.id, userIdOf(req));
+  res.json({ ok: true });
+}));
+
+/** Chat → plan a workflow (streamed) → save it → optionally run it. NDJSON response. */
+api.post('/sessions/:id/messages', async (req, res) => {
+  const uid = userIdOf(req);
+  const s = get('SELECT * FROM sessions WHERE id=? AND user_id=?', req.params.id, uid);
+  if (!s) return res.status(404).json({ error: 'Not found' });
+  let b;
+  try {
+    b = z.object({ content: z.string().min(1).max(50000), providerId: z.string().optional(), model: z.string().optional(), autoRun: z.boolean().default(true), attachments: z.array(z.string()).max(20).default([]), team: z.array(z.object({ providerId: z.string(), model: z.string() })).max(8).default([]), refs: z.array(z.string()).max(10).default([]) }).parse(req.body);
+  } catch (e: any) {
+    return res.status(400).json({ error: 'Invalid message' });
+  }
+  res.setHeader('Content-Type', 'application/x-ndjson');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders();
+  const write = (o: unknown) => res.write(JSON.stringify(o) + '\n');
+  const ctrl = new AbortController();
+  res.on('close', () => !res.writableEnded && ctrl.abort());
+
+  const history = all('SELECT role, content FROM messages WHERE session_id=? ORDER BY created_at', s.id).map((m) => ({ role: m.role as 'user' | 'assistant', content: m.content }));
+  const userMsgId = newId('msg_');
+  const files = uploadsFor(uid, b.attachments);
+  const skills = invokedSkills(uid, b.content);
+  for (const f of files) sqlRun('UPDATE uploads SET session_id=? WHERE id=?', s.id, f.id);
+  const userMeta = {
+    refs: b.refs.map((id) => ({ id, title: get('SELECT title FROM sessions WHERE id=? AND user_id=?', id, uid)?.title })).filter((r) => r.title),
+    attachments: files.map(({ text: _t, ...f }) => f),
+    skills: skills.map((k) => ({ name: k.name, title: k.title, color: k.color })),
+  };
+  sqlRun('INSERT INTO messages (id,session_id,role,content,meta_json,created_at) VALUES (?,?,?,?,?,?)', userMsgId, s.id, 'user', b.content, JSON.stringify(userMeta), now());
+  if (!history.length) sqlRun('UPDATE sessions SET title=? WHERE id=?', b.content.replace(/\s+/g, ' ').slice(0, 60), s.id);
+
+  const current = s.workflow_id ? parse<Graph | null>(get('SELECT graph_json FROM workflows WHERE id=?', s.workflow_id)?.graph_json, null) : null;
+  const ref = b.providerId ? { providerId: b.providerId, model: b.model } : userSettings(uid).plannerModel;
+  const project = latestProject(s.id);
+  const memory = s.project_id ? memoryBlock(s.project_id) : '';
+  // "@chat" references: what other chats of this user decided and produced.
+  const refs = b.refs.filter((id) => id !== s.id && get('SELECT 1 AS ok FROM sessions WHERE id=? AND user_id=?', id, uid));
+  const refsBlock = refs.map((id) => sessionDigest(id)).filter(Boolean).join('\n\n');
+  try {
+    write({ type: 'planner:start', userMessageId: userMsgId, userMeta });
+    const proj = s.project_id ? get('SELECT name, instructions FROM projects WHERE id=?', s.project_id) : null;
+    const parts: string[] = [];
+    if (proj?.instructions) parts.push(`Project "${proj.name}" guidelines (apply to everything you design):\n${proj.instructions}`);
+    if (skills.length) {
+      bumpSkillUse(skills.map((k) => k.id));
+      parts.push(
+        `The user invoked these skills. Attach each to the agent step(s) it applies to with "skills": ["name"] (usually the agent producing the main result):\n` +
+          skills.map((k) => `- /${k.name} — ${k.title}: ${k.description}`).join('\n'),
+      );
+    }
+    if (refsBlock) parts.push(`The user referenced earlier work with @ — use it:\n${refsBlock}`);
+    if (files.length) parts.push(`${attachmentsBlock(files, 24_000)}\n\n(The full attachments are passed to the workflow as part of its input; design steps that use them.)`);
+    const message = parts.length ? `${parts.join('\n\n---\n\n')}\n\n---\n\n${b.content}` : b.content;
+    const plan = await planWorkflow({ userId: uid, message, history, current, ref, team: b.team, project: project ? { tree: projectTree(project.files), count: project.files.length } : undefined, memory: memory || undefined, signal: ctrl.signal, onDelta: (text) => write({ type: 'planner:delta', text }) });
+    let workflowId = s.workflow_id as string | null;
+    const patch = plan.workflow?.patch && project ? project : null;
+    if (plan.workflow) {
+      // Scheduled runs start from the trigger's own input.
+      const t = scheduleTrigger(plan.workflow.graph);
+      if (t && !t.data?.input) t.data = { ...t.data, input: plan.workflow.input };
+    }
+    if (plan.workflow && patch) {
+      // A patch is its own workflow: the session keeps the workflow that built the project.
+      workflowId = newId('wf_');
+      sqlRun('INSERT INTO workflows (id,user_id,name,description,graph_json,webhook_token,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)', workflowId, uid, plan.workflow.name, plan.workflow.description, JSON.stringify(plan.workflow.graph), crypto.randomBytes(18).toString('base64url'), now(), now());
+    } else if (plan.workflow) {
+      if (workflowId && get('SELECT 1 AS ok FROM workflows WHERE id=?', workflowId)) {
+        sqlRun('UPDATE workflows SET name=?, description=?, graph_json=?, updated_at=? WHERE id=?', plan.workflow.name, plan.workflow.description, JSON.stringify(plan.workflow.graph), now(), workflowId);
+      } else {
+        workflowId = newId('wf_');
+        sqlRun('INSERT INTO workflows (id,user_id,name,description,graph_json,webhook_token,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)', workflowId, uid, plan.workflow.name, plan.workflow.description, JSON.stringify(plan.workflow.graph), crypto.randomBytes(18).toString('base64url'), now(), now());
+      }
+      sqlRun('UPDATE sessions SET workflow_id=? WHERE id=?', workflowId, s.id);
+    }
+    let runId: string | undefined;
+    // A scheduled workflow is armed, not run now; its first run is the next scheduled time.
+    const schedTrig = plan.workflow ? scheduleTrigger(plan.workflow.graph) : undefined;
+    const scheduled = schedTrig && schedTrig.data?.enabled !== false && !patch ? { describe: describeSchedule(schedTrig.data?.schedule), nextRun: 0 as number | null } : undefined;
+    if (scheduled && workflowId) {
+      sqlRun('UPDATE workflows SET last_scheduled_at=? WHERE id=?', now(), workflowId);
+      scheduled.nextRun = nextRunOf(get('SELECT * FROM workflows WHERE id=?', workflowId)!);
+    }
+    if (plan.workflow && b.autoRun && !scheduled) {
+      let input = files.length ? `${plan.workflow.input || b.content}\n\n${attachmentsBlock(files)}` : plan.workflow.input;
+      if (refsBlock) input += `\n\n# Referenced work\n${refsBlock}`;
+      runId = startRun({ userId: uid, graph: plan.workflow.graph, workflowId, workflowName: plan.workflow.name, sessionId: s.id, input, trigger: 'chat', defaultModel: ref, base: patch || undefined, memory: memory || undefined });
+    }
+    const meta = {
+      workflowId, workflow: plan.workflow, runId, usage: plan.usage, model: plan.model, provider: plan.provider,
+      patch: patch ? { baseRunId: patch.runId, files: patch.files.length } : undefined,
+      schedule: scheduled,
+    };
+    const msgId = newId('msg_');
+    sqlRun('INSERT INTO messages (id,session_id,role,content,meta_json,created_at) VALUES (?,?,?,?,?,?)', msgId, s.id, 'assistant', plan.reply, JSON.stringify(meta), now());
+    sqlRun('UPDATE sessions SET tokens_in=tokens_in+?, tokens_out=tokens_out+?, updated_at=? WHERE id=?', plan.usage.input, plan.usage.output, now(), s.id);
+    write({ type: 'planner:done', message: { id: msgId, role: 'assistant', content: plan.reply, meta, createdAt: now() } });
+  } catch (e: any) {
+    const msg = String(e?.message || e);
+    const msgId = newId('msg_');
+    sqlRun('INSERT INTO messages (id,session_id,role,content,meta_json,created_at) VALUES (?,?,?,?,?,?)', msgId, s.id, 'assistant', `⚠️ ${msg}`, JSON.stringify({ error: true }), now());
+    write({ type: 'error', error: msg });
+  }
+  res.end();
+});
+
+/** Re-run the session's workflow with an input. */
+api.post('/sessions/:id/run', wrap((req, res) => {
+  const uid = userIdOf(req);
+  const s = get('SELECT * FROM sessions WHERE id=? AND user_id=?', req.params.id, uid);
+  if (!s?.workflow_id) return res.status(404).json({ error: 'No workflow in this session' });
+  const w = get('SELECT * FROM workflows WHERE id=?', s.workflow_id);
+  if (!w) return res.status(404).json({ error: 'Workflow deleted' });
+  const input = String(req.body?.input ?? '');
+  const runId = startRun({ userId: uid, graph: parse(w.graph_json, { nodes: [], edges: [] }), workflowId: w.id, workflowName: w.name, sessionId: s.id, input, trigger: 'chat' });
+  res.json({ runId });
+}));

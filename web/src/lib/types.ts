@@ -1,0 +1,199 @@
+export type { RunState, RunEvent, NodeRunState, WorkerState, ToolTrace, NodeStatus, RunStatus, TokenUsage } from '@shared/reducer.ts';
+
+export type NodeType = 'trigger' | 'agent' | 'tool' | 'condition' | 'approval' | 'output';
+
+export interface GraphNode {
+  id: string;
+  type: NodeType;
+  position: { x: number; y: number };
+  data: Record<string, any>;
+}
+export interface GraphEdge {
+  id: string;
+  source: string;
+  target: string;
+  sourceHandle?: string | null;
+  targetHandle?: string | null;
+}
+export interface Graph {
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+}
+
+export interface User {
+  id: string;
+  email: string;
+  name: string;
+  settings: { defaultModel?: ModelRef; plannerModel?: ModelRef };
+  createdAt: number;
+}
+
+export interface ModelRef {
+  providerId?: string;
+  model?: string;
+}
+
+export interface ModelInfo {
+  id: string;
+  name: string;
+  contextWindow?: number;
+  maxOutput?: number;
+}
+
+export interface Provider {
+  id: string;
+  name: string;
+  kind: string;
+  baseUrl: string;
+  hasKey: boolean;
+  keyPreview: string;
+  models: ModelInfo[];
+  color: string;
+  logo?: string;
+  protocol?: string;
+  builtin: boolean;
+}
+
+export interface CliStatus {
+  kind: string;
+  bin: string;
+  installed: boolean;
+  path?: string;
+  version?: string;
+  auth: { ok: boolean | null; detail: string };
+  install: string;
+  loginHint: string;
+  canLogin: boolean;
+}
+
+export interface Preset {
+  kind: string;
+  label: string;
+  protocol: string;
+  baseUrl: string;
+  keyRequired: boolean;
+  docs?: string;
+  color: string;
+  group: 'api' | 'subscription' | 'local' | 'custom';
+  logo?: string;
+  blurb?: string;
+  hidden?: boolean;
+}
+
+export interface ToolInfo {
+  name: string;
+  label: string;
+  category: 'web' | 'security' | 'data';
+  description: string;
+  parameters: { properties?: Record<string, { type: string; description?: string }>; required?: string[] };
+}
+
+export interface WorkflowSummary {
+  id: string;
+  name: string;
+  description: string;
+  graph?: Graph;
+  stats: { nodes: number; agents: number };
+  preview: { type: NodeType; x: number; y: number }[];
+  trigger: { mode: string; schedule?: any; nextRun?: number | null } | null;
+  webhookToken: string;
+  lastRun: { id: string; status: string; startedAt: number; tokensIn: number; tokensOut: number } | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface RunSummary {
+  id: string;
+  workflowId: string | null;
+  sessionId: string | null;
+  workflowName: string;
+  trigger: string;
+  status: string;
+  input: string;
+  tokensIn: number;
+  tokensOut: number;
+  error?: string;
+  startedAt: number;
+  finishedAt?: number;
+}
+
+export interface SessionSummary {
+  id: string;
+  title: string;
+  workflowId: string | null;
+  tokensIn: number;
+  tokensOut: number;
+  createdAt: number;
+  updatedAt: number;
+  runs: number;
+  projectId?: string | null;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  color: string;
+  instructions: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  meta: {
+    workflowId?: string;
+    /** Follow-up that changed the session's existing project instead of rebuilding it. */
+    patch?: { baseRunId: string; files: number };
+    /** The planned workflow was armed on a schedule instead of run now. */
+    schedule?: { describe: string; nextRun: number | null };
+    /** Posted by the scheduler when a scheduled run starts. */
+    scheduled?: boolean;
+    /** Other chats referenced with @. */
+    refs?: { id: string; title: string }[];
+    workflow?: { name: string; description: string; input: string; graph: Graph } | null;
+    runId?: string;
+    usage?: { input: number; output: number };
+    model?: string;
+    provider?: string;
+    error?: boolean;
+    attachments?: (Upload & { kind: string })[];
+    pendingAttachments?: number;
+    skills?: { name: string; title: string; color: string }[];
+  };
+  createdAt: number;
+}
+
+export interface Template {
+  key: string;
+  name: string;
+  description: string;
+  icon: string;
+  input: string;
+  graph: Graph;
+}
+
+export interface Skill {
+  id: string;
+  name: string;
+  title: string;
+  description: string;
+  instructions: string;
+  tools: string[];
+  color: string;
+  uses: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface Upload {
+  id: string;
+  name: string;
+  mime: string;
+  size: number;
+  kind: 'text' | 'document' | 'spreadsheet' | 'presentation' | 'archive' | 'image' | 'media' | 'binary';
+  note?: string | null;
+  chars: number;
+  createdAt: number;
+}

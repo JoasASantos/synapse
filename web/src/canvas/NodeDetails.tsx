@@ -1,0 +1,187 @@
+import clsx from 'clsx';
+import { AnimatePresence, motion } from 'motion/react';
+import { AlertTriangle, Check, ChevronDown, ChevronRight, Copy, Globe, Users, Wrench, X } from 'lucide-react';
+import { useState } from 'react';
+import type { GraphNode, NodeRunState, RunState } from '@/lib/types';
+import { fmtDuration, fmtTokens } from '@/lib/format';
+import { Markdown, StatusBadge, toast } from '@/components/ui';
+import { NODE_META, TOOL_ICONS } from './meta';
+
+/** Side panel with everything a node did in a run: its instructions, full answer, workers, tool calls and tokens. */
+export function NodeDetails({ node, run, onClose, onPreview }: { node: GraphNode | null; run: RunState | null; onClose: () => void; onPreview?: () => void }) {
+  return (
+    <AnimatePresence>
+      {node && (
+        <motion.aside
+          key={node.id}
+          initial={{ x: 24, opacity: 0 }}
+          animate={{ x: 0, opacity: 1 }}
+          exit={{ x: 24, opacity: 0 }}
+          transition={{ type: 'spring', stiffness: 420, damping: 36 }}
+          className="absolute top-3 right-3 bottom-3 z-20 w-[min(460px,calc(100%-24px))] rounded-2xl border border-white/[0.08] bg-ink-850/95 backdrop-blur-xl shadow-[0_24px_80px_-20px_rgba(0,0,0,.9)] flex flex-col min-h-0"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <Body node={node} st={run?.nodes[node.id]} onClose={onClose} onPreview={onPreview} />
+        </motion.aside>
+      )}
+    </AnimatePresence>
+  );
+}
+
+function Body({ node, st, onClose, onPreview }: { node: GraphNode; st?: NodeRunState; onClose: () => void; onPreview?: () => void }) {
+  const meta = NODE_META[node.type as keyof typeof NODE_META];
+  const d = node.data || {};
+  const Icon = meta.icon;
+  const workers = (d.workers || []) as { id: string; name: string; instruction: string }[];
+  const text = st?.text || st?.output || '';
+  const dur = st?.startedAt ? (st.finishedAt || Date.now()) - st.startedAt : 0;
+  const copy = (t: string) => navigator.clipboard.writeText(t).then(() => toast('Copied', 'ok'));
+
+  return (
+    <>
+      <div className="flex items-start gap-3 px-4 pt-4 pb-3 border-b border-white/[0.06] shrink-0">
+        <span className="size-9 rounded-xl grid place-items-center border border-white/[0.06]" style={{ background: meta.color + '18' }}>
+          <Icon className="size-4" style={{ color: meta.color }} />
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="text-[11px] uppercase tracking-[0.12em] text-ink-400">{meta.label}</div>
+          <div className="text-[15px] font-medium text-ink-50 truncate">{d.label || d.agentName || meta.label}</div>
+          <div className="mt-1.5 flex items-center gap-2 flex-wrap">
+            {st ? <StatusBadge status={st.status as any} /> : <span className="text-[11px] text-ink-400">Not run yet</span>}
+            {dur > 0 && <span className="font-mono text-[11px] text-ink-300">{fmtDuration(dur)}</span>}
+            {st?.model && <span className="font-mono text-[11px] text-ink-300 truncate max-w-[160px]">{st.model}</span>}
+            {st && (st.usage.input > 0 || st.usage.output > 0) && (
+              <span className="font-mono text-[11px] text-ink-300">
+                ↑{fmtTokens(st.usage.input)} ↓{fmtTokens(st.usage.output)}
+              </span>
+            )}
+          </div>
+        </div>
+        <button onClick={onClose} className="size-7 grid place-items-center rounded-lg text-ink-400 hover:text-ink-50 hover:bg-white/[0.06]">
+          <X className="size-4" />
+        </button>
+      </div>
+
+      <div className="flex-1 min-h-0 overflow-auto px-4 py-3 space-y-4">
+        {st?.error && (
+          <div className="rounded-xl border border-bad/25 bg-bad/[0.06] px-3 py-2.5 text-[12.5px] text-bad flex gap-2">
+            <AlertTriangle className="size-4 shrink-0 mt-px" /> <span className="break-words min-w-0">{st.error}</span>
+          </div>
+        )}
+
+        {(d.instruction || d.question || d.value || d.tool) && (
+          <Section title="Task">
+            <div className="text-[12.5px] text-ink-200 whitespace-pre-wrap leading-relaxed">{d.instruction || d.question || d.value || d.tool}</div>
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {d.outputFormat && <Chip>format: {d.outputFormat}</Chip>}
+              {(d.tools || []).map((t: string) => (
+                <Chip key={t}>
+                  <Wrench className="size-3" /> {t}
+                </Chip>
+              ))}
+              {(d.skills || []).map((s: string) => (
+                <Chip key={s}>/{s}</Chip>
+              ))}
+            </div>
+          </Section>
+        )}
+
+        <Section
+          title={node.type === 'agent' ? 'Response' : 'Output'}
+          right={
+            text ? (
+              <div className="flex items-center gap-1">
+                {st?.html && onPreview && (
+                  <button onClick={onPreview} className="h-6 px-2 rounded-md text-[11px] text-lav-300 hover:bg-lav-400/10 inline-flex items-center gap-1">
+                    <Globe className="size-3" /> Preview
+                  </button>
+                )}
+                <button onClick={() => copy(text)} className="h-6 px-2 rounded-md text-[11px] text-ink-300 hover:text-ink-50 hover:bg-white/[0.06] inline-flex items-center gap-1">
+                  <Copy className="size-3" /> Copy
+                </button>
+              </div>
+            ) : null
+          }
+        >
+          {text ? (
+            <div className="rounded-xl bg-ink-900/70 border border-white/[0.05] px-3.5 py-3 max-h-none">
+              <Markdown className={clsx('!text-[12.5px]', st?.status === 'running' && 'caret')}>{text}</Markdown>
+            </div>
+          ) : (
+            <div className="text-[12px] text-ink-400">{st?.status === 'running' ? 'Working…' : 'No output yet.'}</div>
+          )}
+        </Section>
+
+        {workers.length > 0 && (
+          <Section title={`Workers · ${workers.length}`} icon={<Users className="size-3" />}>
+            <div className="space-y-1.5">
+              {workers.map((w) => (
+                <Collapsible
+                  key={w.id}
+                  title={w.name}
+                  status={st?.workers[w.id]?.status}
+                  meta={st?.workers[w.id] ? `${st.workers[w.id].model || ''} ↑${fmtTokens(st.workers[w.id].usage.input)} ↓${fmtTokens(st.workers[w.id].usage.output)}` : 'not run'}
+                >
+                  <div className="text-[11.5px] text-ink-400 mb-2 whitespace-pre-wrap">{w.instruction}</div>
+                  {st?.workers[w.id]?.text ? <Markdown className="!text-[12px]">{st.workers[w.id].text}</Markdown> : <div className="text-[12px] text-ink-400">No output.</div>}
+                </Collapsible>
+              ))}
+            </div>
+          </Section>
+        )}
+
+        {st && st.tools.length > 0 && (
+          <Section title={`Tool calls · ${st.tools.length}`} icon={<Wrench className="size-3" />}>
+            <div className="space-y-1.5">
+              {st.tools.map((t) => {
+                const TI = TOOL_ICONS[t.name] || Wrench;
+                return (
+                  <Collapsible key={t.id} title={t.name} icon={<TI className="size-3.5 text-cyan-300" />} status={t.status === 'error' ? 'error' : t.status === 'running' ? 'running' : 'done'} meta={t.workerId && st.workers[t.workerId] ? st.workers[t.workerId].name : ''}>
+                    <div className="text-[10.5px] uppercase tracking-wider text-ink-400 mb-1">Arguments</div>
+                    <pre className="text-[11px] font-mono text-ink-200 bg-ink-950/60 rounded-lg p-2 overflow-auto max-h-40 whitespace-pre-wrap break-all">{JSON.stringify(t.args, null, 2)}</pre>
+                    <div className="text-[10.5px] uppercase tracking-wider text-ink-400 mt-2 mb-1">{t.error ? 'Error' : 'Result'}</div>
+                    <pre className={clsx('text-[11px] font-mono bg-ink-950/60 rounded-lg p-2 overflow-auto max-h-64 whitespace-pre-wrap break-all', t.error ? 'text-bad' : 'text-ink-200')}>{t.error || t.result || '…'}</pre>
+                  </Collapsible>
+                );
+              })}
+            </div>
+          </Section>
+        )}
+      </div>
+    </>
+  );
+}
+
+function Section({ title, right, icon, children }: { title: string; right?: React.ReactNode; icon?: React.ReactNode; children: React.ReactNode }) {
+  return (
+    <section>
+      <div className="flex items-center gap-1.5 mb-1.5 text-[10.5px] uppercase tracking-[0.12em] text-ink-400">
+        {icon}
+        {title}
+        <div className="ml-auto normal-case tracking-normal">{right}</div>
+      </div>
+      {children}
+    </section>
+  );
+}
+
+function Chip({ children }: { children: React.ReactNode }) {
+  return <span className="inline-flex items-center gap-1 rounded-md bg-white/[0.05] border border-white/[0.05] px-1.5 py-0.5 text-[10.5px] font-mono text-ink-300">{children}</span>;
+}
+
+function Collapsible({ title, icon, status, meta, children }: { title: string; icon?: React.ReactNode; status?: string; meta?: string; children: React.ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="rounded-xl border border-white/[0.06] bg-ink-800/50 overflow-hidden">
+      <button onClick={() => setOpen(!open)} className="w-full flex items-center gap-2 px-3 py-2 text-left hover:bg-white/[0.02]">
+        {open ? <ChevronDown className="size-3 text-ink-400" /> : <ChevronRight className="size-3 text-ink-400" />}
+        {icon}
+        <span className="text-[12.5px] text-ink-100 truncate">{title}</span>
+        {status === 'done' && <Check className="size-3 text-ok shrink-0" />}
+        {status === 'error' && <X className="size-3 text-bad shrink-0" />}
+        <span className="ml-auto font-mono text-[10.5px] text-ink-400 truncate max-w-[200px]">{meta}</span>
+      </button>
+      {open && <div className="px-3 pb-3 pt-1 border-t border-white/[0.04]">{children}</div>}
+    </div>
+  );
+}

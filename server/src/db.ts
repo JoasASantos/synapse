@@ -1,0 +1,112 @@
+import { DatabaseSync } from 'node:sqlite';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+
+export const DATA_DIR = process.env.SYNAPSE_DATA_DIR || path.resolve(import.meta.dirname, '../../data');
+fs.mkdirSync(DATA_DIR, { recursive: true });
+
+export const db = new DatabaseSync(path.join(DATA_DIR, 'synapse.db'));
+db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+
+db.exec(`
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT NOT NULL,
+  password_hash TEXT NOT NULL, settings_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS providers (
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name TEXT NOT NULL, kind TEXT NOT NULL, base_url TEXT, api_key_enc TEXT,
+  models_json TEXT NOT NULL DEFAULT '[]', headers_json TEXT NOT NULL DEFAULT '{}',
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS workflows (
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', graph_json TEXT NOT NULL,
+  webhook_token TEXT NOT NULL, last_scheduled_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  title TEXT NOT NULL, workflow_id TEXT, tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS messages (
+  id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  role TEXT NOT NULL, content TEXT NOT NULL, meta_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS runs (
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  workflow_id TEXT, session_id TEXT, workflow_name TEXT NOT NULL, trigger TEXT NOT NULL,
+  status TEXT NOT NULL, input TEXT NOT NULL DEFAULT '', graph_json TEXT NOT NULL, state_json TEXT NOT NULL DEFAULT '{}',
+  tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0, error TEXT,
+  started_at INTEGER NOT NULL, finished_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS run_files (
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, path TEXT NOT NULL, content TEXT NOT NULL,
+  deleted INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, PRIMARY KEY (run_id, path)
+);
+CREATE TABLE IF NOT EXISTS projects (
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name TEXT NOT NULL, color TEXT NOT NULL DEFAULT '#b79cff', instructions TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS skills (
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', instructions TEXT NOT NULL DEFAULT '',
+  tools_json TEXT NOT NULL DEFAULT '[]', color TEXT NOT NULL DEFAULT '#b79cff', uses INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE (user_id, name)
+);
+CREATE TABLE IF NOT EXISTS uploads (
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, session_id TEXT,
+  name TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL DEFAULT '', note TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS project_files (
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, path TEXT NOT NULL, content TEXT NOT NULL,
+  run_id TEXT, updated_at INTEGER NOT NULL,
+  PRIMARY KEY (project_id, path)
+);
+CREATE TABLE IF NOT EXISTS project_changes (
+  id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  session_id TEXT, run_id TEXT, source TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '',
+  files_json TEXT NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pchanges ON project_changes(project_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS project_notes (
+  id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  session_id TEXT, run_id TEXT, title TEXT NOT NULL, content TEXT NOT NULL,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pnotes ON project_notes(project_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS run_base_files (
+  run_id TEXT NOT NULL, path TEXT NOT NULL, content TEXT NOT NULL,
+  PRIMARY KEY (run_id, path)
+);
+CREATE INDEX IF NOT EXISTS idx_runs_user ON runs(user_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_msgs_session ON messages(session_id, created_at);
+`);
+
+// Lightweight migrations for databases created by earlier versions.
+const cols = (t: string) => (db.prepare(`PRAGMA table_info(${t})`).all() as { name: string }[]).map((c) => c.name);
+if (!cols('sessions').includes('project_id')) db.exec('ALTER TABLE sessions ADD COLUMN project_id TEXT');
+if (!cols('runs').includes('base_run_id')) db.exec('ALTER TABLE runs ADD COLUMN base_run_id TEXT');
+
+// Runs interrupted by a restart can never resume.
+db.prepare(`UPDATE runs SET status='failed', error='Interrupted by server restart', finished_at=? WHERE status IN ('running','waiting')`).run(Date.now());
+
+export const id = (prefix = '') => prefix + crypto.randomBytes(9).toString('base64url');
+export const now = () => Date.now();
+
+export function parse<T>(s: unknown, fallback: T): T {
+  if (typeof s !== 'string') return fallback;
+  try {
+    return JSON.parse(s) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export type Row = Record<string, any>;
+export const get = (sql: string, ...args: any[]) => db.prepare(sql).get(...args) as Row | undefined;
+export const all = (sql: string, ...args: any[]) => db.prepare(sql).all(...args) as Row[];
+export const run = (sql: string, ...args: any[]) => db.prepare(sql).run(...args);

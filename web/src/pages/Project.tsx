@@ -1,0 +1,415 @@
+import clsx from 'clsx';
+import { motion } from 'motion/react';
+import { Brain, ChevronRight, Download, Folder, GitCommitHorizontal, MessageSquare, Pencil, Plus, Trash2, Undo2 } from 'lucide-react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import { useNavigate, useParams } from 'react-router-dom';
+import { languageOf } from '@shared/reducer.ts';
+import { api, auth } from '@/lib/api';
+import { fmtTokens, timeAgo } from '@/lib/format';
+import type { Graph, Project, RunState, SessionSummary } from '@/lib/types';
+import { CodeTab, type MergedFile } from '@/components/code/CodeTab';
+import { Button, Markdown, Modal, toast } from '@/components/ui';
+
+const CodeDiff = lazy(() => import('@/components/code/CodeEditor').then((m) => ({ default: m.CodeDiff })));
+
+interface Change {
+  id: string;
+  source: 'run' | 'edit' | 'import';
+  summary: string;
+  sessionId: string | null;
+  sessionTitle: string | null;
+  runId: string | null;
+  createdAt: number;
+  files: { path: string; kind: 'A' | 'C' | 'D' }[];
+}
+interface Note {
+  id: string;
+  title: string;
+  content: string;
+  sessionId: string | null;
+  runId: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+interface Overview {
+  project: Project;
+  sessions: SessionSummary[];
+  changes: Change[];
+  notes: Note[];
+  stats: { files: number; bytes: number; runs: number; tokensIn: number; tokensOut: number };
+}
+
+type Tab = 'overview' | 'code' | 'timeline' | 'memory';
+const KIND = { A: 'text-ok', C: 'text-lav-300', D: 'text-bad' } as const;
+const SOURCE = { run: 'Run', edit: 'Edit', import: 'Imported' } as const;
+
+export function ProjectPage() {
+  const { projectId } = useParams();
+  const nav = useNavigate();
+  const [ov, setOv] = useState<Overview | null>(null);
+  const [tab, setTab] = useState<Tab>('overview');
+  const load = useCallback(() => api.get<Overview>(`/projects/${projectId}/overview`).then(setOv).catch((e) => toast(e.message, 'error')), [projectId]);
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const newChat = async () => {
+    const s = await api.post<SessionSummary>('/sessions', { title: 'New session', projectId });
+    nav(`/chat/${s.id}`);
+  };
+  const download = async () => {
+    const r = await fetch(`/api/projects/${projectId}/download`, { headers: auth.token ? { authorization: `Bearer ${auth.token}` } : {} });
+    if (!r.ok) return toast('Download failed', 'error');
+    const url = URL.createObjectURL(await r.blob());
+    Object.assign(document.createElement('a'), { href: url, download: `${ov?.project.name || 'project'}.zip` }).click();
+    URL.revokeObjectURL(url);
+  };
+
+  if (!ov) return <div className="p-10 text-[13px] text-ink-400">Loading…</div>;
+  const p = ov.project;
+  const tabs: { key: Tab; label: string; count?: number }[] = [
+    { key: 'overview', label: 'Overview' },
+    { key: 'code', label: 'Code', count: ov.stats.files },
+    { key: 'timeline', label: 'Timeline', count: ov.changes.length },
+    { key: 'memory', label: 'Memory', count: ov.notes.length },
+  ];
+
+  return (
+    <div className="h-full flex flex-col min-h-0">
+      <div className="shrink-0 px-8 pt-7 pb-0 border-b border-white/[0.06]">
+        <div className="flex items-start gap-4">
+          <span className="size-11 rounded-2xl grid place-items-center shrink-0" style={{ background: p.color + '1f' }}>
+            <Folder className="size-5" style={{ color: p.color }} />
+          </span>
+          <div className="min-w-0 flex-1">
+            <div className="text-[11px] uppercase tracking-[0.14em] text-ink-400">Project</div>
+            <h1 className="text-[22px] font-semibold text-ink-50 leading-tight">{p.name}</h1>
+            <div className="text-[12.5px] text-ink-400 mt-1 max-w-[720px] line-clamp-2">
+              {p.instructions || 'Every chat in this project shares one codebase and one memory: what a run builds lands in the shared code, and what it decided is remembered for the next chats.'}
+            </div>
+          </div>
+          <div className="flex gap-2 shrink-0">
+            <Button icon={<Download className="size-3.5" />} onClick={download} disabled={!ov.stats.files}>
+              Download .zip
+            </Button>
+            <Button variant="primary" icon={<Plus className="size-4" />} onClick={newChat}>
+              New chat
+            </Button>
+          </div>
+        </div>
+        <div className="flex gap-5 mt-5 text-[12px] text-ink-400">
+          <span><b className="text-ink-100 font-medium">{ov.sessions.length}</b> chats</span>
+          <span><b className="text-ink-100 font-medium">{ov.stats.runs}</b> runs</span>
+          <span><b className="text-ink-100 font-medium">{ov.stats.files}</b> files · {(ov.stats.bytes / 1024).toFixed(1)} KB</span>
+          <span><b className="text-ink-100 font-medium">{ov.notes.length}</b> memory notes</span>
+          <span><b className="text-ink-100 font-medium">{fmtTokens(ov.stats.tokensIn + ov.stats.tokensOut)}</b> tokens</span>
+        </div>
+        <div className="flex gap-1 mt-4">
+          {tabs.map((t) => (
+            <button
+              key={t.key}
+              onClick={() => setTab(t.key)}
+              className={clsx('h-9 px-3 text-[12.5px] border-b-2 -mb-px transition', tab === t.key ? 'border-lav-400 text-ink-50' : 'border-transparent text-ink-400 hover:text-ink-100')}
+            >
+              {t.label}
+              {t.count !== undefined && <span className="ml-1.5 text-ink-500">{t.count}</span>}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="flex-1 min-h-0">
+        {tab === 'overview' && <OverviewTab ov={ov} onTab={setTab} onNewChat={newChat} />}
+        {tab === 'code' && <ProjectCode projectId={p.id} onChanged={load} />}
+        {tab === 'timeline' && <Timeline projectId={p.id} changes={ov.changes} onChanged={load} />}
+        {tab === 'memory' && <MemoryTab projectId={p.id} notes={ov.notes} onChange={(notes) => setOv({ ...ov, notes })} />}
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- overview
+
+function OverviewTab({ ov, onTab, onNewChat }: { ov: Overview; onTab: (t: Tab) => void; onNewChat: () => void }) {
+  const nav = useNavigate();
+  return (
+    <div className="h-full overflow-auto">
+      <div className="max-w-[1180px] px-8 py-6 grid grid-cols-[1.1fr_1fr] gap-6">
+        <section>
+          <Heading icon={MessageSquare} title="Chats" sub="Each chat works on its own part; all of them share the code and the memory." />
+          {ov.sessions.length ? (
+            <div className="space-y-1.5">
+              {ov.sessions.map((s) => (
+                <button key={s.id} onClick={() => nav(`/chat/${s.id}`)} className="w-full flex items-center gap-3 rounded-xl border border-white/[0.06] bg-ink-850 hover:bg-ink-800 px-3.5 py-2.5 text-left transition">
+                  <MessageSquare className="size-4 text-ink-400 shrink-0" />
+                  <span className="text-[13px] text-ink-50 truncate flex-1">{s.title}</span>
+                  <span className="text-[11px] text-ink-400 shrink-0">{s.runs} run{s.runs === 1 ? '' : 's'} · {timeAgo(s.updatedAt)}</span>
+                  <ChevronRight className="size-3.5 text-ink-500" />
+                </button>
+              ))}
+            </div>
+          ) : (
+            <Empty text="No chats yet." action={<Button size="sm" onClick={onNewChat} icon={<Plus className="size-3" />}>Start the first chat</Button>} />
+          )}
+          <div className="mt-4 rounded-xl border border-lav-400/15 bg-lav-400/[0.04] p-3.5 text-[12px] text-ink-300 leading-relaxed">
+            <b className="text-ink-100 font-medium">Tip:</b> split a big application across chats — “Architecture”, “Backend”, “Frontend”, “Payments”… Each new chat sees the project's code and memory, and you can type <span className="font-mono text-lav-300">@</span> in the chat box to pull in another chat's decisions and results.
+          </div>
+        </section>
+        <section className="space-y-6">
+          <div>
+            <Heading icon={Brain} title="Memory" sub="What earlier runs decided and delivered — given to every planner and agent here." action={<LinkBtn onClick={() => onTab('memory')}>All notes</LinkBtn>} />
+            {ov.notes.length ? (
+              <div className="space-y-1.5">
+                {ov.notes.slice(0, 4).map((n) => (
+                  <div key={n.id} className="rounded-xl border border-white/[0.06] bg-ink-850 px-3.5 py-2.5">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[12.5px] text-ink-50 font-medium truncate">{n.title}</span>
+                      <span className="ml-auto text-[10.5px] text-ink-500 shrink-0">{timeAgo(n.createdAt)}</span>
+                    </div>
+                    <div className="text-[11.5px] text-ink-400 mt-1 line-clamp-2">{n.content.replace(/[#*`>-]/g, '')}</div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <Empty text="Notes appear here after the first run in this project." />
+            )}
+          </div>
+          <div>
+            <Heading icon={GitCommitHorizontal} title="Recent changes" sub="Every run and edit that changed the shared code." action={<LinkBtn onClick={() => onTab('timeline')}>Timeline</LinkBtn>} />
+            {ov.changes.length ? (
+              <div className="space-y-1.5">
+                {ov.changes.slice(0, 5).map((c) => (
+                  <ChangeRow key={c.id} c={c} />
+                ))}
+              </div>
+            ) : (
+              <Empty text="No code yet." />
+            )}
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+}
+
+function Heading({ icon: I, title, sub, action }: { icon: any; title: string; sub: string; action?: React.ReactNode }) {
+  return (
+    <div className="flex items-end gap-2 mb-2.5">
+      <div>
+        <div className="flex items-center gap-1.5 text-[13.5px] font-medium text-ink-50">
+          <I className="size-4 text-lav-300" /> {title}
+        </div>
+        <div className="text-[11.5px] text-ink-400 mt-0.5">{sub}</div>
+      </div>
+      <div className="ml-auto">{action}</div>
+    </div>
+  );
+}
+const LinkBtn = ({ onClick, children }: { onClick: () => void; children: React.ReactNode }) => (
+  <button onClick={onClick} className="text-[11.5px] text-lav-300 hover:text-lav-200">
+    {children} →
+  </button>
+);
+const Empty = ({ text, action }: { text: string; action?: React.ReactNode }) => (
+  <div className="rounded-xl border border-dashed border-white/[0.08] px-4 py-6 text-center text-[12px] text-ink-400">
+    {text}
+    {action && <div className="mt-3">{action}</div>}
+  </div>
+);
+
+function ChangeRow({ c, open, onClick }: { c: Change; open?: boolean; onClick?: () => void }) {
+  const counts = { A: 0, C: 0, D: 0 };
+  for (const f of c.files) counts[f.kind]++;
+  return (
+    <div onClick={onClick} className={clsx('rounded-xl border px-3.5 py-2.5', open ? 'border-lav-400/30 bg-ink-800' : 'border-white/[0.06] bg-ink-850', onClick && 'cursor-pointer hover:bg-ink-800')}>
+      <div className="flex items-center gap-2">
+        <span className={clsx('text-[10px] font-medium rounded px-1.5 py-px shrink-0', c.source === 'run' ? 'bg-lav-400/15 text-lav-200' : c.source === 'edit' ? 'bg-warn/15 text-warn' : 'bg-white/[0.06] text-ink-300')}>{SOURCE[c.source]}</span>
+        <span className="text-[12.5px] text-ink-50 truncate">{c.summary}</span>
+        <span className="ml-auto text-[10.5px] text-ink-500 shrink-0">{timeAgo(c.createdAt)}</span>
+      </div>
+      <div className="flex items-center gap-2 mt-1 text-[11px] text-ink-400">
+        {c.sessionTitle && <span className="truncate">in “{c.sessionTitle}”</span>}
+        <span className="ml-auto shrink-0 font-mono">
+          {counts.A > 0 && <span className="text-ok">+{counts.A} </span>}
+          {counts.C > 0 && <span className="text-lav-300">~{counts.C} </span>}
+          {counts.D > 0 && <span className="text-bad">−{counts.D}</span>}
+        </span>
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- code
+
+function ProjectCode({ projectId, onChanged }: { projectId: string; onChanged: () => void }) {
+  const [files, setFiles] = useState<{ path: string; content: string }[] | null>(null);
+  useEffect(() => {
+    api.get<{ path: string; content: string }[]>(`/projects/${projectId}/files`).then(setFiles);
+  }, [projectId]);
+  const merged: MergedFile[] = useMemo(() => (files || []).map((f) => ({ path: f.path, content: f.content, language: languageOf(f.path) })), [files]);
+  const write = async (path: string, content: string, deleted = false) => {
+    setFiles(await api.put<{ path: string; content: string }[]>(`/projects/${projectId}/files`, { path, content, deleted }));
+    onChanged();
+  };
+  if (!files) return <div className="p-8 text-[13px] text-ink-400">Loading…</div>;
+  const rf = { files: merged, write, revert: async () => {}, hasEdits: false, hasBase: false, changedCount: 0, extracted: [] } as any;
+  return (
+    <div className="h-full">
+      <CodeTab runId={`project-${projectId}`} run={{ status: 'completed' } as RunState} graph={{ nodes: [], edges: [] } as Graph} rf={rf} />
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- timeline
+
+function Timeline({ projectId, changes, onChanged }: { projectId: string; changes: Change[]; onChanged: () => void }) {
+  const [confirm, setConfirm] = useState(false);
+  const revert = async (id: string) => {
+    try {
+      const r = await api.post<{ reverted: number }>(`/projects/${projectId}/changes/${id}/revert`);
+      toast(r.reverted ? `Reverted ${r.reverted} file${r.reverted === 1 ? '' : 's'}` : 'Nothing to revert — the files already match', 'ok');
+      setConfirm(false);
+      onChanged();
+    } catch (e: any) {
+      toast(e.message, 'error');
+    }
+  };
+  const [open, setOpen] = useState<string | null>(changes[0]?.id ?? null);
+  const [detail, setDetail] = useState<{ id: string; files: { path: string; kind: string; before: string | null; after: string | null }[] } | null>(null);
+  const [file, setFile] = useState<string | null>(null);
+  useEffect(() => {
+    if (!open) return;
+    setDetail(null);
+    api.get<any>(`/projects/${projectId}/changes/${open}`).then((d) => {
+      setDetail(d);
+      setFile(d.files[0]?.path ?? null);
+    });
+  }, [open, projectId]);
+  const cur = detail?.files.find((f) => f.path === file);
+  if (!changes.length) return <div className="p-8"><Empty text="Nothing has changed the project's code yet." /></div>;
+  return (
+    <div className="h-full grid grid-cols-[380px_1fr] min-h-0">
+      <div className="overflow-auto border-r border-white/[0.06] p-3 space-y-1.5">
+        {changes.map((c) => (
+          <ChangeRow key={c.id} c={c} open={open === c.id} onClick={() => setOpen(c.id)} />
+        ))}
+      </div>
+      <div className="flex flex-col min-h-0">
+        {detail ? (
+          <>
+            <div className="shrink-0 flex flex-wrap items-center gap-1 p-2 border-b border-white/[0.06] bg-ink-900">
+              <div className="w-full flex items-center gap-2 px-1 pb-1">
+                <span className="text-[12px] text-ink-300 truncate">{changes.find((c) => c.id === detail.id)?.summary}</span>
+                {confirm ? (
+                  <button onClick={() => revert(detail.id)} onMouseLeave={() => setConfirm(false)} className="ml-auto h-7 px-2.5 rounded-md text-[11.5px] text-bad bg-bad/10 shrink-0">
+                    Put these {detail.files.length} file{detail.files.length === 1 ? '' : 's'} back as they were?
+                  </button>
+                ) : (
+                  <button onClick={() => setConfirm(true)} className="ml-auto h-7 px-2.5 rounded-md text-[11.5px] text-ink-300 hover:text-ink-50 hover:bg-white/[0.06] inline-flex items-center gap-1.5 shrink-0">
+                    <Undo2 className="size-3.5" /> Revert this change
+                  </button>
+                )}
+              </div>
+              {detail.files.map((f) => (
+                <button key={f.path} onClick={() => setFile(f.path)} className={clsx('inline-flex items-center gap-1.5 rounded-md px-2 h-7 text-[11.5px] font-mono', file === f.path ? 'bg-white/[0.08] text-ink-50' : 'text-ink-300 hover:bg-white/[0.04]')}>
+                  <span className={clsx('font-semibold', KIND[f.kind as 'A'])}>{f.kind}</span> {f.path}
+                </button>
+              ))}
+            </div>
+            <div className="flex-1 min-h-0">
+              {cur && (
+                <Suspense fallback={<div className="p-6 text-[12px] text-ink-400">Loading diff…</div>}>
+                  <CodeDiff key={`${detail.id}/${cur.path}`} path={`timeline/${detail.id}/${cur.path}`} language={languageOf(cur.path)} original={cur.before ?? ''} modified={cur.after ?? ''} />
+                </Suspense>
+              )}
+            </div>
+          </>
+        ) : (
+          <div className="p-6 text-[12px] text-ink-400">Loading…</div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- memory
+
+function MemoryTab({ projectId, notes, onChange }: { projectId: string; notes: Note[]; onChange: (n: Note[]) => void }) {
+  const [editing, setEditing] = useState<Note | 'new' | null>(null);
+  const remove = async (n: Note) => onChange(await api.del<Note[]>(`/projects/${projectId}/notes/${n.id}`));
+  return (
+    <div className="h-full overflow-auto">
+      <div className="max-w-[880px] px-8 py-6">
+        <div className="flex items-center mb-4">
+          <div className="text-[12.5px] text-ink-400 max-w-[600px]">
+            After every run in this project, a short note records what was decided and delivered. Planners and agents in every chat of the project read these notes, newest first. Edit them to correct course, or add your own decisions.
+          </div>
+          <Button className="ml-auto" icon={<Plus className="size-3.5" />} onClick={() => setEditing('new')}>
+            Add note
+          </Button>
+        </div>
+        {notes.length ? (
+          <div className="space-y-2.5">
+            {notes.map((n, i) => (
+              <motion.div key={n.id} initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: i * 0.02 }} className="group rounded-2xl border border-white/[0.06] bg-ink-850 p-4">
+                <div className="flex items-center gap-2">
+                  <Brain className="size-3.5 text-lav-300" />
+                  <span className="text-[13.5px] font-medium text-ink-50">{n.title}</span>
+                  <span className="text-[10.5px] text-ink-500">{n.runId ? 'from a run' : 'added by you'} · {timeAgo(n.createdAt)}</span>
+                  <div className="ml-auto flex gap-0.5 opacity-0 group-hover:opacity-100 transition">
+                    <button onClick={() => setEditing(n)} className="size-7 grid place-items-center rounded-md text-ink-400 hover:text-ink-50 hover:bg-white/[0.06]">
+                      <Pencil className="size-3.5" />
+                    </button>
+                    <button onClick={() => remove(n)} className="size-7 grid place-items-center rounded-md text-ink-400 hover:text-bad hover:bg-bad/10">
+                      <Trash2 className="size-3.5" />
+                    </button>
+                  </div>
+                </div>
+                <Markdown className="!text-[12.5px] mt-2 text-ink-200">{n.content}</Markdown>
+              </motion.div>
+            ))}
+          </div>
+        ) : (
+          <Empty text="No memory yet. It fills in as runs finish, or add a note yourself." />
+        )}
+      </div>
+      <NoteModal projectId={projectId} note={editing} onClose={() => setEditing(null)} onSaved={(n) => (onChange(n), setEditing(null))} />
+    </div>
+  );
+}
+
+function NoteModal({ projectId, note, onClose, onSaved }: { projectId: string; note: Note | 'new' | null; onClose: () => void; onSaved: (n: Note[]) => void }) {
+  const [title, setTitle] = useState('');
+  const [content, setContent] = useState('');
+  useEffect(() => {
+    setTitle(note && note !== 'new' ? note.title : '');
+    setContent(note && note !== 'new' ? note.content : '');
+  }, [note]);
+  const save = async () => {
+    try {
+      onSaved(note === 'new' ? await api.post<Note[]>(`/projects/${projectId}/notes`, { title, content }) : await api.patch<Note[]>(`/projects/${projectId}/notes/${(note as Note).id}`, { title, content }));
+    } catch (e: any) {
+      toast(e.message, 'error');
+    }
+  };
+  return (
+    <Modal
+      open={!!note}
+      onClose={onClose}
+      title={note === 'new' ? 'Add a memory note' : 'Edit memory note'}
+      width={560}
+      footer={
+        <>
+          <Button variant="ghost" onClick={onClose}>Cancel</Button>
+          <Button variant="accent" disabled={!title.trim() || !content.trim()} onClick={save}>Save</Button>
+        </>
+      }
+    >
+      <div className="space-y-3">
+        <input className="field" placeholder="Title, e.g. “API conventions”" value={title} onChange={(e) => setTitle(e.target.value)} />
+        <textarea className="field font-mono !text-[12px]" rows={10} placeholder="Decisions, contracts, conventions… (Markdown)" value={content} onChange={(e) => setContent(e.target.value)} />
+      </div>
+    </Modal>
+  );
+}
+

@@ -1,0 +1,79 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { Request, Response, NextFunction } from 'express';
+import { DATA_DIR, get } from './db.ts';
+
+const keyFile = path.join(DATA_DIR, 'secret.key');
+function loadSecret(): Buffer {
+  if (process.env.SYNAPSE_SECRET) return crypto.createHash('sha256').update(process.env.SYNAPSE_SECRET).digest();
+  if (!fs.existsSync(keyFile)) fs.writeFileSync(keyFile, crypto.randomBytes(32).toString('hex'), { mode: 0o600 });
+  return Buffer.from(fs.readFileSync(keyFile, 'utf8').trim(), 'hex');
+}
+const SECRET = loadSecret();
+const ENC_KEY = crypto.createHash('sha256').update(Buffer.concat([SECRET, Buffer.from('enc')])).digest();
+const SIG_KEY = crypto.createHash('sha256').update(Buffer.concat([SECRET, Buffer.from('sig')])).digest();
+
+/** AES-256-GCM for provider API keys at rest. */
+export function encrypt(plain: string): string {
+  const iv = crypto.randomBytes(12);
+  const c = crypto.createCipheriv('aes-256-gcm', ENC_KEY, iv);
+  const enc = Buffer.concat([c.update(plain, 'utf8'), c.final()]);
+  return [iv, c.getAuthTag(), enc].map((b) => b.toString('base64url')).join('.');
+}
+export function decrypt(blob: string | null | undefined): string {
+  if (!blob) return '';
+  const [iv, tag, enc] = blob.split('.').map((s) => Buffer.from(s, 'base64url'));
+  const d = crypto.createDecipheriv('aes-256-gcm', ENC_KEY, iv);
+  d.setAuthTag(tag);
+  return Buffer.concat([d.update(enc), d.final()]).toString('utf8');
+}
+
+export function hashPassword(pw: string): string {
+  const salt = crypto.randomBytes(16);
+  const hash = crypto.scryptSync(pw, salt, 64);
+  return `scrypt$${salt.toString('base64url')}$${hash.toString('base64url')}`;
+}
+export function verifyPassword(pw: string, stored: string): boolean {
+  const [, salt, hash] = stored.split('$');
+  if (!salt || !hash) return false;
+  const expected = Buffer.from(hash, 'base64url');
+  const got = crypto.scryptSync(pw, Buffer.from(salt, 'base64url'), expected.length);
+  return crypto.timingSafeEqual(expected, got);
+}
+
+const TOKEN_TTL = 1000 * 60 * 60 * 24 * 7;
+export function signToken(userId: string): string {
+  const body = Buffer.from(JSON.stringify({ sub: userId, exp: Date.now() + TOKEN_TTL })).toString('base64url');
+  const sig = crypto.createHmac('sha256', SIG_KEY).update(body).digest('base64url');
+  return `${body}.${sig}`;
+}
+export function verifyToken(token: string): string | null {
+  const [body, sig] = token.split('.');
+  if (!body || !sig) return null;
+  const expected = crypto.createHmac('sha256', SIG_KEY).update(body).digest();
+  const given = Buffer.from(sig, 'base64url');
+  if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) return null;
+  try {
+    const p = JSON.parse(Buffer.from(body, 'base64url').toString());
+    return p.exp > Date.now() ? p.sub : null;
+  } catch {
+    return null;
+  }
+}
+
+export function userIdOf(req: Request): string {
+  return (req as any).userId as string;
+}
+
+export function requireAuth(req: Request, res: Response, next: NextFunction) {
+  const h = req.headers.authorization;
+  const token = h?.startsWith('Bearer ') ? h.slice(7) : undefined;
+  const uid = token ? verifyToken(token) : null;
+  if (!uid || !get('SELECT 1 AS ok FROM users WHERE id=?', uid)) {
+    res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+  (req as any).userId = uid;
+  next();
+}

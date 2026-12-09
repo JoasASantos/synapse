@@ -1,0 +1,380 @@
+/**
+ * Projects that grow across runs. A chat session's latest run with source files is "the project";
+ * a follow-up request can patch it: the patch run starts from those files (its base), its agents
+ * read them through the project tools, and they write back only the files they change.
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { all, DATA_DIR, get, id as newId, now, parse, run as sqlRun } from '../db.ts';
+import { streamChat } from '../providers/llm.ts';
+import { resolveModel } from '../providers/registry.ts';
+import type { ToolDef } from '../types.ts';
+import { getLiveRun } from './executor.ts';
+import { runFiles } from './reducer.ts';
+
+export interface ProjectFile {
+  path: string;
+  content: string;
+}
+
+export const baseFilesOf = (runId: string): ProjectFile[] =>
+  all('SELECT path, content FROM run_base_files WHERE run_id=? ORDER BY path', runId).map((r) => ({ path: r.path, content: r.content }));
+
+export function saveBaseFiles(runId: string, files: ProjectFile[]) {
+  for (const f of files) sqlRun('INSERT OR REPLACE INTO run_base_files (run_id,path,content) VALUES (?,?,?)', runId, f.path, f.content);
+}
+
+/** The complete file set of a run: what it started from, what its agents wrote, then the user's own edits. */
+export function projectFiles(runId: string): ProjectFile[] {
+  const r = get('SELECT graph_json, state_json FROM runs WHERE id=?', runId);
+  if (!r) return [];
+  const state: any = getLiveRun(runId)?.state || parse(r.state_json, null);
+  const graph = parse<any>(r.graph_json, { nodes: [] });
+  const files = new Map<string, string>(baseFilesOf(runId).map((f) => [f.path, f.content]));
+  if (state?.nodes) {
+    for (const f of runFiles(state, graph.nodes.map((n: any) => ({ id: n.id, outputFormat: n.data?.outputFormat })), { namedOnly: files.size > 0 })) {
+      if (!f.partial) files.set(f.path, f.content);
+    }
+  }
+  for (const e of all('SELECT path, content, deleted FROM run_files WHERE run_id=?', runId)) {
+    if (e.deleted) files.delete(e.path);
+    else files.set(e.path, e.content);
+  }
+  return [...files].map(([path, content]) => ({ path, content })).sort((a, b) => a.path.localeCompare(b.path));
+}
+
+/** The newest finished run of a session that produced files. */
+function latestSessionProject(sessionId: string): { runId: string; files: ProjectFile[] } | null {
+  const runs = all(`SELECT id FROM runs WHERE session_id=? AND status IN ('completed','failed') ORDER BY started_at DESC LIMIT 12`, sessionId);
+  for (const r of runs) {
+    const files = projectFiles(r.id);
+    if (files.length) return { runId: r.id, files };
+  }
+  return null;
+}
+
+/**
+ * The project a follow-up message in this session changes: the shared workspace of the session's
+ * project folder when it has one (so every chat in the folder works on the same code), otherwise
+ * the newest files this session produced.
+ */
+export function latestProject(sessionId: string): { runId: string; files: ProjectFile[]; projectId?: string } | null {
+  const s = get('SELECT project_id FROM sessions WHERE id=?', sessionId);
+  if (s?.project_id) {
+    ensureWorkspace(s.project_id);
+    const files = workspaceFiles(s.project_id);
+    if (files.length) {
+      const last = get(`SELECT run_id FROM project_changes WHERE project_id=? AND run_id IS NOT NULL ORDER BY created_at DESC LIMIT 1`, s.project_id);
+      return { runId: last?.run_id || 'workspace', files, projectId: s.project_id };
+    }
+  }
+  return latestSessionProject(sessionId);
+}
+
+const lineCount = (s: string) => s.split('\n').length;
+
+export function projectTree(files: ProjectFile[], max = 300): string {
+  const rows = files.slice(0, max).map((f) => `${f.path}  (${lineCount(f.content)} lines)`);
+  if (files.length > max) rows.push(`… and ${files.length - max} more files`);
+  return rows.join('\n');
+}
+
+// ---------------------------------------------------------------- tools for patch runs
+
+export const PROJECT_TOOL_DEFS: ToolDef[] = [
+  {
+    name: 'list_files',
+    description: 'List the files of the existing project with their sizes. Optional "dir" limits it to a folder.',
+    parameters: { type: 'object', properties: { dir: { type: 'string', description: 'Folder prefix, e.g. src/routes' } } },
+  },
+  {
+    name: 'read_file',
+    description: 'Read a file of the existing project. Returns numbered lines; for long files pass start/end line numbers.',
+    parameters: {
+      type: 'object',
+      properties: { path: { type: 'string' }, start: { type: 'number' }, end: { type: 'number' } },
+      required: ['path'],
+    },
+  },
+  {
+    name: 'search_files',
+    description: 'Search the existing project for text (case-insensitive). Returns matching lines as path:line: text.',
+    parameters: { type: 'object', properties: { query: { type: 'string' }, dir: { type: 'string' } }, required: ['query'] },
+  },
+];
+export const EDIT_TOOL_DEFS: ToolDef[] = [
+  {
+    name: 'edit_file',
+    description:
+      'Change part of an existing project file: replace old_string (an exact, unique excerpt of the current file, with enough surrounding lines to be unique) with new_string. Use this for targeted changes, especially in large files. Set replace_all to change every occurrence.',
+    parameters: {
+      type: 'object',
+      properties: { path: { type: 'string' }, old_string: { type: 'string' }, new_string: { type: 'string' }, replace_all: { type: 'boolean' } },
+      required: ['path', 'old_string', 'new_string'],
+    },
+  },
+  {
+    name: 'write_file',
+    description: 'Create a new file, or replace a whole file, with the given content.',
+    parameters: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } }, required: ['path', 'content'] },
+  },
+];
+export const isProjectTool = (name: string) => PROJECT_TOOL_DEFS.some((t) => t.name === name);
+export const isEditTool = (name: string) => EDIT_TOOL_DEFS.some((t) => t.name === name);
+
+/** Apply an edit_file / write_file call to the project as it stands; returns the file's new content. */
+export function applyEditTool(files: Map<string, string>, name: string, args: Record<string, any>): { path: string; content: string; message: string } {
+  const path = String(args.path || '').trim().replace(/^\.?\//, '');
+  if (!path || path.includes('..') || path.startsWith('/')) throw new Error('path must be a relative path inside the project');
+  if (name === 'write_file') {
+    if (typeof args.content !== 'string') throw new Error('content is required');
+    const existed = files.has(path);
+    return { path, content: args.content, message: `${existed ? 'Replaced' : 'Created'} ${path} (${args.content.split('\n').length} lines).` };
+  }
+  const cur = files.get(path);
+  if (cur === undefined) throw new Error(`No file ${path}. Use write_file to create it, or list_files to find the right path.`);
+  const oldS = String(args.old_string ?? '');
+  const newS = String(args.new_string ?? '');
+  if (!oldS) throw new Error('old_string is empty; to rewrite the whole file use write_file');
+  const count = cur.split(oldS).length - 1;
+  if (count === 0) throw new Error(`old_string was not found in ${path}. Re-read the exact lines with read_file (whitespace must match) and try again.`);
+  if (count > 1 && !args.replace_all) throw new Error(`old_string occurs ${count} times in ${path}; include more surrounding lines so it is unique, or set replace_all.`);
+  const content = args.replace_all ? cur.split(oldS).join(newS) : cur.replace(oldS, () => newS);
+  return { path, content, message: `Edited ${path}: replaced ${args.replace_all ? count : 1} occurrence(s).` };
+}
+
+export function runProjectTool(files: Map<string, string>, name: string, args: Record<string, any>): string {
+  const dir = String(args.dir || '').replace(/^\.?\//, '');
+  const inDir = (p: string) => !dir || p.startsWith(dir.endsWith('/') ? dir : dir + '/') || p === dir;
+  if (name === 'list_files') {
+    const list = [...files].filter(([p]) => inDir(p));
+    return list.length ? list.map(([p, c]) => `${p}  (${lineCount(c)} lines)`).join('\n') : `No files${dir ? ` under ${dir}` : ''}.`;
+  }
+  if (name === 'read_file') {
+    const path = String(args.path || '').replace(/^\.?\//, '');
+    const content = files.get(path);
+    if (content === undefined) {
+      const near = [...files.keys()].filter((p) => p.endsWith('/' + path.split('/').pop()) || p.includes(path)).slice(0, 5);
+      throw new Error(`No file ${path}.${near.length ? ` Did you mean: ${near.join(', ')}?` : ' Use list_files to see the project.'}`);
+    }
+    const lines = content.split('\n');
+    const start = Math.max(1, Number(args.start) || 1);
+    const end = Math.min(lines.length, Number(args.end) || Math.max(start + 399, 400));
+    const body = lines.slice(start - 1, end).map((l, i) => `${String(start + i).padStart(4)}  ${l}`).join('\n');
+    return `${path} — lines ${start}-${end} of ${lines.length}\n${body}${end < lines.length ? `\n… (${lines.length - end} more lines; call again with start=${end + 1})` : ''}`;
+  }
+  if (name === 'search_files') {
+    const q = String(args.query || '').toLowerCase();
+    if (!q) throw new Error('query is required');
+    const hits: string[] = [];
+    for (const [p, c] of files) {
+      if (!inDir(p)) continue;
+      c.split('\n').forEach((l, i) => {
+        if (hits.length < 80 && l.toLowerCase().includes(q)) hits.push(`${p}:${i + 1}: ${l.trim().slice(0, 200)}`);
+      });
+    }
+    return hits.length ? hits.join('\n') : `No matches for "${args.query}".`;
+  }
+  throw new Error(`Unknown project tool ${name}`);
+}
+
+export const PATCH_RULES = `# Patch mode: you are changing an existing project
+The project already exists; its file tree is in your input. Read what you need with list_files, read_file and search_files before you change anything, and keep its structure, style and conventions.
+Make changes with the edit_file tool (replace an exact, unique excerpt; best for large files) or write_file (new files, or full rewrites of small ones). Changes made by earlier steps are already applied: read_file shows the current state. Editing files with any built-in tool of your own has no effect — only edit_file / write_file change the project. Do not paste code snippets as a substitute for edits: fenced blocks in your answer are ignored unless their info string names a file path, and a named block replaces that whole file.
+Finish with a short Markdown summary of what you changed (files and why). If your step only investigates or reviews, do not edit: report findings with file paths and line numbers, and say clearly whether the requested change is actually present.`;
+
+// ---------------------------------------------------------------- a working copy for CLI agents
+
+const COPIES = path.join(DATA_DIR, 'cli-workspace', 'projects');
+// Runs never survive a restart (see db.ts), so neither do their working copies.
+fs.rmSync(COPIES, { recursive: true, force: true });
+
+/**
+ * Write the project into a folder the CLI agents run in, so a CLI that reaches for its own file
+ * tools finds the real code. Only the files an agent returns in its answer count; anything a CLI
+ * writes into this copy is thrown away with it.
+ */
+export function syncWorkingCopy(runId: string, files: Map<string, string>): string {
+  const root = path.join(COPIES, runId.replace(/[^\w-]/g, ''));
+  fs.mkdirSync(root, { recursive: true });
+  for (const [p, content] of files) {
+    const target = path.resolve(root, p);
+    if (!target.startsWith(root + path.sep)) continue; // never outside the copy
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    if (!fs.existsSync(target) || fs.readFileSync(target, 'utf8') !== content) fs.writeFileSync(target, content);
+  }
+  return root;
+}
+
+export function dropWorkingCopy(runId: string) {
+  fs.rmSync(path.join(COPIES, runId.replace(/[^\w-]/g, '')), { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------- project workspaces
+// A project folder in the chat owns one shared file tree. Every run in any of its chats commits the
+// files it changed to that tree, edits in the Code tab write through to it, and each change is logged
+// with before/after contents so the Project page can show a timeline with diffs.
+
+export interface FileChange {
+  path: string;
+  kind: 'A' | 'C' | 'D';
+  before: string | null;
+  after: string | null;
+}
+
+export const workspaceFiles = (projectId: string): ProjectFile[] =>
+  all('SELECT path, content FROM project_files WHERE project_id=? ORDER BY path', projectId).map((r) => ({ path: r.path, content: r.content }));
+
+/** Apply file changes to a project's workspace and log them. `after: null` deletes. Returns what actually changed. */
+export function applyWorkspaceChange(
+  projectId: string,
+  o: { sessionId?: string | null; runId?: string | null; source: 'run' | 'edit' | 'import'; summary: string; files: { path: string; after: string | null }[] },
+): FileChange[] {
+  const changes: FileChange[] = [];
+  for (const f of o.files) {
+    const p = f.path.replace(/^\.?\//, '');
+    if (!p || p.includes('..')) continue;
+    const before = get('SELECT content FROM project_files WHERE project_id=? AND path=?', projectId, p)?.content ?? null;
+    if (before === f.after) continue;
+    if (f.after === null) sqlRun('DELETE FROM project_files WHERE project_id=? AND path=?', projectId, p);
+    else
+      sqlRun(
+        'INSERT INTO project_files (project_id,path,content,run_id,updated_at) VALUES (?,?,?,?,?) ON CONFLICT(project_id,path) DO UPDATE SET content=excluded.content, run_id=excluded.run_id, updated_at=excluded.updated_at',
+        projectId, p, f.after, o.runId ?? null, now(),
+      );
+    changes.push({ path: p, kind: before === null ? 'A' : f.after === null ? 'D' : 'C', before, after: f.after });
+  }
+  if (changes.length) {
+    sqlRun(
+      'INSERT INTO project_changes (id,project_id,session_id,run_id,source,summary,files_json,created_at) VALUES (?,?,?,?,?,?,?,?)',
+      newId('pch_'), projectId, o.sessionId ?? null, o.runId ?? null, o.source, o.summary, JSON.stringify(changes), now(),
+    );
+    sqlRun('UPDATE projects SET updated_at=? WHERE id=?', now(), projectId);
+  }
+  return changes;
+}
+
+const projectOfRun = (runId: string) => {
+  const r = get('SELECT r.session_id, r.workflow_name, r.status, s.project_id FROM runs r LEFT JOIN sessions s ON s.id=r.session_id WHERE r.id=?', runId);
+  return r?.project_id ? r : null;
+};
+
+/** After a run in a project's chat: commit the files it added, changed or removed to the shared workspace. */
+/** `keepExisting`: only add files the workspace doesn't have yet (a chat moved in later must not overwrite newer work). */
+export function commitRun(runId: string, source: 'run' | 'import' = 'run', keepExisting = false): FileChange[] {
+  const r = projectOfRun(runId);
+  if (!r) return [];
+  if (get(`SELECT 1 AS ok FROM project_changes WHERE run_id=? AND source IN ('run','import')`, runId)) return [];
+  const finalFiles = projectFiles(runId);
+  if (!finalFiles.length) return [];
+  const base = new Map(baseFilesOf(runId).map((f) => [f.path, f.content]));
+  const final = new Map(finalFiles.map((f) => [f.path, f.content]));
+  const files: { path: string; after: string | null }[] = [];
+  for (const [p, c] of final) {
+    if (base.get(p) === c) continue;
+    if (keepExisting && get('SELECT 1 AS ok FROM project_files WHERE project_id=? AND path=?', r.project_id, p)) continue;
+    files.push({ path: p, after: c });
+  }
+  for (const p of base.keys()) if (!final.has(p)) files.push({ path: p, after: null });
+  return applyWorkspaceChange(r.project_id, { sessionId: r.session_id, runId, source, summary: r.workflow_name || 'Run', files });
+}
+
+/** Older projects: build the workspace from the runs their chats already produced, oldest first. */
+export function ensureWorkspace(projectId: string) {
+  if (get('SELECT 1 AS ok FROM project_changes WHERE project_id=? LIMIT 1', projectId)) return;
+  const runs = all(
+    `SELECT r.id FROM runs r JOIN sessions s ON s.id=r.session_id WHERE s.project_id=? AND r.status IN ('completed','failed') ORDER BY r.started_at`,
+    projectId,
+  );
+  for (const r of runs) commitRun(r.id, 'import');
+}
+
+/** A Code-tab edit on a run in a project writes through to the workspace. */
+export function commitEdit(runId: string, path: string, after: string | null) {
+  const r = projectOfRun(runId);
+  if (!r) return;
+  ensureWorkspace(r.project_id);
+  applyWorkspaceChange(r.project_id, { sessionId: r.session_id, runId, source: 'edit', summary: after === null ? `Deleted ${path}` : `Edited ${path}`, files: [{ path, after }] });
+}
+
+// ---------------------------------------------------------------- project memory
+
+export interface ProjectNote {
+  id: string;
+  title: string;
+  content: string;
+  sessionId: string | null;
+  runId: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export const projectNotes = (projectId: string, limit = 200): ProjectNote[] =>
+  all('SELECT * FROM project_notes WHERE project_id=? ORDER BY created_at DESC LIMIT ?', projectId, limit).map((n) => ({
+    id: n.id, title: n.title, content: n.content, sessionId: n.session_id, runId: n.run_id, createdAt: n.created_at, updatedAt: n.updated_at,
+  }));
+
+/** Project memory as a prompt section, newest first, within a character budget. */
+export function memoryBlock(projectId: string, budget = 9000): string {
+  const out: string[] = [];
+  let used = 0;
+  for (const n of projectNotes(projectId, 60)) {
+    const block = `## ${n.title} (${new Date(n.createdAt).toISOString().slice(0, 10)})\n${n.content}`;
+    if (used + block.length > budget) break;
+    out.push(block);
+    used += block.length;
+  }
+  return out.join('\n\n');
+}
+
+const clip = (s: string, n: number) => (s.length > n ? s.slice(0, n) + '…' : s);
+
+/** After a run in a project: write a short memory note of what it decided and delivered (best effort). */
+export async function rememberRun(runId: string, userId: string) {
+  const r = get('SELECT r.*, s.project_id FROM runs r LEFT JOIN sessions s ON s.id=r.session_id WHERE r.id=?', runId);
+  if (!r?.project_id || get('SELECT 1 AS ok FROM project_notes WHERE run_id=?', runId)) return;
+  const st = parse<any>(r.state_json, {});
+  const graph = parse<any>(r.graph_json, { nodes: [] });
+  const changes = all('SELECT files_json FROM project_changes WHERE run_id=?', runId).flatMap((c) => parse<FileChange[]>(c.files_json, []));
+  const agents = graph.nodes
+    .filter((n: any) => n.type === 'agent')
+    .map((n: any) => `### ${n.data?.agentName || n.data?.label}\n${clip(String(st.nodes?.[n.id]?.text || '').replace(/```[\s\S]*?```/g, '[code]'), 1500)}`)
+    .join('\n\n');
+  const fileList = changes.map((c) => `${c.kind} ${c.path}`).join('\n');
+  let title = clip(r.workflow_name || 'Run', 80);
+  let content = '';
+  try {
+    const { provider, model } = resolveModel(userId);
+    const res = await streamChat(provider, {
+      model,
+      system:
+        'You keep the memory of a software/content project that several chats work on. Summarise one finished run for the agents of future runs. Reply with ONLY JSON: {"title": "≤8 words", "note": "markdown, ≤180 words"}. The note records decisions, what was delivered (key files, endpoints, data model, conventions), and what is still open. No filler.',
+      messages: [{ role: 'user', content: `Request:\n${clip(r.input || '', 2000)}\n\nWorkflow: ${r.workflow_name} (status: ${r.status})\n\nFiles changed:\n${fileList || '(none)'}\n\nAgent outputs:\n${clip(agents, 12000)}` }],
+    });
+    const j = JSON.parse(res.text.slice(res.text.indexOf('{'), res.text.lastIndexOf('}') + 1));
+    if (j.title) title = clip(String(j.title), 80);
+    content = String(j.note || '').trim();
+  } catch {
+    // fall through to a plain note
+  }
+  if (!content) content = `${r.status === 'completed' ? 'Completed' : 'Finished with errors'}: ${clip(r.input || '', 300)}${fileList ? `\n\nFiles:\n${clip(fileList, 1500)}` : ''}`;
+  sqlRun(
+    'INSERT INTO project_notes (id,project_id,session_id,run_id,title,content,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)',
+    newId('pnt_'), r.project_id, r.session_id, runId, title, content, now(), now(),
+  );
+}
+
+/** What another chat produced, for "@chat" references: its memory notes and its latest result. */
+export function sessionDigest(sessionId: string, budget = 6000): string {
+  const s = get('SELECT title, project_id FROM sessions WHERE id=?', sessionId);
+  if (!s) return '';
+  const notes = all('SELECT title, content FROM project_notes WHERE session_id=? ORDER BY created_at DESC LIMIT 5', sessionId)
+    .map((n) => `- ${n.title}: ${n.content}`)
+    .join('\n');
+  const run = get(`SELECT state_json, workflow_name FROM runs WHERE session_id=? AND status IN ('completed','failed') ORDER BY started_at DESC LIMIT 1`, sessionId);
+  const out = run ? String(parse<any>(run.state_json, {}).output || '') : '';
+  return clip(
+    [`## Chat "${s.title}"`, notes ? `Memory:\n${notes}` : '', run ? `Latest result (${run.workflow_name}):\n${out}` : '(no runs yet)'].filter(Boolean).join('\n\n'),
+    budget,
+  );
+}

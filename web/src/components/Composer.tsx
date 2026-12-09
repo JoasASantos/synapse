@@ -1,0 +1,366 @@
+import clsx from 'clsx';
+import { AnimatePresence, motion } from 'motion/react';
+import { ArrowUp, File, FileArchive, FileAudio, FileImage, FileSpreadsheet, FileText, Loader2, Paperclip, Presentation, Sparkles, X, AlertTriangle, Upload as UploadIcon, AtSign, MessageSquare } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { auth } from '@/lib/api';
+import { useApp } from '@/lib/store';
+import type { Skill, Upload } from '@/lib/types';
+
+interface Pending {
+  key: string;
+  name: string;
+  size: number;
+  status: 'uploading' | 'ready' | 'error';
+  upload?: Upload;
+  error?: string;
+}
+
+const MAX = 25 * 1024 * 1024;
+
+export const KIND_ICON: Record<string, any> = {
+  text: FileText, document: FileText, spreadsheet: FileSpreadsheet, presentation: Presentation, archive: FileArchive, image: FileImage, media: FileAudio, binary: File,
+};
+export const fmtSize = (n: number) => (n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
+
+async function uploadFile(f: File): Promise<Upload> {
+  const res = await fetch(`/api/uploads?name=${encodeURIComponent(f.name)}&type=${encodeURIComponent(f.type || 'application/octet-stream')}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/octet-stream', ...(auth.token ? { authorization: `Bearer ${auth.token}` } : {}) },
+    body: f,
+  });
+  const j = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(j.error || `Upload failed (${res.status})`);
+  return j;
+}
+
+/** Chat input with `/skill` autocomplete and file attachments (button, drag & drop, paste). */
+export function Composer({
+  value,
+  onChange,
+  onSend,
+  busy,
+  placeholder,
+  left,
+  mentions = [],
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  onSend: (text: string, attachmentIds: string[], refs: string[]) => void;
+  /** Earlier chats that can be referenced with @. */
+  mentions?: { id: string; title: string; sub?: string }[];
+  busy?: boolean;
+  placeholder?: string;
+  left?: ReactNode;
+}) {
+  const skills = useApp((s) => s.skills);
+  const nav = useNavigate();
+  const ta = useRef<HTMLTextAreaElement>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [files, setFiles] = useState<Pending[]>([]);
+  const [drag, setDrag] = useState(false);
+  const [slash, setSlash] = useState<{ q: string; start: number } | null>(null);
+  const [hi, setHi] = useState(0);
+  const [mention, setMention] = useState<{ q: string; start: number } | null>(null);
+  const [picked, setPicked] = useState<{ id: string; title: string }[]>([]);
+  const mentionMatches = useMemo(() => {
+    if (!mention) return [];
+    const q = mention.q.toLowerCase();
+    return mentions.filter((m) => m.title.toLowerCase().includes(q)).slice(0, 8);
+  }, [mention, mentions]);
+  const refsUsed = picked.filter((r) => value.includes(`@${r.title}`));
+
+  const matches = useMemo(() => {
+    if (!slash) return [];
+    const q = slash.q.toLowerCase();
+    return skills.filter((s) => s.name.includes(q) || s.title.toLowerCase().includes(q)).slice(0, 8);
+  }, [slash, skills]);
+  const used = useMemo(() => {
+    const names = new Set([...value.matchAll(/(?:^|\s)\/([a-z0-9][a-z0-9-]*)/g)].map((m) => m[1]));
+    return skills.filter((s) => names.has(s.name));
+  }, [value, skills]);
+
+  const add = (list: FileList | File[]) => {
+    for (const f of Array.from(list)) {
+      const key = `${f.name}-${f.size}-${Math.random().toString(36).slice(2, 7)}`;
+      if (f.size > MAX) {
+        setFiles((x) => [...x, { key, name: f.name, size: f.size, status: 'error', error: 'Larger than 25 MB' }]);
+        continue;
+      }
+      setFiles((x) => [...x, { key, name: f.name, size: f.size, status: 'uploading' }]);
+      uploadFile(f)
+        .then((u) => setFiles((x) => x.map((p) => (p.key === key ? { ...p, status: 'ready', upload: u } : p))))
+        .catch((e) => setFiles((x) => x.map((p) => (p.key === key ? { ...p, status: 'error', error: e.message } : p))));
+    }
+  };
+
+  // Paste files anywhere on the page while the composer is mounted.
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      if (e.clipboardData?.files.length) {
+        e.preventDefault();
+        add(e.clipboardData.files);
+      }
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, []);
+
+  const detectSlash = (text: string, caret: number) => {
+    const before = text.slice(0, caret);
+    const m = before.match(/(?:^|\s)\/([a-z0-9-]*)$/i);
+    if (m) {
+      setSlash({ q: m[1], start: caret - m[1].length - 1 });
+      setHi(0);
+    } else setSlash(null);
+    const a = mentions.length ? before.match(/(?:^|\s)@([^\s@]{0,40})$/) : null;
+    if (a) {
+      setMention({ q: a[1], start: caret - a[1].length - 1 });
+      setHi(0);
+    } else setMention(null);
+  };
+  const pickMention = (m: { id: string; title: string }) => {
+    if (!mention) return;
+    const caret = ta.current?.selectionStart ?? value.length;
+    const next = `${value.slice(0, mention.start)}@${m.title} ${value.slice(caret)}`;
+    onChange(next);
+    setPicked((p) => (p.some((x) => x.id === m.id) ? p : [...p, { id: m.id, title: m.title }]));
+    setMention(null);
+    requestAnimationFrame(() => {
+      const pos = mention.start + m.title.length + 2;
+      ta.current?.focus();
+      ta.current?.setSelectionRange(pos, pos);
+    });
+  };
+  const pick = (s: Skill) => {
+    if (!slash) return;
+    const caret = ta.current?.selectionStart ?? value.length;
+    const next = `${value.slice(0, slash.start)}/${s.name} ${value.slice(caret)}`;
+    onChange(next);
+    setSlash(null);
+    requestAnimationFrame(() => {
+      const pos = slash.start + s.name.length + 2;
+      ta.current?.focus();
+      ta.current?.setSelectionRange(pos, pos);
+    });
+  };
+
+  const uploading = files.some((f) => f.status === 'uploading');
+  const ready = files.filter((f) => f.status === 'ready');
+  const canSend = (!!value.trim() || ready.length > 0) && !busy && !uploading;
+  const send = () => {
+    if (!canSend) return;
+    const text = value.trim() || `Use the attached file${ready.length > 1 ? 's' : ''}.`;
+    onSend(text, ready.map((f) => f.upload!.id), refsUsed.map((r) => r.id));
+    setFiles([]);
+    setSlash(null);
+    setMention(null);
+    setPicked([]);
+  };
+
+  return (
+    <div
+      className={clsx(
+        'relative rounded-2xl border bg-ink-800 transition',
+        drag ? 'border-lav-400/60 ring-4 ring-lav-400/10' : 'border-white/[0.08] focus-within:border-lav-400/40 focus-within:ring-4 focus-within:ring-lav-400/[0.06]',
+      )}
+      onDragOver={(e) => {
+        if (e.dataTransfer.types.includes('Files')) {
+          e.preventDefault();
+          setDrag(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node)) setDrag(false);
+      }}
+      onDrop={(e) => {
+        if (!e.dataTransfer.files.length) return;
+        e.preventDefault();
+        setDrag(false);
+        add(e.dataTransfer.files);
+      }}
+    >
+      {/* slash menu */}
+      <AnimatePresence>
+        {slash && (
+          <motion.div
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 6 }}
+            transition={{ duration: 0.12 }}
+            className="absolute left-2 right-2 bottom-full mb-2 z-30 rounded-xl border border-white/[0.08] bg-ink-850/95 backdrop-blur-xl shadow-2xl overflow-hidden"
+          >
+            <div className="px-3 py-2 text-[10.5px] uppercase tracking-[0.12em] text-ink-400 border-b border-white/[0.05] flex items-center gap-1.5">
+              <Sparkles className="size-3" /> Skills
+              <span className="ml-auto normal-case tracking-normal">↑↓ to choose · Enter to insert</span>
+            </div>
+            <div className="max-h-[260px] overflow-auto p-1">
+              {matches.map((s, i) => (
+                <button
+                  key={s.id}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    pick(s);
+                  }}
+                  onMouseEnter={() => setHi(i)}
+                  className={clsx('w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-left', i === hi ? 'bg-white/[0.07]' : '')}
+                >
+                  <span className="size-6 rounded-md grid place-items-center shrink-0" style={{ background: s.color + '22' }}>
+                    <Sparkles className="size-3" style={{ color: s.color }} />
+                  </span>
+                  <span className="font-mono text-[12.5px] whitespace-nowrap shrink-0" style={{ color: s.color }}>
+                    /{s.name}
+                  </span>
+                  <span className="text-[12px] text-ink-300 truncate">{s.description || s.title}</span>
+                </button>
+              ))}
+              {!matches.length && (
+                <div className="px-3 py-4 text-[12px] text-ink-400 text-center">
+                  {skills.length ? 'No matching skill.' : 'Your skill library is empty.'}{' '}
+                  <button onMouseDown={(e) => (e.preventDefault(), nav('/skills'))} className="text-lav-300 hover:text-lav-200">
+                    {skills.length ? 'Manage skills' : 'Create one'} →
+                  </button>
+                </div>
+              )}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {mention && (
+          <motion.div
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 6 }}
+            transition={{ duration: 0.12 }}
+            className="absolute left-2 right-2 bottom-full mb-2 z-30 rounded-xl border border-white/[0.08] bg-ink-850/95 backdrop-blur-xl shadow-2xl overflow-hidden"
+          >
+            <div className="px-3 py-2 text-[10.5px] uppercase tracking-[0.12em] text-ink-400 border-b border-white/[0.05] flex items-center gap-1.5">
+              <AtSign className="size-3" /> Reference another chat
+              <span className="ml-auto normal-case tracking-normal">its memory and latest result go to the planner and agents</span>
+            </div>
+            <div className="max-h-[260px] overflow-auto p-1">
+              {mentionMatches.map((m, i) => (
+                <button
+                  key={m.id}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    pickMention(m);
+                  }}
+                  onMouseEnter={() => setHi(i)}
+                  className={clsx('w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-left', i === hi ? 'bg-white/[0.07]' : '')}
+                >
+                  <span className="size-6 rounded-md grid place-items-center shrink-0 bg-lav-400/15">
+                    <MessageSquare className="size-3 text-lav-300" />
+                  </span>
+                  <span className="text-[12.5px] text-ink-50 truncate">{m.title}</span>
+                  {m.sub && <span className="ml-auto pl-2 text-[11px] text-ink-400 shrink-0">{m.sub}</span>}
+                </button>
+              ))}
+              {!mentionMatches.length && <div className="px-3 py-4 text-[12px] text-ink-400 text-center">No chat matches “{mention.q}”.</div>}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {drag && (
+        <div className="absolute inset-0 z-20 rounded-2xl bg-ink-900/80 grid place-items-center text-[13px] text-lav-200 pointer-events-none">
+          <span className="inline-flex items-center gap-2">
+            <UploadIcon className="size-4" /> Drop files to attach
+          </span>
+        </div>
+      )}
+
+      {files.length > 0 && (
+        <div className="flex flex-wrap gap-1.5 px-3 pt-3">
+          {files.map((f) => {
+            const I = f.status === 'error' ? AlertTriangle : KIND_ICON[f.upload?.kind || 'binary'] || File;
+            return (
+              <div
+                key={f.key}
+                title={f.error || f.upload?.note || ''}
+                className={clsx(
+                  'group inline-flex items-center gap-2 rounded-lg border pl-2 pr-1 py-1 text-[11.5px] max-w-[220px]',
+                  f.status === 'error' ? 'border-bad/30 bg-bad/[0.06] text-bad' : 'border-white/[0.08] bg-ink-750 text-ink-100',
+                )}
+              >
+                {f.status === 'uploading' ? <Loader2 className="size-3.5 animate-spin text-lav-300 shrink-0" /> : <I className="size-3.5 shrink-0 text-ink-300" />}
+                <span className="truncate">{f.name}</span>
+                <span className="text-ink-400 shrink-0">{f.status === 'error' ? 'failed' : fmtSize(f.size)}</span>
+                <button onClick={() => setFiles((x) => x.filter((p) => p.key !== f.key))} className="size-5 grid place-items-center rounded text-ink-400 hover:text-ink-50 hover:bg-white/[0.08] shrink-0">
+                  <X className="size-3" />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      <textarea
+        ref={ta}
+        value={value}
+        onChange={(e) => {
+          onChange(e.target.value);
+          detectSlash(e.target.value, e.target.selectionStart);
+        }}
+        onClick={(e) => detectSlash(value, (e.target as HTMLTextAreaElement).selectionStart)}
+        onBlur={() => setTimeout(() => (setSlash(null), setMention(null)), 120)}
+        onKeyDown={(e) => {
+          if (mention && mentionMatches.length) {
+            if (e.key === 'ArrowDown') return e.preventDefault(), setHi((h) => (h + 1) % mentionMatches.length);
+            if (e.key === 'ArrowUp') return e.preventDefault(), setHi((h) => (h - 1 + mentionMatches.length) % mentionMatches.length);
+            if (e.key === 'Enter' || e.key === 'Tab') return e.preventDefault(), pickMention(mentionMatches[hi]);
+          }
+          if (e.key === 'Escape' && mention) return setMention(null);
+          if (slash && matches.length) {
+            if (e.key === 'ArrowDown') return e.preventDefault(), setHi((h) => (h + 1) % matches.length);
+            if (e.key === 'ArrowUp') return e.preventDefault(), setHi((h) => (h - 1 + matches.length) % matches.length);
+            if (e.key === 'Enter' || e.key === 'Tab') return e.preventDefault(), pick(matches[hi]);
+          }
+          if (e.key === 'Escape' && slash) return setSlash(null);
+          if (e.key === 'Enter' && !e.shiftKey) {
+            e.preventDefault();
+            send();
+          }
+        }}
+        rows={3}
+        placeholder={placeholder}
+        className="w-full bg-transparent resize-none outline-none px-4 pt-3 text-[13.5px] text-ink-50 placeholder:text-ink-400"
+      />
+      {(used.length > 0 || refsUsed.length > 0) && (
+        <div className="flex flex-wrap gap-1 px-3 -mt-1 pb-1.5">
+          {refsUsed.map((r) => (
+            <span key={r.id} className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] bg-lav-400/12 text-lav-200">
+              <AtSign className="size-2.5" /> {r.title}
+            </span>
+          ))}
+          {used.map((s) => (
+            <span key={s.id} className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px]" style={{ background: s.color + '18', color: s.color }}>
+              <Sparkles className="size-2.5" /> {s.title}
+            </span>
+          ))}
+        </div>
+      )}
+      <div className="flex items-center gap-2 px-3 pb-2.5">
+        <button title="Attach files (or drop / paste them)" onClick={() => fileInput.current?.click()} className="size-7 grid place-items-center rounded-lg text-ink-300 hover:text-ink-50 hover:bg-white/[0.06]">
+          <Paperclip className="size-4" />
+        </button>
+        <input
+          ref={fileInput}
+          type="file"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            if (e.target.files) add(e.target.files);
+            e.target.value = '';
+          }}
+        />
+        {left}
+        <button onClick={send} disabled={!canSend} className="ml-auto size-8 rounded-xl bg-ink-50 text-ink-950 grid place-items-center hover:bg-white disabled:opacity-30 transition">
+          {busy || uploading ? <Loader2 className="size-4 animate-spin" /> : <ArrowUp className="size-4" />}
+        </button>
+      </div>
+    </div>
+  );
+}
