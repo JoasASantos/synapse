@@ -3,7 +3,7 @@ import { api } from '@/lib/api';
 import { useApp } from '@/lib/store';
 import type { User } from '@/lib/types';
 import { PageHeader } from '@/components/Shell';
-import { Button, ModelPicker, Toggle, toast } from '@/components/ui';
+import { Button, ModelPicker, Select, Toggle, toast } from '@/components/ui';
 
 function Section({ title, sub, children }: { title: string; sub?: string; children: ReactNode }) {
   return (
@@ -61,6 +61,7 @@ export function SettingsPage() {
           </div>
           {sandbox && !sandbox.ok && <div className="text-[11.5px] text-ink-500 font-mono">{sandbox.detail}</div>}
         </Section>
+        <Notifications appUrl={(s as any).appUrl} onAppUrl={(v) => save({ settings: { appUrl: v } }, 'Link address saved')} />
         <Section title="Run limits" sub="Guard rails for every run, including scheduled ones. A run that goes over is stopped and marked failed, keeping what it finished. Tokens count fresh input plus output; input served from a prompt cache is not counted.">
           <div className="grid grid-cols-3 gap-3">
             {(
@@ -128,5 +129,89 @@ export function SettingsPage() {
         </Section>
       </div>
     </div>
+  );
+}
+
+// ---------------------------------------------------------------- notifications
+
+interface ChannelOut {
+  id: string;
+  kind: 'slack' | 'discord' | 'telegram' | 'ntfy' | 'webhook';
+  label: string;
+  enabled: boolean;
+  hint: string;
+}
+const KINDS = [
+  { value: 'slack', label: 'Slack (incoming webhook)' },
+  { value: 'discord', label: 'Discord (webhook)' },
+  { value: 'telegram', label: 'Telegram (bot)' },
+  { value: 'ntfy', label: 'ntfy (topic URL)' },
+  { value: 'webhook', label: 'Webhook (JSON POST)' },
+];
+
+function Notifications({ appUrl, onAppUrl }: { appUrl?: string; onAppUrl: (v: string) => void }) {
+  const [list, setList] = useState<ChannelOut[]>([]);
+  const [form, setForm] = useState({ kind: 'slack', label: '', url: '', botToken: '', chatId: '' });
+  const [busy, setBusy] = useState<string | null>(null);
+  useEffect(() => {
+    api.get<ChannelOut[]>('/notifications/channels').then(setList).catch(() => {});
+  }, []);
+  const add = async () => {
+    try {
+      setList(await api.post<ChannelOut[]>('/notifications/channels', form));
+      setForm({ kind: form.kind, label: '', url: '', botToken: '', chatId: '' });
+      toast('Channel added — send a test to check it', 'ok');
+    } catch (e: any) {
+      toast(e.message, 'error');
+    }
+  };
+  const test = async (c: ChannelOut) => {
+    setBusy(c.id);
+    try {
+      await api.post(`/notifications/channels/${c.id}/test`);
+      toast(`Test sent to ${c.label}`, 'ok');
+    } catch (e: any) {
+      toast(e.message, 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+  return (
+    <Section title="Notifications" sub="Where scheduled runs report. Each schedule chooses when: always, failures only, or when the result changes (default). URLs and tokens are stored encrypted.">
+      {list.map((c) => (
+        <div key={c.id} className="flex items-center gap-3 rounded-lg border border-white/[0.06] bg-ink-800/50 px-3 py-2">
+          <div className="min-w-0 flex-1">
+            <div className="text-[13px] text-ink-100">{c.label}</div>
+            <div className="text-[11px] text-ink-400">{KINDS.find((k) => k.value === c.kind)?.label} · {c.hint}</div>
+          </div>
+          <Button size="sm" variant="ghost" loading={busy === c.id} onClick={() => test(c)}>
+            Send test
+          </Button>
+          <Toggle checked={c.enabled} onChange={async (v) => setList(await api.patch<ChannelOut[]>(`/notifications/channels/${c.id}`, { enabled: v }))} />
+          <button onClick={async () => setList(await api.del<ChannelOut[]>(`/notifications/channels/${c.id}`))} className="text-[11.5px] text-ink-400 hover:text-bad">
+            Remove
+          </button>
+        </div>
+      ))}
+      <div className="rounded-lg border border-dashed border-white/[0.08] p-3 space-y-2">
+        <div className="grid grid-cols-[200px_1fr] gap-2">
+          <Select value={form.kind} onChange={(v) => setForm({ ...form, kind: v })} options={KINDS} />
+          <input className="field" placeholder="Name (optional)" value={form.label} onChange={(e) => setForm({ ...form, label: e.target.value })} />
+        </div>
+        {form.kind === 'telegram' ? (
+          <div className="grid grid-cols-2 gap-2">
+            <input className="field" type="password" autoComplete="off" placeholder="Bot token (from @BotFather)" value={form.botToken} onChange={(e) => setForm({ ...form, botToken: e.target.value })} />
+            <input className="field" placeholder="Chat id" value={form.chatId} onChange={(e) => setForm({ ...form, chatId: e.target.value })} />
+          </div>
+        ) : (
+          <input className="field" type="password" autoComplete="off" placeholder={form.kind === 'ntfy' ? 'https://ntfy.sh/your-private-topic' : 'https://… webhook URL'} value={form.url} onChange={(e) => setForm({ ...form, url: e.target.value })} />
+        )}
+        <Button onClick={add}>Add channel</Button>
+      </div>
+      <div>
+        <label className="label">Link address in notifications</label>
+        <input className="field mt-1.5" defaultValue={appUrl || ''} placeholder={location.origin} onBlur={(e) => e.target.value !== (appUrl || '') && onAppUrl(e.target.value.trim())} />
+      </div>
+    </Section>
   );
 }

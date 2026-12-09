@@ -17,6 +17,7 @@ interface ScheduleItem {
   schedule: Schedule;
   enabled: boolean;
   input: string;
+  notify: 'always' | 'failures' | 'changes' | 'never';
   describe: string;
   nextRun: number | null;
   lastRun: { id: string; status: string; startedAt: number; finishedAt?: number; trigger: string } | null;
@@ -48,7 +49,7 @@ export function SchedulesPage() {
     return () => clearInterval(t);
   }, []);
 
-  const patch = async (id: string, body: Partial<Pick<ScheduleItem, 'enabled' | 'schedule' | 'input'>>) => {
+  const patch = async (id: string, body: Partial<Pick<ScheduleItem, 'enabled' | 'schedule' | 'input' | 'notify'>>) => {
     try {
       const next = await api.patch<ScheduleItem>(`/schedules/${id}`, body);
       setItems((xs) => xs?.map((x) => (x.workflowId === id ? next : x)) ?? null);
@@ -222,14 +223,25 @@ function RemoveButton({ onConfirm }: { onConfirm: () => void }) {
   );
 }
 
-function EditPanel({ item, onSave, onCancel }: { item: ScheduleItem; onSave: (b: { schedule: Schedule; input: string }) => void; onCancel: () => void }) {
+const NOTIFY = [
+  { value: 'changes', label: 'When the result changes or fails' },
+  { value: 'failures', label: 'Only when it fails' },
+  { value: 'always', label: 'After every run' },
+  { value: 'never', label: 'Never' },
+];
+
+function EditPanel({ item, onSave, onCancel }: { item: ScheduleItem; onSave: (b: { schedule: Schedule; input: string; notify: ScheduleItem['notify'] }) => void; onCancel: () => void }) {
   const [schedule, setSchedule] = useState<Schedule>(item.schedule);
   const [input, setInput] = useState(item.input);
+  const [notify, setNotify] = useState<ScheduleItem['notify']>(item.notify || 'changes');
   return (
     <div className="border-t border-white/[0.06] p-4 grid grid-cols-2 gap-5">
       <div>
         <div className="label mb-1.5">When</div>
         <ScheduleEditor value={schedule} onChange={setSchedule} />
+        <div className="label mt-4 mb-1.5">Notify me</div>
+        <Select value={notify} onChange={(v) => setNotify(v as ScheduleItem['notify'])} options={NOTIFY} />
+        <div className="text-[11px] text-ink-500 mt-1">Channels are set up in Settings → Notifications.</div>
       </div>
       <div className="flex flex-col">
         <div className="label mb-1.5">Input for each run</div>
@@ -238,7 +250,7 @@ function EditPanel({ item, onSave, onCancel }: { item: ScheduleItem; onSave: (b:
           <Button size="sm" variant="ghost" onClick={onCancel}>
             Cancel
           </Button>
-          <Button size="sm" variant="accent" onClick={() => onSave({ schedule, input })}>
+          <Button size="sm" variant="accent" onClick={() => onSave({ schedule, input, notify })}>
             Save schedule
           </Button>
         </div>

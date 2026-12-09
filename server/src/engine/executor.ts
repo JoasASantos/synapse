@@ -4,6 +4,7 @@ import { estimateTokens, streamChat } from '../providers/llm.ts';
 import { markModel, MODEL_UNAVAILABLE, resolveModel, userSettings } from '../providers/registry.ts';
 import { cliSupportsNativeFiles, isCliKind } from '../providers/cli.ts';
 import { dockerStatus, formatSandboxResult, RUN_TOOL_DEF, runInSandbox } from './sandbox.ts';
+import { notifyScheduledRun } from './notify.ts';
 import { stringifyResult, toolByName } from '../tools/index.ts';
 import type { ChatMessage, Graph, GraphEdge, GraphNode, ModelRef, ToolDef } from '../types.ts';
 import { applyEvent, bundleHtml, extractHtml, initialRunState, runFiles, type RunEvent, type RunState } from './reducer.ts';
@@ -277,6 +278,13 @@ async function execute(runId: string, lr: LiveRun, o: StartRunOptions, resumed =
     clearTimeout(deadline);
     if (o.base) dropWorkingCopy(runId);
     persist(runId, lr.state);
+    if (o.trigger === 'schedule') {
+      const trig = graph.nodes.find((n) => n.type === 'trigger');
+      notifyScheduledRun({
+        userId: o.userId, runId, workflowId: o.workflowId, workflowName: o.workflowName, mode: trig?.data?.notify,
+        appUrl: (userSettings(o.userId) as any).appUrl || process.env.SYNAPSE_PUBLIC_URL,
+      }).catch((e) => console.error('[notify]', e));
+    }
     try {
       // Runs in a project's chats feed its shared workspace and its memory.
       if (commitRun(runId).length || o.sessionId) rememberRun(runId, o.userId).catch((e) => console.error('[memory]', e));

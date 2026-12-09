@@ -8,6 +8,7 @@ import { applyWorkspaceChange, baseFilesOf, commitEdit, commitRun, consolidateMe
 import type { RunEvent } from '../engine/reducer.ts';
 import { fireWorkflow, nextRunOf, scheduleTrigger } from '../engine/scheduler.ts';
 import { dockerStatus } from '../engine/sandbox.ts';
+import { addChannel, notifyUser, publicChannels, removeChannel, updateChannel } from '../engine/notify.ts';
 import { ensureProjectRepo, projectLog, publicGitSettings, pushProject, readRemoteRepo, updateGitSettings } from '../engine/gitsync.ts';
 import { describeSchedule } from '../engine/schedule.ts';
 import { templates } from '../engine/templates.ts';
@@ -422,6 +423,31 @@ api.put('/workflows/:id', wrap((req, res) => {
   res.json(workflowOut(get('SELECT * FROM workflows WHERE id=?', w.id)!));
 }));
 
+// ================================================================ notifications
+api.get('/notifications/channels', (req, res) => res.json(publicChannels(userIdOf(req))));
+api.post('/notifications/channels', wrap((req, res) => {
+  const b = z.object({ kind: z.enum(['slack', 'discord', 'telegram', 'ntfy', 'webhook']), label: z.string().max(60).optional(), url: z.string().max(500).optional(), botToken: z.string().max(200).optional(), chatId: z.string().max(60).optional() }).parse(req.body);
+  try {
+    addChannel(userIdOf(req), b);
+    res.json(publicChannels(userIdOf(req)));
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+}));
+api.patch('/notifications/channels/:cid', wrap((req, res) => {
+  updateChannel(userIdOf(req), String(req.params.cid), z.object({ enabled: z.boolean().optional(), label: z.string().max(60).optional() }).parse(req.body));
+  res.json(publicChannels(userIdOf(req)));
+}));
+api.delete('/notifications/channels/:cid', wrap((req, res) => {
+  removeChannel(userIdOf(req), String(req.params.cid));
+  res.json(publicChannels(userIdOf(req)));
+}));
+api.post('/notifications/channels/:cid/test', wrap(async (req, res) => {
+  const errors = await notifyUser(userIdOf(req), { title: 'Synapse test notification', status: 'completed', text: 'Scheduled runs will report here.' }, String(req.params.cid));
+  if (errors.length) return res.status(400).json({ error: errors[0].error });
+  res.json({ ok: true });
+}));
+
 // ================================================================ schedules
 
 const ScheduleSchema = z.object({
@@ -447,6 +473,7 @@ const scheduleOut = (w: Record<string, any>) => {
     schedule: trig.data?.schedule || { every: 'daily', time: '09:00' },
     enabled: trig.data?.enabled !== false,
     input: trig.data?.input || '',
+    notify: trig.data?.notify || 'changes',
     describe: describeSchedule(trig.data?.schedule),
     nextRun: nextRunOf(w),
     lastRun: last ? { id: last.id, status: last.status, startedAt: last.started_at, finishedAt: last.finished_at, trigger: last.trigger } : null,
@@ -466,11 +493,11 @@ api.patch('/schedules/:id', wrap((req, res) => {
   const uid = userIdOf(req);
   const w = get('SELECT * FROM workflows WHERE id=? AND user_id=?', req.params.id, uid);
   if (!w) return res.status(404).json({ error: 'Not found' });
-  const b = z.object({ enabled: z.boolean().optional(), schedule: ScheduleSchema.optional(), input: z.string().max(20000).optional() }).parse(req.body);
+  const b = z.object({ enabled: z.boolean().optional(), schedule: ScheduleSchema.optional(), input: z.string().max(20000).optional(), notify: z.enum(['always', 'failures', 'changes', 'never']).optional() }).parse(req.body);
   const graph = parse<Graph>(w.graph_json, { nodes: [], edges: [] });
   let trig = graph.nodes.find((n) => n.type === 'trigger');
   if (!trig) return res.status(400).json({ error: 'This workflow has no trigger' });
-  trig.data = { ...trig.data, mode: 'schedule', ...(b.enabled !== undefined ? { enabled: b.enabled } : {}), ...(b.schedule ? { schedule: b.schedule } : {}), ...(b.input !== undefined ? { input: b.input } : {}) };
+  trig.data = { ...trig.data, mode: 'schedule', ...(b.enabled !== undefined ? { enabled: b.enabled } : {}), ...(b.schedule ? { schedule: b.schedule } : {}), ...(b.input !== undefined ? { input: b.input } : {}), ...(b.notify ? { notify: b.notify } : {}) };
   sqlRun('UPDATE workflows SET graph_json=?, updated_at=?, last_scheduled_at=? WHERE id=?', JSON.stringify(graph), now(), now(), w.id);
   res.json(scheduleOut(get('SELECT * FROM workflows WHERE id=?', w.id)!));
 }));
