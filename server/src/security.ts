@@ -62,6 +62,41 @@ export function verifyToken(token: string): string | null {
   }
 }
 
+/** Short-lived signature for URLs that can't carry the Authorization header (<video src>, <img src>). */
+export function signUrl(value: string, ttlMs = 6 * 3600_000): { exp: number; sig: string } {
+  const exp = Date.now() + ttlMs;
+  return { exp, sig: crypto.createHmac('sha256', SIG_KEY).update(`url:${value}:${exp}`).digest('base64url') };
+}
+export function verifyUrl(value: string, exp: unknown, sig: unknown): boolean {
+  const e = Number(exp);
+  if (!Number.isFinite(e) || e < Date.now() || typeof sig !== 'string') return false;
+  const expected = crypto.createHmac('sha256', SIG_KEY).update(`url:${value}:${e}`).digest();
+  const given = Buffer.from(sig, 'base64url');
+  return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+}
+
+/**
+ * Features that run programs on the host (stdio MCP servers, the media pipeline). Self-hosted instances are
+ * usually single-user, but sign-up may be open: by default only the instance owner (first account) may use them.
+ * SYNAPSE_HOST_EXEC=all lets every account use them; =off disables them.
+ */
+export function hostExecAllowed(userId: string): boolean {
+  const mode = (process.env.SYNAPSE_HOST_EXEC || 'owner').toLowerCase();
+  if (mode === 'off' || mode === '0' || mode === 'false') return false;
+  if (mode === 'all') return true;
+  const owner = get('SELECT id, settings_json FROM users ORDER BY created_at LIMIT 1');
+  if (!owner) return false;
+  if (owner.id === userId) return true;
+  // The owner can grant other accounts (Settings → Host access).
+  try {
+    return (JSON.parse(owner.settings_json || '{}').hostExecUsers || []).includes(userId);
+  } catch {
+    return false;
+  }
+}
+
+export const isOwner = (userId: string) => get('SELECT id FROM users ORDER BY created_at LIMIT 1')?.id === userId;
+
 export function userIdOf(req: Request): string {
   return (req as any).userId as string;
 }

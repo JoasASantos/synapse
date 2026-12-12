@@ -22,11 +22,25 @@ interface Built {
   stdin?: string;
 }
 
+/** Extras for one call. */
+interface BuildExtras {
+  /** Work on files in the working folder with the CLI's own confined tools. */
+  native?: boolean;
+  /** Path of a generated MCP config (CLIs with their own MCP client). */
+  mcpConfig?: string;
+  /** Tools of those MCP servers the CLI may call without asking. */
+  allowedTools?: string[];
+  /** Claude Code: load ~/.claude user settings and skills. */
+  userSettings?: boolean;
+}
+
 interface Driver {
   parser: Parser;
   /** System prompt is passed natively (otherwise it is folded into the prompt). */
   nativeSystem?: boolean;
-  build(model: string | undefined, prompt: string, system: string, native?: boolean): Built;
+  build(model: string | undefined, prompt: string, system: string, x: BuildExtras): Built;
+  /** The CLI has its own MCP client: Synapse hands it the servers instead of bridging their tools. */
+  nativeMcp?: boolean;
   /**
    * The CLI can read, search and edit files in its working folder with its own tools, confined to that
    * folder (used for patch runs: one CLI process does the whole job instead of one per emulated tool call).
@@ -59,17 +73,26 @@ const DRIVERS: Record<string, Driver> = {
     parser: 'claude',
     nativeSystem: true,
     nativeFiles: true,
-    build: (model, prompt, system, native) => ({
-      args: [
-        '-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
-        // Native: file tools only, confined to the working folder (--restricted removes Bash & co).
-        ...(native ? ['--restricted', '--tools', 'Read,Edit,Write,Glob,Grep', '--permission-mode', 'acceptEdits'] : ['--tools', '']),
-        '--strict-mcp-config', '--setting-sources', '', '--no-session-persistence',
-        '--system-prompt', system || 'You are a helpful assistant.',
-        ...(model ? ['--model', model] : []),
-      ],
-      stdin: prompt,
-    }),
+    nativeMcp: true,
+    build: (model, prompt, system, x) => {
+      // Built-in tools: none (or file tools confined to the working folder for patch runs); Skill when the
+      // user's ~/.claude skills are loaded. MCP servers: only the ones Synapse generated a config for.
+      const builtin = [...(x.native ? ['Read', 'Edit', 'Write', 'Glob', 'Grep'] : []), ...(x.userSettings ? ['Skill'] : [])].join(',');
+      return {
+        args: [
+          '-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
+          // Native: --restricted removes Bash & co and keeps edits inside the working folder.
+          ...(x.native ? ['--restricted', '--permission-mode', 'acceptEdits'] : []),
+          '--tools', builtin,
+          '--strict-mcp-config', ...(x.mcpConfig ? ['--mcp-config', x.mcpConfig] : []),
+          ...(x.allowedTools?.length ? ['--allowedTools', x.allowedTools.join(',')] : []),
+          '--setting-sources', x.userSettings ? 'user' : '', '--no-session-persistence',
+          '--system-prompt', system || 'You are a helpful assistant.',
+          ...(model ? ['--model', model] : []),
+        ],
+        stdin: prompt,
+      };
+    },
     models: [
       DEFAULT,
       m('opus', 'Claude Opus (latest)'), m('sonnet', 'Claude Sonnet (latest)'), m('haiku', 'Claude Haiku (latest)'), m('fable', 'Claude Fable (latest)'),
@@ -94,7 +117,7 @@ const DRIVERS: Record<string, Driver> = {
   'cli-codex': {
     parser: 'codex',
     nativeFiles: true,
-    build: (model, prompt, _system, native) => ({
+    build: (model, prompt, _system, { native }) => ({
       args: [
         'exec', '--json', '--skip-git-repo-check',
         // Native: writes only inside the working folder (no /tmp exceptions), no network.
@@ -214,7 +237,7 @@ const EXTRA_DIRS = [
   path.join(os.homedir(), '.bun/bin'), path.join(os.homedir(), '.npm-global/bin'), path.join(os.homedir(), '.cursor/bin'),
   path.join(os.homedir(), '.codex/bin'), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin',
 ];
-const SEARCH_PATH = [...(process.env.PATH || '').split(path.delimiter), ...EXTRA_DIRS].filter(Boolean);
+export const SEARCH_PATH = [...(process.env.PATH || '').split(path.delimiter), ...EXTRA_DIRS].filter(Boolean);
 
 /** Find an executable by name (or verify an explicit path). */
 export function resolveBin(bin: string): string | null {
@@ -244,6 +267,7 @@ function childEnv(cwd: string = WORKDIR): NodeJS.ProcessEnv {
 }
 
 export const WORKDIR = path.join(DATA_DIR, 'cli-workspace');
+const MCP_DIR = path.join(DATA_DIR, 'cli-mcp');
 fs.mkdirSync(WORKDIR, { recursive: true });
 
 function run(bin: string, args: string[], timeoutMs: number): Promise<{ code: number | null; stdout: string; stderr: string }> {
@@ -468,12 +492,34 @@ async function cliStreamOnce(p: ProviderRecord, o: StreamOptions): Promise<Strea
   if (!argv0) throw new Error(`\`${p.baseUrl}\` is not installed or not on PATH${d.install ? `. Install: ${d.install}` : ''}`);
 
   const native = !!o.nativeFiles && !!d.nativeFiles;
-  const note = typeof d.note === 'function' ? d.note(native) : d.note || '';
+  const userSettings = p.kind === 'cli-claude' && !!p.options?.userSettings;
+  const mcp = d.nativeMcp && o.mcp ? o.mcp : undefined;
+  const note = [
+    typeof d.note === 'function' ? d.note(native) : d.note || '',
+    mcp ? 'MCP tools from the configured servers are available to you directly: call them yourself when they help.' : '',
+    userSettings ? 'Your skills from ~/.claude/skills are available through the Skill tool. You cannot run shell commands here: when a skill says to run a script with Bash, use the run_media_pipeline tool instead if it is offered.' : '',
+  ].filter(Boolean).join('\n');
   const system = [o.system, note, o.tools?.length ? toolProtocol(o.tools) : ''].filter(Boolean).join('\n\n');
   const transcript = renderTranscript(o.messages);
   const prompt = d.nativeSystem || !system ? transcript : `<instructions>\n${system}\n</instructions>\n\n${transcript}`;
   const model = o.model && o.model !== 'default' ? o.model : undefined;
-  const built = d.build(model, prompt, system, native);
+  let mcpFile: string | undefined;
+  if (mcp) {
+    // Holds tokens: private file, removed when the call ends.
+    fs.mkdirSync(MCP_DIR, { recursive: true, mode: 0o700 });
+    mcpFile = path.join(MCP_DIR, `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}.json`);
+    fs.writeFileSync(mcpFile, JSON.stringify(mcp.config), { mode: 0o600 });
+  }
+  const built = d.build(model, prompt, system, { native, mcpConfig: mcpFile, allowedTools: mcp?.allowedTools, userSettings });
+  try {
+    return await spawnAndParse(p, o, d, argv0, extra, built, system, prompt);
+  } finally {
+    if (mcpFile) fs.rmSync(mcpFile, { force: true });
+  }
+}
+
+async function spawnAndParse(p: ProviderRecord, o: StreamOptions, d: Driver, argv0: string, extra: string[], built: Built, system: string, prompt: string): Promise<StreamResult> {
+  const native = !!o.nativeFiles && !!d.nativeFiles;
 
   const cwd = o.cwd && fs.existsSync(o.cwd) ? o.cwd : WORKDIR;
   const child = spawn(argv0, [...extra, ...built.args], { cwd, env: { ...childEnv(cwd), ...(typeof d.env === 'function' ? d.env(native) : d.env) }, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -605,7 +651,9 @@ async function cliStreamOnce(p: ProviderRecord, o: StreamOptions): Promise<Strea
 }
 
 /** For unit tests. */
-export const __test = { parseToolCalls, visible };
+export const __test = { parseToolCalls, visible, buildArgs: (kind: string, x: BuildExtras) => DRIVERS[kind].build(undefined, 'p', 's', x).args };
 
 /** Whether this provider can work on files natively in a working folder (patch runs). */
 export const cliSupportsNativeFiles = (kind: string) => !!DRIVERS[kind]?.nativeFiles;
+/** Whether this CLI runs MCP servers itself (Synapse passes it a config instead of bridging the tools). */
+export const cliSupportsNativeMcp = (kind: string) => !!DRIVERS[kind]?.nativeMcp;

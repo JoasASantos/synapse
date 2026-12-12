@@ -82,6 +82,28 @@ CREATE TABLE IF NOT EXISTS run_base_files (
   run_id TEXT NOT NULL, path TEXT NOT NULL, content TEXT NOT NULL,
   PRIMARY KEY (run_id, path)
 );
+CREATE TABLE IF NOT EXISTS mcp_servers (
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name TEXT NOT NULL, slug TEXT NOT NULL, preset TEXT, transport TEXT NOT NULL, auth TEXT NOT NULL DEFAULT 'none',
+  config_enc TEXT NOT NULL, oauth_enc TEXT, enabled INTEGER NOT NULL DEFAULT 1,
+  tools_json TEXT NOT NULL DEFAULT '[]', disabled_tools_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'unknown', error TEXT, checked_at INTEGER,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE (user_id, slug)
+);
+CREATE TABLE IF NOT EXISTS artifacts (
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, run_id TEXT,
+  name TEXT NOT NULL, path TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL DEFAULT 0,
+  source TEXT NOT NULL DEFAULT 'tool', created_at INTEGER NOT NULL, UNIQUE (run_id, path)
+);
+CREATE INDEX IF NOT EXISTS idx_artifacts_run ON artifacts(run_id, created_at);
+CREATE TABLE IF NOT EXISTS prompt_queue (
+  id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, user_id TEXT NOT NULL,
+  body_json TEXT NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS run_checkpoints (
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, slot TEXT NOT NULL, data_json TEXT NOT NULL, updated_at INTEGER NOT NULL,
+  PRIMARY KEY (run_id, slot)
+);
 CREATE INDEX IF NOT EXISTS idx_runs_user ON runs(user_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_msgs_session ON messages(session_id, created_at);
 `);
@@ -100,6 +122,10 @@ if (!cols('workflows').includes('kind')) {
 if (!cols('users').includes('notify_json')) db.exec("ALTER TABLE users ADD COLUMN notify_json TEXT NOT NULL DEFAULT '[]'");
 if (!cols('projects').includes('git_json')) db.exec("ALTER TABLE projects ADD COLUMN git_json TEXT NOT NULL DEFAULT '{}'");
 if (!cols('runs').includes('options_json')) db.exec("ALTER TABLE runs ADD COLUMN options_json TEXT NOT NULL DEFAULT '{}'");
+if (!cols('skills').includes('dir')) db.exec('ALTER TABLE skills ADD COLUMN dir TEXT');
+if (!cols('skills').includes('overrides')) db.exec("ALTER TABLE skills ADD COLUMN overrides TEXT NOT NULL DEFAULT ''");
+if (!cols('skills').includes('replacements_json')) db.exec("ALTER TABLE skills ADD COLUMN replacements_json TEXT NOT NULL DEFAULT '[]'");
+if (!cols('providers').includes('options_json')) db.exec("ALTER TABLE providers ADD COLUMN options_json TEXT NOT NULL DEFAULT '{}'");
 if (!cols('runs').includes('resumes')) db.exec('ALTER TABLE runs ADD COLUMN resumes INTEGER NOT NULL DEFAULT 0');
 
 // Runs interrupted by a restart are resumed at startup (see resumeInterruptedRuns) — unless they already

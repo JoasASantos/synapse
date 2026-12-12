@@ -6,6 +6,7 @@ import type { GraphNode } from '@/lib/types';
 import { IconButton, ModelPicker, Segmented, Select, Toggle, toast } from '@/components/ui';
 import { NODE_META, TOOL_ICONS, newWorker } from './meta';
 import { ScheduleEditor } from '@/components/ScheduleEditor';
+import { ToolPicker } from '@/components/ToolPicker';
 
 function Field({ label, hint, children }: { label: string; hint?: ReactNode; children: ReactNode }) {
   return (
@@ -107,6 +108,7 @@ export function Inspector({
             <Field label="Default input" hint="available as {{input}}">
               <textarea className="field" rows={4} value={d.input || ''} onChange={set('input')} placeholder="e.g. a domain, a topic, a product brief…" />
             </Field>
+            <RunLimits value={d.limits} onChange={(limits) => onChange({ limits })} />
           </>
         )}
 
@@ -141,24 +143,7 @@ export function Inspector({
             </Field>
 
             <Field label="Tools" hint={`${(d.tools || []).length} enabled`}>
-              <div className="grid grid-cols-2 gap-1.5">
-                {tools.map((t) => {
-                  const on = (d.tools || []).includes(t.name);
-                  const TI = TOOL_ICONS[t.name];
-                  return (
-                    <button
-                      key={t.name}
-                      title={t.description}
-                      onClick={() => onChange({ tools: on ? d.tools.filter((x: string) => x !== t.name) : [...(d.tools || []), t.name] })}
-                      className={clsx('flex items-center gap-2 rounded-lg border px-2.5 py-2 text-[12px] text-left transition', on ? 'border-cyan-400/30 bg-cyan-400/[0.07] text-cyan-100' : 'border-white/[0.06] text-ink-300 hover:text-ink-100')}
-                    >
-                      {TI && <TI className="size-3.5 shrink-0" />}
-                      <span className="truncate">{t.label}</span>
-                      {t.category === 'security' && <span className="ml-auto text-[9px] uppercase text-ink-400">sec</span>}
-                    </button>
-                  );
-                })}
-              </div>
+              <ToolPicker value={d.tools || []} onChange={(v) => onChange({ tools: v })} />
             </Field>
 
             <Field label="Skills" hint={skills.length ? `${(d.skills || []).length} attached` : undefined}>
@@ -345,5 +330,46 @@ export function Inspector({
         )}
       </div>
     </div>
+  );
+}
+
+/** Limits for this workflow's runs (long productions need more than the defaults in Settings). */
+function RunLimits({ value, onChange }: { value?: { maxMinutes?: number; maxTokens?: number }; onChange: (v: { maxMinutes?: number; maxTokens?: number } | undefined) => void }) {
+  const v = value || {};
+  const set = (k: 'maxMinutes' | 'maxTokens', n: number | undefined) => {
+    const next = { ...v, [k]: n && n > 0 ? n : undefined };
+    onChange(next.maxMinutes || next.maxTokens ? next : undefined);
+  };
+  const hours = v.maxMinutes ? +(v.maxMinutes / 60).toFixed(2) : '';
+  const millions = v.maxTokens ? +(v.maxTokens / 1_000_000).toFixed(2) : '';
+  return (
+    <Field label="Run limits" hint="this workflow only">
+      <div className="grid grid-cols-2 gap-2">
+        <label className="block">
+          <span className="text-[11px] text-ink-400">Time (hours)</span>
+          <input className="field mt-1" type="number" min={0.25} max={24} step={0.25} placeholder="0.75 (default)" value={hours} onChange={(e) => set('maxMinutes', e.target.value === '' ? undefined : Math.round(Number(e.target.value) * 60))} />
+        </label>
+        <label className="block">
+          <span className="text-[11px] text-ink-400">Tokens (millions)</span>
+          <input className="field mt-1" type="number" min={0.1} max={200} step={0.5} placeholder="2 (default)" value={millions} onChange={(e) => set('maxTokens', e.target.value === '' ? undefined : Math.round(Number(e.target.value) * 1_000_000))} />
+        </label>
+      </div>
+      <div className="flex gap-1.5 mt-2">
+        {[
+          { label: '3 h · 10M', m: 180, t: 10_000_000 },
+          { label: '6 h · 25M', m: 360, t: 25_000_000 },
+        ].map((p) => (
+          <button key={p.label} onClick={() => onChange({ maxMinutes: p.m, maxTokens: p.t })} className="h-6 px-2 rounded-md border border-white/[0.08] text-[11px] text-ink-300 hover:text-ink-100">
+            {p.label}
+          </button>
+        ))}
+        {(v.maxMinutes || v.maxTokens) && (
+          <button onClick={() => onChange(undefined)} className="h-6 px-2 rounded-md text-[11px] text-ink-400 hover:text-ink-100">
+            Use defaults
+          </button>
+        )}
+      </div>
+      <div className="text-[11px] text-ink-500 mt-1.5">Overrides Settings → Run limits for long productions (max 24 h, 200M tokens). Empty = defaults.</div>
+    </Field>
   );
 }

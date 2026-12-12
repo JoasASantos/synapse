@@ -1,6 +1,6 @@
 import clsx from 'clsx';
 import { AnimatePresence, motion } from 'motion/react';
-import { Folder, File as FileIcon, ArrowUp, Bot, ExternalLink, Globe, Layers, MessageSquare, Plus, RotateCw, Shield, Sparkles, Trash2, Workflow, Radar, LayoutDashboard, Check, Loader2, Wrench, X, CalendarClock, Play } from 'lucide-react';
+import { Folder, File as FileIcon, ArrowUp, Bot, ExternalLink, Globe, Layers, MessageSquare, Plus, RotateCw, Shield, Sparkles, Trash2, Workflow, Radar, LayoutDashboard, Check, Loader2, Wrench, X, CalendarClock, Play, Pencil } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { api, streamNdjson } from '@/lib/api';
@@ -20,6 +20,10 @@ import { Button, IconButton, Markdown, StatusBadge, TeamPicker, Toggle, TokenPil
 interface SessionDetail extends Omit<SessionSummary, "runs"> {
   messages: ChatMessage[];
   runs: RunSummary[];
+  /** The planner is still working on the last message (it keeps going when the page is closed). */
+  planning?: boolean;
+  /** Prompts waiting for the chat to be free (planner done and its run finished). */
+  queue?: { id: string; content: string; createdAt: number }[];
 }
 
 const SUGGESTIONS = [
@@ -86,13 +90,39 @@ export function ChatPage() {
       .then((s) => {
         setSession(s);
         setMessages(s.messages);
+        setQueue(s.queue || []);
         const lastRun = [...s.messages].reverse().find((m) => m.meta.runId)?.meta.runId || s.runs.at(-1)?.id || null;
         setActiveRunId(lastRun);
         setRevealKey(undefined);
         setTab('canvas');
+        if (s.planning) reattach(s.id);
       })
       .catch(() => nav('/chat', { replace: true }));
   }, [routeId, nav]);
+
+  // Came back while the planner was still working: follow it again, then reload the chat.
+  const attached = useRef<AbortController | null>(null);
+  const reattach = (sid: string) => {
+    attached.current?.abort();
+    const ctrl = new AbortController();
+    attached.current = ctrl;
+    setTab('canvas');
+    setPlanning({ text: '' });
+    streamNdjson(`/sessions/${sid}/planning`, { signal: ctrl.signal, onLine: onPlannerLine })
+      .catch(() => {})
+      .finally(() => {
+        if (ctrl.signal.aborted) return;
+        attached.current = null;
+        setPlanning(null);
+        loadSessions();
+        api.get<SessionDetail>(`/sessions/${sid}`).then((s) => {
+          setMessages(s.messages);
+          const lastRun = [...s.messages].reverse().find((m) => m.meta.runId)?.meta.runId;
+          if (lastRun) setActiveRunId(lastRun);
+        }).catch(() => {});
+      });
+  };
+  useEffect(() => () => attached.current?.abort(), [routeId]);
 
   useEffect(() => {
     scroller.current?.scrollTo({ top: scroller.current.scrollHeight, behavior: 'smooth' });
@@ -130,9 +160,50 @@ export function ChatPage() {
     return [...inProject.map((x) => ({ id: x.id, title: x.title, sub: pname ? `in ${pname}` : undefined })), ...rest.map((x) => ({ id: x.id, title: x.title, sub: timeAgo(x.updatedAt) }))];
   }, [sessions, session?.id, currentProjectId, projects]);
 
+  /** Events of a planning job, from the POST that started it or from re-attaching after coming back. */
+  const onPlannerLine = useCallback((o: any) => {
+    if (o.type === 'planner:start' && o.userMeta) {
+      // Swap the optimistic bubble for the server's (attachment chips, recognised skills).
+      setMessages((m) => m.map((x) => (x.id.startsWith('tmp_') && x.role === 'user' ? { ...x, id: o.userMessageId, meta: o.userMeta } : x)));
+    }
+    if (o.type === 'planner:snapshot') setPlanning({ text: o.text || '' });
+    if (o.type === 'planner:delta') setPlanning((p) => ({ text: (p?.text || '') + o.text }));
+    if (o.type === 'planner:done') {
+      const msg = o.message as ChatMessage;
+      setMessages((m) => (m.some((x) => x.id === msg.id) ? m : [...m, msg]));
+      if (msg.meta.workflow) setRevealKey(msg.id);
+      if (msg.meta.runId) setActiveRunId(msg.meta.runId);
+    }
+    if (o.type === 'error') {
+      setMessages((m) => [...m, { id: `err_${Date.now()}`, role: 'assistant', content: `⚠️ ${o.error}`, meta: { error: true }, createdAt: Date.now() }]);
+    }
+  }, []);
+
+  const [queue, setQueue] = useState<{ id: string; content: string; createdAt: number }[]>([]);
+  // While prompts wait, follow the chat: when the server starts the next one, attach to its planner and show it.
+  useEffect(() => {
+    if (!session?.id || (!queue.length && !planning)) return;
+    const sid = session.id;
+    const t = window.setInterval(async () => {
+      const s = await api.get<SessionDetail>(`/sessions/${sid}`).catch(() => null);
+      if (!s) return;
+      setQueue(s.queue || []);
+      if (s.planning && !attached.current && !sendingRef.current) reattach(sid);
+      if (!s.planning && !sendingRef.current && s.messages.length !== messagesLen.current) {
+        setMessages(s.messages);
+        const lastRun = [...s.messages].reverse().find((m) => m.meta.runId)?.meta.runId;
+        if (lastRun) setActiveRunId(lastRun);
+      }
+    }, 4000);
+    return () => clearInterval(t);
+  }, [session?.id, queue.length, !!planning]);
+  const messagesLen = useRef(0);
+  messagesLen.current = messages.length;
+  const sendingRef = useRef(false);
+
   const send = async (text?: string, attachments: string[] = [], refs: string[] = []) => {
     const content = (text ?? input).trim();
-    if (!content || planning) return;
+    if (!content) return;
     setInput('');
     let sid = session?.id;
     try {
@@ -143,35 +214,38 @@ export function ChatPage() {
         setSession({ ...s, messages: [], runs: [] });
         nav(`/chat/${s.id}`, { replace: true });
       }
-      setMessages((m) => [...m, { id: `tmp_${Date.now()}`, role: 'user', content, meta: { pendingAttachments: attachments.length }, createdAt: Date.now() }]);
-      setPlanning({ text: '' });
-      setTab('canvas');
+      const busy = !!planning || queue.length > 0 || (live.state && ['running', 'waiting'].includes(live.state.status));
+      if (!busy) {
+        setMessages((m) => [...m, { id: `tmp_${Date.now()}`, role: 'user', content, meta: { pendingAttachments: attachments.length }, createdAt: Date.now() }]);
+        setPlanning({ text: '' });
+        setTab('canvas');
+      }
+      let queued = false;
+      sendingRef.current = !busy;
       await streamNdjson(`/sessions/${sid}/messages`, {
         method: 'POST',
         body: { content, providerId: team[0]?.providerId ?? modelRef.providerId, model: team[0]?.model ?? modelRef.model, autoRun, attachments, refs, team: team.length > 1 ? team : [] },
         onLine: (o) => {
-          if (o.type === 'planner:start' && o.userMeta) {
-            // Swap the optimistic bubble for the server's (attachment chips, recognised skills).
-            setMessages((m) => m.map((x) => (x.id.startsWith('tmp_') && x.role === 'user' ? { ...x, id: o.userMessageId, meta: o.userMeta } : x)));
-          }
-          if (o.type === 'planner:delta') setPlanning((p) => ({ text: (p?.text || '') + o.text }));
-          if (o.type === 'planner:done') {
-            const msg = o.message as ChatMessage;
-            setMessages((m) => [...m, msg]);
-            if (msg.meta.workflow) setRevealKey(msg.id);
-            if (msg.meta.runId) setActiveRunId(msg.meta.runId);
-          }
-          if (o.type === 'error') {
-            setMessages((m) => [...m, { id: `err_${Date.now()}`, role: 'assistant', content: `⚠️ ${o.error}`, meta: { error: true }, createdAt: Date.now() }]);
-          }
+          if (o.type === 'queued') {
+            queued = true;
+            setQueue(o.queue || []);
+            setMessages((m) => m.filter((x) => !(x.id.startsWith('tmp_') && x.role === 'user')));
+            toast('Queued — it starts when the current work finishes', 'ok');
+          } else onPlannerLine(o);
         },
       });
+      if (!queued && busy) setPlanning(null);
     } catch (e: any) {
       toast(e.message, 'error');
     } finally {
-      setPlanning(null);
+      if (sendingRef.current) setPlanning(null);
+      sendingRef.current = false;
       loadSessions();
     }
+  };
+  const unqueue = async (qid: string) => {
+    if (!session) return;
+    setQueue(await api.del(`/sessions/${session.id}/queue/${qid}`));
   };
 
   const rerun = async () => {
@@ -181,6 +255,19 @@ export function ChatPage() {
       setActiveRunId(r.runId);
       setTab('canvas');
       setMessages((m) => [...m, { id: `run_${r.runId}`, role: 'assistant', content: 'Re-running the workflow.', meta: { runId: r.runId }, createdAt: Date.now() }]);
+    } catch (e: any) {
+      toast(e.message, 'error');
+    }
+  };
+
+  const resumeRun = async (runId: string) => {
+    try {
+      await api.post(`/runs/${runId}/resume`);
+      // Same run id: drop and re-select it so the live stream reconnects.
+      setActiveRunId(null);
+      setTimeout(() => setActiveRunId(runId), 50);
+      setTab('canvas');
+      toast('Resuming — finished steps are kept', 'ok');
     } catch (e: any) {
       toast(e.message, 'error');
     }
@@ -240,15 +327,32 @@ export function ChatPage() {
         <div ref={scroller} className="flex-1 overflow-auto px-4 py-5 space-y-5">
           {!messages.length && !planning && <EmptyChat onPick={(t) => send(t)} />}
           {messages.map((m) => (
-            <Message key={m.id} m={m} active={m.meta.runId === activeRunId} liveState={m.meta.runId === activeRunId ? live.state : null} runs={session?.runs || []} onSelectRun={(id) => { setActiveRunId(id); setTab('canvas'); }} onRerun={rerun} onApprove={approve} />
+            <Message key={m.id} m={m} active={m.meta.runId === activeRunId} liveState={m.meta.runId === activeRunId ? live.state : null} runs={session?.runs || []} onSelectRun={(id) => { setActiveRunId(id); setTab('canvas'); }} onRerun={rerun} onApprove={approve} onResend={() => send(m.content)} onEdit={() => setInput(m.content)} onResume={resumeRun} />
           ))}
           {planning && <PlanningBubble text={planning.text} />}
         </div>
         <div className="p-3 pt-0">
+          {queue.length > 0 && (
+            <div className="mb-2 rounded-xl border border-white/[0.06] bg-ink-850 p-2 space-y-1">
+              <div className="text-[10.5px] uppercase tracking-[0.12em] text-ink-400 px-1">Queue · runs when the current work finishes</div>
+              {queue.map((q, i) => (
+                <div key={q.id} className="flex items-center gap-2 rounded-lg bg-white/[0.02] px-2 py-1.5">
+                  <span className="text-[10.5px] font-mono text-ink-500">{i + 1}</span>
+                  <span className="text-[12px] text-ink-200 truncate flex-1" title={q.content}>{q.content}</span>
+                  <button title="Edit (remove from the queue and put it in the box)" onClick={() => (setInput(q.content), unqueue(q.id))} className="text-ink-400 hover:text-ink-100">
+                    <Pencil className="size-3.5" />
+                  </button>
+                  <button title="Remove from the queue" onClick={() => unqueue(q.id)} className="text-ink-400 hover:text-bad">
+                    <X className="size-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
           <Composer
             value={input}
             onChange={setInput}
-            busy={!!planning}
+            busy={false}
             onSend={(text, ids, refs) => send(text, ids, refs)}
             mentions={mentionable}
             placeholder={latestWorkflow ? 'Ask for changes, or describe a new workflow…  (/ skills · @ other chats)' : 'Describe what your agents should do…  (/ skills · @ other chats · drop files)'}
@@ -283,7 +387,7 @@ export function ChatPage() {
           {tab === 'canvas' ? (
             graph ? (
               <div className="absolute inset-0 dots-bg">
-                <GraphView graph={graph} run={live.state} revealKey={revealKey} onApprove={approve} onOpenNode={() => setTab(liveHtml.html ? 'preview' : 'output')} onPreview={() => setTab('preview')} />
+                <GraphView graph={graph} run={live.state} runId={activeRunId} revealKey={revealKey} onApprove={approve} onOpenNode={() => setTab(liveHtml.html ? 'preview' : 'output')} onPreview={() => setTab('preview')} />
                 {live.state && <ProgressStrip run={live.state} graph={graph} />}
               </div>
             ) : planning ? (
@@ -388,7 +492,13 @@ function Message({
   onSelectRun,
   onRerun,
   onApprove,
+  onResend,
+  onEdit,
+  onResume,
 }: {
+  onResume: (runId: string) => void;
+  onResend: () => void;
+  onEdit: () => void;
   m: ChatMessage;
   active: boolean;
   liveState: RunState | null;
@@ -400,7 +510,7 @@ function Message({
   const nav = useNavigate();
   if (m.role === 'user')
     return (
-      <motion.div initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} className="flex justify-end">
+      <motion.div initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} className="group flex justify-end">
         <div className="max-w-[88%] flex flex-col items-end gap-1.5">
           {((m.meta.attachments?.length ?? 0) > 0 || (m.meta.pendingAttachments ?? 0) > 0) && (
             <div className="flex flex-wrap justify-end gap-1.5">
@@ -442,6 +552,16 @@ function Message({
           <div className="rounded-2xl rounded-br-md bg-ink-700 border border-white/[0.06] px-3.5 py-2.5 text-[13px] text-ink-50 whitespace-pre-wrap">
             <SkillText text={m.content} skills={m.meta.skills} />
           </div>
+          {!m.id.startsWith('tmp_') && (
+            <div className="flex gap-1 opacity-0 group-hover:opacity-100 transition">
+              <button onClick={onResend} title="Send this prompt again (queued if the chat is busy)" className="h-6 px-2 rounded-md text-[11px] text-ink-400 hover:text-ink-100 hover:bg-white/[0.05] inline-flex items-center gap-1">
+                <RotateCw className="size-3" /> Send again
+              </button>
+              <button onClick={onEdit} title="Put it in the box to edit and send" className="h-6 px-2 rounded-md text-[11px] text-ink-400 hover:text-ink-100 hover:bg-white/[0.05] inline-flex items-center gap-1">
+                <Pencil className="size-3" /> Edit
+              </button>
+            </div>
+          )}
         </div>
       </motion.div>
     );
@@ -508,7 +628,7 @@ function Message({
             </div>
           </div>
         )}
-        {m.meta.runId && <RunCard runId={m.meta.runId} active={active} state={liveState} summary={runs.find((r) => r.id === m.meta.runId)} onSelect={() => onSelectRun(m.meta.runId!)} onApprove={onApprove} />}
+        {m.meta.runId && <RunCard runId={m.meta.runId} active={active} state={liveState} summary={runs.find((r) => r.id === m.meta.runId)} onSelect={() => onSelectRun(m.meta.runId!)} onApprove={onApprove} onResume={() => onResume(m.meta.runId!)} />}
         {m.meta.usage && (
           <div className="flex items-center gap-2 text-[10.5px] text-ink-500">
             <span className="font-mono">planner · {m.meta.model}</span>
@@ -520,7 +640,7 @@ function Message({
   );
 }
 
-function RunCard({ runId, active, state, summary, onSelect, onApprove }: { runId: string; active: boolean; state: RunState | null; summary?: RunSummary; onSelect: () => void; onApprove: (nodeId: string, ok: boolean) => void }) {
+function RunCard({ runId, active, state, summary, onSelect, onApprove, onResume }: { runId: string; active: boolean; state: RunState | null; summary?: RunSummary; onSelect: () => void; onApprove: (nodeId: string, ok: boolean) => void; onResume: () => void }) {
   const status = state?.status || summary?.status || 'running';
   const isLive = status === 'running' || status === 'waiting';
   const now = useNow(isLive && active);
@@ -557,6 +677,14 @@ function RunCard({ runId, active, state, summary, onSelect, onApprove }: { runId
               Approve
             </Button>
           </div>
+        </div>
+      )}
+      {(status === 'failed' || status === 'cancelled') && (
+        <div className="mt-2.5 flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
+          <Button size="sm" variant="accent" icon={<Play className="size-3" />} onClick={onResume}>
+            Resume
+          </Button>
+          <span className="text-[11px] text-ink-400">Keeps the {state ? Object.values(state.nodes).filter((n) => n.status === 'done').length : ''} finished steps and runs the failed and skipped ones; an interrupted step continues from its checkpoint.</span>
         </div>
       )}
     </div>

@@ -17,6 +17,8 @@ export interface StreamOptions {
   cwd?: string;
   /** CLI providers: let the CLI read and edit files in `cwd` with its own (confined) tools. */
   nativeFiles?: boolean;
+  /** CLIs with their own MCP client (Claude Code): the servers to load and the tools allowed. */
+  mcp?: { config: any; allowedTools: string[] };
 }
 
 export interface StreamResult {

@@ -2,6 +2,7 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ensureAdmin } from './bootstrap.ts';
+import { run as sqlRun } from './db.ts';
 import { resumeInterruptedRuns } from './engine/executor.ts';
 import { startScheduler } from './engine/scheduler.ts';
 import { api } from './routes/api.ts';
@@ -30,6 +31,16 @@ ensureAdmin();
 
 const port = Number(process.env.PORT) || 8787;
 const host = process.env.HOST || '127.0.0.1';
+// A clean stop (Ctrl-C, node --watch reload, docker stop) is not a crash: runs in progress resume at the next start
+// without using up their resume attempts (those guard against runs that bring the server down).
+for (const sig of ['SIGTERM', 'SIGINT'] as const)
+  process.once(sig, () => {
+    try {
+      sqlRun("UPDATE runs SET resumes=0 WHERE status IN ('running','waiting')");
+    } catch {}
+    process.exit(0);
+  });
+
 app.listen(port, host, () => {
   console.log(`⚡ Synapse API listening on http://${host}:${port}`);
   startScheduler();

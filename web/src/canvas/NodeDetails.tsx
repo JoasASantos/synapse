@@ -4,11 +4,12 @@ import { AlertTriangle, Check, ChevronDown, ChevronRight, Copy, Globe, Users, Wr
 import { useState } from 'react';
 import type { GraphNode, NodeRunState, RunState } from '@/lib/types';
 import { fmtDuration, fmtTokens } from '@/lib/format';
-import { Markdown, StatusBadge, toast } from '@/components/ui';
+import { Markdown, ModelPicker, StatusBadge, toast } from '@/components/ui';
+import { api } from '@/lib/api';
 import { NODE_META, TOOL_ICONS } from './meta';
 
 /** Side panel with everything a node did in a run: its instructions, full answer, workers, tool calls and tokens. */
-export function NodeDetails({ node, run, onClose, onPreview }: { node: GraphNode | null; run: RunState | null; onClose: () => void; onPreview?: () => void }) {
+export function NodeDetails({ node, run, runId, onClose, onPreview }: { node: GraphNode | null; run: RunState | null; runId?: string | null; onClose: () => void; onPreview?: () => void }) {
   return (
     <AnimatePresence>
       {node && (
@@ -21,6 +22,9 @@ export function NodeDetails({ node, run, onClose, onPreview }: { node: GraphNode
           className="absolute top-3 right-3 bottom-3 z-20 w-[min(460px,calc(100%-24px))] rounded-2xl border border-white/[0.08] bg-ink-850/95 backdrop-blur-xl shadow-[0_24px_80px_-20px_rgba(0,0,0,.9)] flex flex-col min-h-0"
           onClick={(e) => e.stopPropagation()}
         >
+          {node.type === 'agent' && runId && run && ['running', 'waiting', 'failed', 'cancelled'].includes(run.status) && !['running', 'done'].includes(run.nodes[node.id]?.status || '') && (
+            <ChangeModel key={node.id} node={node} runId={runId} />
+          )}
           <Body node={node} st={run?.nodes[node.id]} onClose={onClose} onPreview={onPreview} />
         </motion.aside>
       )}
@@ -182,6 +186,39 @@ function Collapsible({ title, icon, status, meta, children }: { title: string; i
         <span className="ml-auto font-mono text-[10.5px] text-ink-400 truncate max-w-[200px]">{meta}</span>
       </button>
       {open && <div className="px-3 pb-3 pt-1 border-t border-white/[0.04]">{children}</div>}
+    </div>
+  );
+}
+
+/** For a step that hasn't started (or failed): pick another model for this run, and optionally keep it in the workflow. */
+function ChangeModel({ node, runId }: { node: GraphNode; runId: string }) {
+  const [ref, setRef] = useState({ providerId: node.data.providerId as string | undefined, model: node.data.model as string | undefined });
+  const [save, setSave] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const apply = async (providerId?: string, model?: string) => {
+    setBusy(true);
+    try {
+      const r = await api.patch<{ savedTo: string | null }>(`/runs/${runId}/nodes/${node.id}`, { providerId, model, saveToWorkflow: save });
+      node.data.providerId = providerId;
+      node.data.model = model;
+      setRef({ providerId, model });
+      toast(`${node.data.label || 'Step'} will use ${model || 'the default model'}${r.savedTo ? ` — also saved in “${r.savedTo}”` : ''}`, 'ok');
+    } catch (e: any) {
+      toast(e.message, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="mx-4 mt-3 rounded-xl border border-lav-400/20 bg-lav-400/[0.05] p-3 space-y-2 shrink-0">
+      <div className="text-[11.5px] text-lav-200">Model for this step (it hasn’t started yet)</div>
+      <div className={busy ? 'opacity-60 pointer-events-none' : ''}>
+        <ModelPicker providerId={ref.providerId} model={ref.model} onChange={(p, m) => apply(p || undefined, m || undefined)} />
+      </div>
+      <label className="flex items-center gap-2 text-[11.5px] text-ink-300 cursor-pointer">
+        <input type="checkbox" className="accent-[#b79cff]" checked={save} onChange={(e) => setSave(e.target.checked)} />
+        Also save it in the workflow (next runs and reuse in other projects)
+      </label>
     </div>
   );
 }

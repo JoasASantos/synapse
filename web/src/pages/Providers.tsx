@@ -7,7 +7,7 @@ import { api, streamNdjson } from '@/lib/api';
 import { useApp } from '@/lib/store';
 import type { CliStatus, ModelInfo, Preset, Provider } from '@/lib/types';
 import { PageHeader } from '@/components/Shell';
-import { Button, IconButton, Modal, ProviderGlyph, toast } from '@/components/ui';
+import { Button, IconButton, Modal, ProviderGlyph, Toggle, toast } from '@/components/ui';
 import { modelLogo } from '@/components/logos';
 
 export function ProvidersPage() {
@@ -357,6 +357,28 @@ function ProviderCard({ p, open, onToggle, def, onDefault, onChange }: { p: Prov
       </div>
       {open && (
         <div className="border-t border-white/[0.05] p-4">
+          {p.kind === 'cli-claude' && (
+            <label className="flex items-start justify-between gap-4 rounded-lg border border-white/[0.06] bg-ink-800/50 px-3 py-2.5 mb-3 cursor-pointer">
+              <span>
+                <span className="block text-[13px] text-ink-100">Load my Claude Code settings and skills</span>
+                <span className="block text-[11.5px] text-ink-400 mt-0.5">
+                  Runs with <span className="font-mono">--setting-sources user</span> and the Skill tool, so skills in <span className="font-mono">~/.claude/skills</span> are available to agents. Your user settings (permissions, hooks) apply too. Off: a clean, isolated Claude Code.
+                </span>
+              </span>
+              <Toggle
+                checked={!!p.options?.userSettings}
+                onChange={async (v) => {
+                  try {
+                    await api.patch(`/providers/${p.id}`, { options: { userSettings: v } });
+                    await onChange();
+                    toast(v ? 'Claude Code will load ~/.claude settings and skills' : 'Claude Code runs isolated again', 'ok');
+                  } catch (e: any) {
+                    toast(e.message, 'error');
+                  }
+                }}
+              />
+            </label>
+          )}
           <div className="flex gap-2 mb-3">
             <div className="flex-1 flex items-center gap-2 field !py-0">
               <Search className="size-3.5 text-ink-400" />

@@ -6,13 +6,21 @@ import type { ToolDef } from '../types.ts';
 export interface ToolRunOpts {
   /** Let tools reach loopback, private and link-local addresses (off by default). */
   allowPrivate?: boolean;
+  userId?: string;
+  runId?: string;
+  /** Long-running tools stream progress lines here (shown in the run log). */
+  onLog?: (line: string) => void;
 }
 
 export interface ToolImpl {
   def: ToolDef;
-  category: 'web' | 'security' | 'data';
+  category: 'web' | 'security' | 'data' | 'host' | 'mcp';
   label: string;
   run: (args: Record<string, any>, signal?: AbortSignal, opts?: ToolRunOpts) => Promise<unknown>;
+  /** Its output comes from outside (web, third-party servers): labelled as data for the model. */
+  untrusted?: boolean;
+  /** MCP tools: the server they belong to. */
+  server?: { id: string; slug: string; name: string; tool: string };
 }
 
 const MAX_OUT = 12000;
@@ -148,6 +156,7 @@ export const TOOLS: ToolImpl[] = [
   {
     label: 'Web fetch',
     category: 'web',
+    untrusted: true,
     def: {
       name: 'web_fetch',
       description: 'Fetch a web page and return its readable text content (HTML stripped). Use to read websites, docs, changelogs.',
@@ -169,6 +178,7 @@ export const TOOLS: ToolImpl[] = [
   {
     label: 'HTTP request',
     category: 'web',
+    untrusted: true,
     def: {
       name: 'http_request',
       description: 'Perform an HTTP request and return status, headers and body (truncated). Supports any method, custom headers and a body.',
@@ -371,6 +381,9 @@ export const TOOLS: ToolImpl[] = [
 
 export const toolByName = (name: string) => TOOLS.find((t) => t.def.name === name);
 
-export function toolCatalog() {
-  return TOOLS.map((t) => ({ name: t.def.name, label: t.label, category: t.category, description: t.def.description, parameters: t.def.parameters }));
+export function toolCatalog(list: ToolImpl[] = TOOLS) {
+  return list.map((t) => ({
+    name: t.def.name, label: t.label, category: t.category, description: t.def.description, parameters: t.def.parameters,
+    ...(t.server ? { server: { id: t.server.id, slug: t.server.slug, name: t.server.name } } : {}),
+  }));
 }

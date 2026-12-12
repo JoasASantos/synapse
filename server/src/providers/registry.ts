@@ -18,6 +18,7 @@ function fromRow(r: Record<string, any>): ProviderRecord {
     apiKey: decrypt(r.api_key_enc),
     headers: parse(r.headers_json, {}),
     models: parse(r.models_json, []),
+    options: parse(r.options_json, {}),
   };
 }
 

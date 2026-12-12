@@ -6,7 +6,7 @@ import { ModelPicker, ProviderGlyph } from '@/components/ui';
 import { modelLabel, useApp } from '@/lib/store';
 import type { NodeRunState } from '@/lib/types';
 import { useCanvas, useNodeRun } from './context';
-import { NODE_META, OUTPUT_ICONS, TOOL_ICONS, TRIGGER_ICONS } from './meta';
+import { NODE_META, OUTPUT_ICONS, TOOL_ICONS, TRIGGER_ICONS, toolChipLabel, toolIcon } from './meta';
 import { fmtDuration } from '@/lib/format';
 import { describeSchedule, nextRunPreview } from './schedule';
 
@@ -245,12 +245,13 @@ export const AgentNode = memo(function AgentNode({ id, data, selected }: NodePro
           {d.tools?.length > 0 && (
             <div className="flex flex-wrap gap-1 pt-1">
               {d.tools.map((t: string) => {
-                const TI = TOOL_ICONS[t] || Wrench;
-                const used = st?.tools.filter((x) => x.name === t);
+                const TI = toolIcon(t);
+                const wild = t.endsWith('__*') ? t.slice(0, -1) : null;
+                const used = st?.tools.filter((x) => (wild ? x.name.startsWith(wild) : x.name === t));
                 return (
                   <span key={t} className={clsx('inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] border', used?.length ? 'border-cyan-400/30 text-cyan-200 bg-cyan-400/10' : 'border-white/[0.06] text-ink-300 bg-white/[0.02]')}>
                     <TI className="size-3" />
-                    {t}
+                    {toolChipLabel(t)}
                     {used?.length ? <span className="text-ink-400">×{used.length}</span> : null}
                   </span>
                 );

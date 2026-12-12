@@ -10,6 +10,8 @@ interface AppState {
   tools: ToolInfo[];
   skills: Skill[];
   refreshSkills: () => Promise<void>;
+  /** Reload the tool catalog (MCP servers or the media pipeline changed). */
+  refreshTools: () => Promise<void>;
   boot: () => Promise<void>;
   setSession: (token: string, user: User) => Promise<void>;
   logout: () => void;
@@ -26,6 +28,10 @@ export const useApp = create<AppState>((set, get) => ({
   skills: [],
   async refreshSkills() {
     set({ skills: await api.get<Skill[]>('/skills').catch(() => get().skills) });
+  },
+  async refreshTools() {
+    const meta = await api.get<{ presets: Preset[]; tools: ToolInfo[] }>('/meta').catch(() => null);
+    if (meta) set({ tools: meta.tools });
   },
   async boot() {
     if (!auth.token) return set({ booted: true });

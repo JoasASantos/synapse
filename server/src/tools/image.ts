@@ -1,0 +1,214 @@
+/**
+ * generate_image: any agent (API models, and CLI models such as Codex through the <tool_call> protocol) can
+ * create images with an image model from one of the user's API providers — OpenAI-style /images/generations
+ * (OpenAI gpt-image / DALL·E, xAI, Together, Azure, compatible endpoints), Gemini image models, or OpenRouter
+ * image models. Images are saved as run artifacts (Code tab → Media) and, when asked, into the media output
+ * folder at a relative path (e.g. canal-dark/05-tema/imagens/c1-intro/01.png) for the video pipeline.
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { getProvider, userSettings } from '../providers/registry.ts';
+import { presetOf } from '../providers/catalog.ts';
+import { registerArtifact, saveInlineMedia } from '../engine/artifacts.ts';
+import { mediaConfig } from './media.ts';
+import type { ProviderRecord } from '../types.ts';
+import type { ToolImpl } from './index.ts';
+
+export const IMAGE_TOOL = 'generate_image';
+
+export interface ImageSettings {
+  providerId?: string;
+  model?: string;
+  size?: string;
+}
+
+/** Suggested image models per provider kind (the Settings page offers them; any id can be typed). */
+export const IMAGE_MODELS: Record<string, string[]> = {
+  openai: ['gpt-image-1', 'gpt-image-1-mini', 'dall-e-3'],
+  azure: ['gpt-image-1', 'dall-e-3'],
+  google: ['gemini-2.5-flash-image', 'imagen-4.0-generate-001'],
+  xai: ['grok-2-image'],
+  openrouter: ['google/gemini-2.5-flash-image', 'openai/gpt-image-1'],
+  together: ['black-forest-labs/FLUX.1-schnell', 'black-forest-labs/FLUX.1.1-pro'],
+};
+
+const trim = (u: string) => u.replace(/\/+$/, '');
+
+/** Which providers can make images (API providers only: CLIs have no image endpoint Synapse can call). */
+export const canMakeImages = (p: ProviderRecord) => ['openai', 'google'].includes(presetOf(p.kind).protocol);
+
+export function imageConfig(userId: string): { provider: ProviderRecord; model: string; size: string } | null {
+  const s: ImageSettings = (userSettings(userId) as any).imageGen || {};
+  if (!s.providerId || !s.model) return null;
+  const provider = getProvider(userId, s.providerId);
+  if (!provider || !canMakeImages(provider)) return null;
+  return { provider, model: s.model, size: s.size || '1536x1024' };
+}
+
+async function errorText(res: Response) {
+  const t = await res.text().catch(() => '');
+  try {
+    const j = JSON.parse(t);
+    return `${res.status} ${j.error?.message || j.message || t}`.slice(0, 500);
+  } catch {
+    return `${res.status} ${t.slice(0, 400)}`;
+  }
+}
+
+interface Img {
+  b64?: string;
+  url?: string;
+  mime: string;
+}
+
+async function openaiImages(p: ProviderRecord, model: string, prompt: string, size: string, n: number, signal?: AbortSignal): Promise<Img[]> {
+  const headers: Record<string, string> = { 'content-type': 'application/json', ...p.headers };
+  if (p.kind === 'azure') headers['api-key'] = p.apiKey;
+  else if (p.apiKey) headers.authorization = `Bearer ${p.apiKey}`;
+  const body: Record<string, any> = { model, prompt, n };
+  if (size) body.size = size;
+  // gpt-image models always return base64 and reject response_format; others default to URLs.
+  if (!/gpt-image/i.test(model)) body.response_format = 'b64_json';
+  let res: Response | undefined;
+  for (let i = 0; i < 3; i++) {
+    res = await fetch(`${trim(p.baseUrl)}/images/generations`, { method: 'POST', headers, body: JSON.stringify(body), signal });
+    if (res.ok) break;
+    const err = await errorText(res);
+    // Providers disagree on optional fields: drop the one named in the error and try again.
+    if (res.status === 400 && /response_format/i.test(err) && body.response_format) delete body.response_format;
+    else if (res.status === 400 && /size/i.test(err) && body.size) delete body.size;
+    else throw new Error(err);
+  }
+  if (!res?.ok) throw new Error(await errorText(res!));
+  const j: any = await res.json();
+  return (j.data || []).map((d: any) => ({ b64: d.b64_json, url: d.url, mime: 'image/png' }));
+}
+
+async function geminiImages(p: ProviderRecord, model: string, prompt: string, n: number, size: string, signal?: AbortSignal): Promise<Img[]> {
+  const aspect = (() => {
+    const [w, h] = size.split('x').map(Number);
+    if (!w || !h) return undefined;
+    const r = w / h;
+    return r > 1.6 ? '16:9' : r > 1.2 ? '3:2' : r < 0.6 ? '9:16' : r < 0.8 ? '2:3' : '1:1';
+  })();
+  const out: Img[] = [];
+  if (/^imagen/i.test(model)) {
+    const res = await fetch(`${trim(p.baseUrl)}/models/${encodeURIComponent(model)}:predict`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-goog-api-key': p.apiKey, ...p.headers },
+      body: JSON.stringify({ instances: [{ prompt }], parameters: { sampleCount: n, ...(aspect ? { aspectRatio: aspect } : {}) } }),
+      signal,
+    });
+    if (!res.ok) throw new Error(await errorText(res));
+    const j: any = await res.json();
+    for (const pr of j.predictions || []) if (pr.bytesBase64Encoded) out.push({ b64: pr.bytesBase64Encoded, mime: pr.mimeType || 'image/png' });
+    return out;
+  }
+  for (let i = 0; i < n; i++) {
+    const res = await fetch(`${trim(p.baseUrl)}/models/${encodeURIComponent(model)}:generateContent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-goog-api-key': p.apiKey, ...p.headers },
+      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: prompt }] }], generationConfig: { responseModalities: ['TEXT', 'IMAGE'], ...(aspect ? { imageConfig: { aspectRatio: aspect } } : {}) } }),
+      signal,
+    });
+    if (!res.ok) throw new Error(await errorText(res));
+    const j: any = await res.json();
+    for (const part of j.candidates?.[0]?.content?.parts || []) if (part.inlineData?.data) out.push({ b64: part.inlineData.data, mime: part.inlineData.mimeType || 'image/png' });
+  }
+  return out;
+}
+
+async function openrouterImages(p: ProviderRecord, model: string, prompt: string, n: number, signal?: AbortSignal): Promise<Img[]> {
+  const out: Img[] = [];
+  for (let i = 0; i < n; i++) {
+    const res = await fetch(`${trim(p.baseUrl)}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${p.apiKey}`, 'X-Title': 'Synapse', ...p.headers },
+      body: JSON.stringify({ model, modalities: ['image', 'text'], messages: [{ role: 'user', content: prompt }] }),
+      signal,
+    });
+    if (!res.ok) throw new Error(await errorText(res));
+    const j: any = await res.json();
+    for (const im of j.choices?.[0]?.message?.images || []) {
+      const u: string = im.image_url?.url || '';
+      const m = u.match(/^data:([^;]+);base64,(.+)$/);
+      if (m) out.push({ b64: m[2], mime: m[1] });
+      else if (u) out.push({ url: u, mime: 'image/png' });
+    }
+  }
+  return out;
+}
+
+/** Make images and return them as base64 (URLs are downloaded). */
+export async function makeImages(p: ProviderRecord, model: string, prompt: string, size: string, n: number, signal?: AbortSignal): Promise<{ b64: string; mime: string }[]> {
+  const proto = presetOf(p.kind).protocol;
+  const imgs = proto === 'google' ? await geminiImages(p, model, prompt, n, size, signal) : p.kind === 'openrouter' ? await openrouterImages(p, model, prompt, n, signal) : await openaiImages(p, model, prompt, size, n, signal);
+  const out: { b64: string; mime: string }[] = [];
+  for (const im of imgs) {
+    if (im.b64) out.push({ b64: im.b64, mime: im.mime });
+    else if (im.url && /^https:\/\//.test(im.url)) {
+      const r = await fetch(im.url, { signal });
+      if (r.ok) out.push({ b64: Buffer.from(await r.arrayBuffer()).toString('base64'), mime: r.headers.get('content-type')?.split(';')[0] || im.mime });
+    }
+  }
+  if (!out.length) throw new Error('The image model returned no image (it may have refused the prompt)');
+  return out;
+}
+
+const EXT: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp' };
+
+export function imageToolImpl(userId: string): ToolImpl | null {
+  const cfg = imageConfig(userId);
+  if (!cfg) return null;
+  const media = mediaConfig(userId);
+  return {
+    label: 'Generate image',
+    category: 'data',
+    def: {
+      name: IMAGE_TOOL,
+      description:
+        `Create images with ${cfg.model} (${cfg.provider.name}) from a detailed prompt. Images are saved as artifacts of the run (shown in the Code tab).` +
+        (media.enabled ? ` Give save_as to also write the first image into the media output folder (${media.outputDir}), at a relative path such as "canal-dark/05-tema/imagens/c1-intro/01-ia.png".` : ''),
+      parameters: {
+        type: 'object',
+        properties: {
+          prompt: { type: 'string', description: 'What to draw: subject, composition, style, lighting, mood. No text in the image unless needed.' },
+          size: { type: 'string', description: `e.g. 1536x1024 (landscape, default ${cfg.size}), 1024x1024, 1024x1536 (portrait)` },
+          n: { type: 'number', description: 'How many images (1-4, default 1)' },
+          ...(media.enabled ? { save_as: { type: 'string', description: 'Relative path inside the media output folder for the image (.png/.jpg/.webp); with n>1, -2, -3… are added' } } : {}),
+        },
+        required: ['prompt'],
+      },
+    },
+    async run(a, signal, opts) {
+      const prompt = String(a.prompt || '').trim();
+      if (!prompt) throw new Error('prompt is required');
+      const n = Math.min(Math.max(Number(a.n) || 1, 1), 4);
+      const size = typeof a.size === 'string' && /^\d{3,4}x\d{3,4}$/.test(a.size) ? a.size : cfg.size;
+      // Check where it goes before paying for the image.
+      let target: string | null = null;
+      if (a.save_as && media.enabled) {
+        const rel = String(a.save_as);
+        if (path.isAbsolute(rel) || rel.split('/').some((s) => s === '..' || s === '') || !/\.(png|jpe?g|webp)$/i.test(rel)) throw new Error('save_as must be a relative .png/.jpg/.webp path inside the media output folder, without ".."');
+        target = path.join(media.outputDir, rel);
+      }
+      const imgs = await makeImages(cfg.provider, cfg.model, prompt, size, n, signal ? AbortSignal.any([signal, AbortSignal.timeout(300_000)]) : AbortSignal.timeout(300_000));
+      const saved: string[] = [];
+      imgs.forEach((im, i) => {
+        if (target) {
+          const file = i === 0 ? target : target.replace(/(\.\w+)$/, `-${i + 1}$1`);
+          const fixed = file.replace(/\.(png|jpe?g|webp)$/i, `.${EXT[im.mime] || 'png'}`);
+          fs.mkdirSync(path.dirname(fixed), { recursive: true });
+          fs.writeFileSync(fixed, Buffer.from(im.b64, 'base64'));
+          if (opts?.userId) registerArtifact({ userId: opts.userId, runId: opts.runId, file: fixed, source: 'image' });
+          saved.push(path.relative(media.outputDir, fixed));
+        } else if (opts?.userId) {
+          const f = saveInlineMedia({ userId: opts.userId, runId: opts.runId, base64: im.b64, mime: im.mime, hint: prompt.slice(0, 40), source: 'image' });
+          if (f) saved.push(path.basename(f));
+        }
+      });
+      opts?.onLog?.(`Generated ${saved.length} image(s) with ${cfg.model}`);
+      return { model: cfg.model, images: saved, savedIn: target ? media.outputDir : 'run artifacts (Code tab → Media)' };
+    },
+  };
+}

@@ -97,7 +97,8 @@ export function RunPanel({
       key: 'code',
       label: 'Code',
       icon: Code2,
-      hidden: !rf.files.length && !graph?.nodes.some((n) => n.data?.outputFormat === 'code' || n.data?.outputFormat === 'html'),
+      // Also shown for agents that can produce media (the media pipeline, MCP tools): renders are listed there.
+      hidden: !rf.files.length && !graph?.nodes.some((n) => n.data?.outputFormat === 'code' || n.data?.outputFormat === 'html' || (n.data?.tools || []).some((t: string) => t === 'run_media_pipeline' || t.startsWith('mcp__'))),
       badge: rf.files.length ? <span className="text-[10px] text-ink-400 tabular-nums">{rf.files.length}</span> : null,
     },
     { key: 'agents', label: 'Steps', icon: ListTree },

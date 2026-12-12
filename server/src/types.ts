@@ -82,4 +82,11 @@ export interface ProviderRecord {
   apiKey: string;
   headers: Record<string, string>;
   models: ModelInfo[];
+  /** Provider-specific switches (e.g. Claude Code: load ~/.claude user settings and skills). */
+  options?: ProviderOptions;
+}
+
+export interface ProviderOptions {
+  /** cli-claude: pass --setting-sources user so skills in ~/.claude/skills (and user settings) load. */
+  userSettings?: boolean;
 }

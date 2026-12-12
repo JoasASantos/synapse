@@ -134,7 +134,7 @@ export function RunDetailPage() {
       </div>
       <div className="flex-1 min-h-0 flex">
         <div className="flex-1 min-w-0 relative dots-bg">
-          <GraphView graph={live.graph} run={live.state} onApprove={approve} onOpenNode={() => setTab('preview')} onPreview={() => setTab('preview')} focusRunning={!!live.live} />
+          <GraphView graph={live.graph} run={live.state} runId={id} onApprove={approve} onOpenNode={() => setTab('preview')} onPreview={() => setTab('preview')} focusRunning={!!live.live} />
         </div>
         <div className={clsx('w-[46%] max-w-[760px] border-l border-white/[0.06] bg-ink-900')}>
           <RunPanel run={live.state} graph={live.graph} runId={id || null} tab={tab} onTab={setTab} onApprove={approve} />

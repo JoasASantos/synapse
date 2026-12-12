@@ -1,16 +1,29 @@
 import clsx from 'clsx';
 import { motion } from 'motion/react';
-import { Plus, Search, Sparkles, Trash2, Wrench, Wand2 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
-import { api } from '@/lib/api';
+import { FileUp, FolderOpen, Plus, RefreshCw, Search, Sparkles, Terminal, Trash2, Wand2 } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { api, auth } from '@/lib/api';
 import { useApp } from '@/lib/store';
 import type { Skill } from '@/lib/types';
 import { PageHeader } from '@/components/Shell';
 import { Button, Modal, toast } from '@/components/ui';
-import { TOOL_ICONS } from '@/canvas/meta';
+import { toolChipLabel, toolIcon } from '@/canvas/meta';
+import { ToolPicker } from '@/components/ToolPicker';
 
 const COLORS = ['#b79cff', '#7cc7ff', '#5fd4a0', '#ffc66d', '#ff8a7a', '#f472b6', '#a1a1aa'];
 const slug = (s: string) => s.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
+
+/** Send a SKILL.md (or a .zip of a skill folder) as the raw body. */
+async function uploadSkill(file: File): Promise<{ skill: Skill; updated: boolean }> {
+  const res = await fetch(`/api/skills/upload?name=${encodeURIComponent(file.name)}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/octet-stream', ...(auth.token ? { authorization: `Bearer ${auth.token}` } : {}) },
+    body: file,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
 
 export function SkillsPage() {
   const { skills, refreshSkills } = useApp();
@@ -20,6 +33,24 @@ export function SkillsPage() {
     refreshSkills();
   }, []);
   const shown = skills.filter((s) => !q || `${s.name} ${s.title} ${s.description}`.toLowerCase().includes(q.toLowerCase()));
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [folderOpen, setFolderOpen] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const upload = async (files: FileList | File[] | null) => {
+    for (const f of Array.from(files || [])) {
+      if (!/\.(md|markdown|txt|zip)$/i.test(f.name)) {
+        toast(`${f.name}: use a SKILL.md (or .md) file, or a .zip of the skill folder`, 'error');
+        continue;
+      }
+      try {
+        const r = await uploadSkill(f);
+        toast(`${r.updated ? 'Updated' : 'Added'} /${r.skill.name}${r.skill.scripts?.length ? ` · ${r.skill.scripts.length} scripts` : ''}`, 'ok');
+      } catch (e: any) {
+        toast(`${f.name}: ${e.message}`, 'error');
+      }
+    }
+    await refreshSkills();
+  };
 
   const starters = async () => {
     const r = await api.post<{ added: number }>('/skills/starters');
@@ -28,15 +59,38 @@ export function SkillsPage() {
   };
 
   return (
-    <div className="h-full overflow-auto">
+    <div
+      className={clsx('h-full overflow-auto', dragging && 'ring-2 ring-inset ring-lav-400/50 bg-lav-400/[0.03]')}
+      onDragOver={(e) => {
+        if (e.dataTransfer.types.includes('Files')) {
+          e.preventDefault();
+          setDragging(true);
+        }
+      }}
+      onDragLeave={(e) => e.currentTarget === e.target && setDragging(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragging(false);
+        upload(e.dataTransfer.files);
+      }}
+    >
       <div className="max-w-[1080px] mx-auto px-8 py-9">
         <PageHeader
           title="Skills"
-          sub="Reusable instructions you can drop into any agent. Type / in the chat to invoke one, or attach skills to agents in the workflow editor."
+          sub="Reusable instructions you can drop into any agent. Type / in the chat to invoke one, or attach skills to agents in the workflow editor. Upload a SKILL.md (or drop it here) to import a Claude skill."
           actions={
-            <Button variant="primary" icon={<Plus className="size-4" />} onClick={() => setEditing('new')}>
-              New skill
-            </Button>
+            <>
+              <input ref={fileInput} type="file" accept=".md,.markdown,.txt,.zip" multiple hidden onChange={(e) => (upload(e.target.files), (e.target.value = ''))} />
+              <Button icon={<FolderOpen className="size-4" />} onClick={() => setFolderOpen(true)}>
+                From folder
+              </Button>
+              <Button icon={<FileUp className="size-4" />} onClick={() => fileInput.current?.click()}>
+                Upload SKILL.md
+              </Button>
+              <Button variant="primary" icon={<Plus className="size-4" />} onClick={() => setEditing('new')}>
+                New skill
+              </Button>
+            </>
           }
         />
         {skills.length > 0 && (
@@ -90,13 +144,18 @@ export function SkillsPage() {
                 <div className="text-[12px] text-ink-300 mt-3 leading-snug line-clamp-2 min-h-[34px]">{s.description || s.instructions}</div>
                 <div className="mt-3 flex items-center gap-1.5 flex-wrap">
                   {s.tools.map((t) => {
-                    const TI = TOOL_ICONS[t] || Wrench;
+                    const TI = toolIcon(t);
                     return (
                       <span key={t} className="inline-flex items-center gap-1 rounded-md bg-white/[0.04] px-1.5 py-0.5 text-[10.5px] font-mono text-ink-300">
-                        <TI className="size-3" /> {t}
+                        <TI className="size-3" /> {toolChipLabel(t)}
                       </span>
                     );
                   })}
+                  {s.scripts && s.scripts.length > 0 && (
+                    <span title={s.dir || ''} className="inline-flex items-center gap-1 rounded-md bg-warn/[0.08] px-1.5 py-0.5 text-[10.5px] text-warn/90">
+                      <Terminal className="size-3" /> {s.scripts.length} scripts
+                    </span>
+                  )}
                   <span className="ml-auto text-[10.5px] text-ink-400">{s.uses ? `used ${s.uses}×` : 'not used yet'}</span>
                 </div>
               </motion.button>
@@ -110,12 +169,12 @@ export function SkillsPage() {
         )}
       </div>
       <SkillEditor value={editing} onClose={() => setEditing(null)} onSaved={refreshSkills} />
+      <FolderImport open={folderOpen} onClose={() => setFolderOpen(false)} onDone={refreshSkills} />
     </div>
   );
 }
 
 function SkillEditor({ value, onClose, onSaved }: { value: Skill | 'new' | null; onClose: () => void; onSaved: () => Promise<void> }) {
-  const tools = useApp((s) => s.tools);
   const isNew = value === 'new';
   const cur = value && value !== 'new' ? value : null;
   const [title, setTitle] = useState('');
@@ -125,6 +184,9 @@ function SkillEditor({ value, onClose, onSaved }: { value: Skill | 'new' | null;
   const [instructions, setInstructions] = useState('');
   const [picked, setPicked] = useState<string[]>([]);
   const [color, setColor] = useState(COLORS[0]);
+  const [dir, setDir] = useState('');
+  const [overrides, setOverrides] = useState('');
+  const [reps, setReps] = useState<{ from: string; to: string }[]>([]);
   const [busy, setBusy] = useState(false);
   const [confirmDel, setConfirmDel] = useState(false);
   const key = value === 'new' ? 'new' : value?.id;
@@ -138,6 +200,9 @@ function SkillEditor({ value, onClose, onSaved }: { value: Skill | 'new' | null;
     setInstructions(cur?.instructions || '');
     setPicked(cur?.tools || []);
     setColor(cur?.color || COLORS[Math.floor(Math.random() * COLORS.length)]);
+    setDir(cur?.dir || '');
+    setOverrides(cur?.overrides || '');
+    setReps(cur?.replacements || []);
     setConfirmDel(false);
   }
   const finalName = useMemo(() => (nameTouched ? slug(name) : slug(title)), [name, title, nameTouched]);
@@ -145,7 +210,7 @@ function SkillEditor({ value, onClose, onSaved }: { value: Skill | 'new' | null;
   const save = async () => {
     setBusy(true);
     try {
-      const body = { name: finalName, title, description, instructions, tools: picked, color };
+      const body = { name: finalName, title, description, instructions, tools: picked, color, dir: dir.trim() || null, overrides, replacements: reps.filter((r) => r.from.trim()) };
       if (isNew) await api.post('/skills', body);
       else await api.put(`/skills/${cur!.id}`, body);
       await onSaved();
@@ -228,22 +293,64 @@ function SkillEditor({ value, onClose, onSaved }: { value: Skill | 'new' | null;
         </div>
         <div>
           <label className="label">Tools this skill enables</label>
-          <div className="mt-2 flex flex-wrap gap-1.5">
-            {tools.map((t) => {
-              const TI = TOOL_ICONS[t.name] || Wrench;
-              const on = picked.includes(t.name);
-              return (
-                <button
-                  key={t.name}
-                  title={t.description}
-                  onClick={() => setPicked(on ? picked.filter((x) => x !== t.name) : [...picked, t.name])}
-                  className={clsx('inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11.5px] transition', on ? 'border-lav-400/50 bg-lav-400/10 text-ink-50' : 'border-white/[0.07] text-ink-300 hover:text-ink-100')}
-                >
-                  <TI className="size-3" /> {t.label}
-                </button>
-              );
-            })}
+          <div className="mt-2">
+            <ToolPicker value={picked} onChange={setPicked} accent="lav" />
           </div>
+        </div>
+        <div className="rounded-xl border border-lav-400/15 bg-lav-400/[0.03] p-3 space-y-3">
+          <div>
+            <label className="label">Adapt this skill</label>
+            <div className="text-[11.5px] text-ink-400 mt-1">Your changes win over the skill’s text and survive reloading the SKILL.md. Agents also follow what you ask in the chat when it differs from the skill.</div>
+          </div>
+          <div>
+            <div className="text-[11.5px] text-ink-300 mb-1.5">Replace text (e.g. the channel name)</div>
+            <div className="space-y-1.5">
+              {reps.map((r, i) => (
+                <div key={i} className="grid grid-cols-[1fr_auto_1fr_auto] gap-1.5 items-center">
+                  <input className="field !text-[12px]" value={r.from} placeholder="Papo de Cyber" onChange={(e) => setReps(reps.map((x, j) => (j === i ? { ...x, from: e.target.value } : x)))} />
+                  <span className="text-ink-500 text-[12px]">→</span>
+                  <input className="field !text-[12px]" value={r.to} placeholder="Novo nome do canal" onChange={(e) => setReps(reps.map((x, j) => (j === i ? { ...x, to: e.target.value } : x)))} />
+                  <button onClick={() => setReps(reps.filter((_, j) => j !== i))} className="size-7 grid place-items-center rounded text-ink-400 hover:text-bad">
+                    <Trash2 className="size-3.5" />
+                  </button>
+                </div>
+              ))}
+              <button onClick={() => setReps([...reps, { from: '', to: '' }])} className="text-[11.5px] text-lav-300 hover:text-lav-200 inline-flex items-center gap-1">
+                <Plus className="size-3" /> Add replacement
+              </button>
+            </div>
+          </div>
+          <div>
+            <div className="text-[11.5px] text-ink-300 mb-1.5">Adjustments (take precedence over the skill)</div>
+            <textarea className="field !text-[12px]" rows={3} value={overrides} onChange={(e) => setOverrides(e.target.value)} placeholder={'- Episódios de 20 min, não 30\n- Pular o QA de pronúncia\n- Voz com speed 1.05'} />
+          </div>
+        </div>
+        <div>
+          <label className="label">Skill folder on this machine (optional)</label>
+          <div className="mt-1.5 flex gap-2">
+            <input className="field font-mono !text-[12px]" value={dir} onChange={(e) => setDir(e.target.value)} placeholder="/path/to/skill — its scripts/ become runnable via run_media_pipeline" />
+            {cur?.dir && (
+              <Button
+                icon={<RefreshCw className="size-3.5" />}
+                onClick={async () => {
+                  try {
+                    const k = await api.post<Skill>(`/skills/${cur.id}/reload`);
+                    setTitle(k.title);
+                    setDescription(k.description);
+                    setInstructions(k.instructions);
+                    setPicked(k.tools);
+                    await onSaved();
+                    toast('Reloaded SKILL.md from the folder', 'ok');
+                  } catch (e: any) {
+                    toast(e.message, 'error');
+                  }
+                }}
+              >
+                Reload
+              </Button>
+            )}
+          </div>
+          {cur?.scripts && cur.scripts.length > 0 && <div className="text-[11px] text-ink-400 mt-1.5 font-mono">scripts: {cur.scripts.join(', ')}</div>}
         </div>
         <div>
           <label className="label">Color</label>
@@ -253,6 +360,47 @@ function SkillEditor({ value, onClose, onSaved }: { value: Skill | 'new' | null;
             ))}
           </div>
         </div>
+      </div>
+    </Modal>
+  );
+}
+
+/** Import skills from a folder on the Synapse machine: one skill (SKILL.md inside) or a folder of skills. */
+function FolderImport({ open, onClose, onDone }: { open: boolean; onClose: () => void; onDone: () => Promise<void> }) {
+  const [p, setP] = useState('');
+  const [busy, setBusy] = useState(false);
+  const go = async () => {
+    setBusy(true);
+    try {
+      const r = await api.post<{ imported: Skill[] }>('/skills/import-folder', { path: p.trim() });
+      await onDone();
+      toast(`Imported ${r.imported.map((k) => `/${k.name}`).join(', ')}`, 'ok');
+      onClose();
+    } catch (e: any) {
+      toast(e.message, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title="Import skills from a folder"
+      width={560}
+      footer={
+        <>
+          <Button variant="ghost" onClick={onClose}>Cancel</Button>
+          <Button variant="primary" loading={busy} disabled={!p.trim()} onClick={go}>Import</Button>
+        </>
+      }
+    >
+      <div className="space-y-3">
+        <div className="text-[12.5px] text-ink-300">
+          A skill folder (with a <span className="font-mono">SKILL.md</span>) or a folder of skills, on the machine Synapse runs on. The skill stays linked to it: its <span className="font-mono">scripts/</span> become runnable through the media pipeline, and you can reload the SKILL.md after editing it.
+        </div>
+        <input className="field font-mono" autoFocus value={p} onChange={(e) => setP(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && p.trim() && go()} placeholder="/Users/you/.claude/skills/canal-dark-cyber" />
+        <div className="text-[11.5px] text-ink-500">Only the instance owner can link folders on this machine.</div>
       </div>
     </Modal>
   );

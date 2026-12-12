@@ -1,4 +1,4 @@
-import { Bot, CalendarClock, Bell, FileText, GitBranch, Globe, Hand, Lock, Network, Radar, Send, Shield, ShieldCheck, Webhook, Wrench, Zap, MonitorPlay, Search } from 'lucide-react';
+import { Bot, CalendarClock, Bell, FileText, GitBranch, Globe, Hand, Lock, Network, Radar, Send, Shield, ShieldCheck, Webhook, Wrench, Zap, MonitorPlay, Search, Clapperboard, Blocks } from 'lucide-react';
 import type { NodeType } from '@/lib/types';
 import { uid } from '@/lib/format';
 
@@ -19,7 +19,18 @@ export const TOOL_ICONS: Record<string, any> = {
   tls_inspect: Lock,
   security_headers: ShieldCheck,
   subdomain_enum: Shield,
+  run_media_pipeline: Clapperboard,
 };
+
+/** Icon for any tool name (MCP tools share one). */
+export const toolIcon = (name: string) => TOOL_ICONS[name] || (name.startsWith('mcp__') ? Blocks : Wrench);
+
+/** Short label for a tool name in chips: MCP tools as "server · tool", a whole server as "server · all tools". */
+export function toolChipLabel(name: string): string {
+  const m = name.match(/^mcp__([a-z0-9_]+)__(.+)$/);
+  if (!m) return name;
+  return m[2] === '*' ? `${m[1]} · all tools` : `${m[1]} · ${m[2]}`;
+}
 
 export const TRIGGER_ICONS: Record<string, any> = { manual: Zap, schedule: CalendarClock, webhook: Webhook };
 export const OUTPUT_ICONS: Record<string, any> = { notification: Bell, report: FileText, preview: MonitorPlay, webhook: Webhook };

@@ -3,7 +3,7 @@ import { api } from '@/lib/api';
 import { useApp } from '@/lib/store';
 import type { User } from '@/lib/types';
 import { PageHeader } from '@/components/Shell';
-import { Button, ModelPicker, Select, Toggle, toast } from '@/components/ui';
+import { Button, ModelPicker, Select, TeamPicker, Toggle, toast } from '@/components/ui';
 
 function Section({ title, sub, children }: { title: string; sub?: string; children: ReactNode }) {
   return (
@@ -61,6 +61,9 @@ export function SettingsPage() {
           </div>
           {sandbox && !sandbox.ok && <div className="text-[11.5px] text-ink-500 font-mono">{sandbox.detail}</div>}
         </Section>
+        <HostAccess />
+        <ImageGeneration value={(s as any).imageGen || {}} onSave={(v, msg) => save({ settings: { imageGen: v } }, msg)} />
+        <MediaPipeline enabled={(s as any).mediaPipeline?.enabled === true} value={(s as any).mediaPipeline || {}} onSave={(v, msg) => save({ settings: { mediaPipeline: v } }, msg)} />
         <Notifications appUrl={(s as any).appUrl} onAppUrl={(v) => save({ settings: { appUrl: v } }, 'Link address saved')} />
         <Section title="Run limits" sub="Guard rails for every run, including scheduled ones. A run that goes over is stopped and marked failed, keeping what it finished. Tokens count fresh input plus output; input served from a prompt cache is not counted.">
           <div className="grid grid-cols-3 gap-3">
@@ -112,6 +115,10 @@ export function SettingsPage() {
               <ModelPicker providerId={s.plannerModel?.providerId} model={s.plannerModel?.model} onChange={(providerId, model) => save({ settings: { plannerModel: providerId ? { providerId, model } : null } }, 'Planner model saved')} />
             </div>
           </div>
+        </Section>
+        <Section title="Fallback models" sub="When a model runs out — plan usage limit, quota, credits, rate limit — the step switches to the first model here on another provider and carries on from where it was. Your default model is the last resort.">
+          <TeamPicker value={((s as any).fallbackModels || []) as { providerId: string; model: string }[]} onChange={(v) => save({ settings: { fallbackModels: v } }, v.length ? `Fallback order: ${v.map((x) => x.model).join(' → ')}` : 'No fallback models')} />
+          <div className="text-[11.5px] text-ink-500">Order matters: the first one that isn’t on the exhausted provider is used. Example: Codex hits its limit → Claude Sonnet takes over.</div>
         </Section>
         <Section title="Password">
           <input className="field" type="password" placeholder="Current password" value={cur} onChange={(e) => setCur(e.target.value)} />
@@ -212,6 +219,201 @@ function Notifications({ appUrl, onAppUrl }: { appUrl?: string; onAppUrl: (v: st
         <label className="label">Link address in notifications</label>
         <input className="field mt-1.5" defaultValue={appUrl || ''} placeholder={location.origin} onBlur={(e) => e.target.value !== (appUrl || '') && onAppUrl(e.target.value.trim())} />
       </div>
+    </Section>
+  );
+}
+
+// ---------------------------------------------------------------- media pipeline
+
+interface MediaStatus {
+  enabled: boolean;
+  allowed: boolean;
+  outputDir: string;
+  scriptDirs: string[];
+  timeoutMinutes: number;
+  scripts: string[];
+  programs: Record<string, string | null>;
+  outputExists: boolean;
+}
+
+function MediaPipeline({ enabled, value, onSave }: { enabled: boolean; value: { outputDir?: string; scriptDirs?: string[]; timeoutMinutes?: number }; onSave: (v: any, msg: string) => Promise<boolean> }) {
+  const [st, setSt] = useState<MediaStatus | null>(null);
+  const load = () => api.get<MediaStatus>('/media/status').then(setSt).catch(() => {});
+  const refreshTools = useApp((x) => x.refreshTools);
+  useEffect(() => {
+    load();
+  }, []);
+  const update = async (patch: any, msg: string) => {
+    if (await onSave({ ...value, enabled, ...patch }, msg)) {
+      await load();
+      refreshTools();
+    }
+  };
+  return (
+    <Section title="Media pipeline" sub="The run_media_pipeline tool: agents run allowlisted Python scripts (with uv or python3), ffmpeg/ffprobe and Playwright’s browser installer on this machine, writing into an output folder. New video, audio and images show up in the Code tab. Off by default.">
+      {st && !st.allowed ? (
+        <div className="text-[12px] text-ink-400">This account can’t run programs on this machine. The instance owner (first account) can allow it in Settings → Host access.</div>
+      ) : (
+        <>
+          <label className="flex items-start justify-between gap-4 cursor-pointer">
+            <span>
+              <span className="block text-[13px] text-ink-100">Enable run_media_pipeline</span>
+              <span className="block text-[11.5px] text-ink-400 mt-0.5">No shell: only the scripts in the folders below, ffmpeg/ffprobe and playwright install; paths must stay inside the output and script folders.</span>
+            </span>
+            <Toggle checked={enabled} onChange={(v) => update({ enabled: v }, v ? 'Media pipeline enabled — add it to an agent’s tools' : 'Media pipeline disabled')} />
+          </label>
+          <div className="grid grid-cols-[1fr_140px] gap-3">
+            <div>
+              <label className="label">Output folder</label>
+              <input className="field mt-1.5 font-mono" defaultValue={value.outputDir || ''} placeholder="~/Videos" onBlur={(e) => e.target.value.trim() !== (value.outputDir || '') && update({ outputDir: e.target.value.trim() || undefined }, 'Output folder saved')} />
+            </div>
+            <div>
+              <label className="label">Timeout (minutes)</label>
+              <input className="field mt-1.5" type="number" min={1} max={720} defaultValue={value.timeoutMinutes ?? ''} placeholder="120" onBlur={(e) => update({ timeoutMinutes: e.target.value ? Number(e.target.value) : undefined }, 'Timeout saved')} />
+            </div>
+          </div>
+          <div>
+            <label className="label">Script folders (one per line, *.py directly inside)</label>
+            <textarea
+              className="field mt-1.5 font-mono !text-[12px]"
+              rows={2}
+              defaultValue={(value.scriptDirs || []).join('\n')}
+              placeholder="~/.claude/skills/canal-dark-cyber/scripts"
+              onBlur={(e) => {
+                const dirs = e.target.value.split('\n').map((x) => x.trim()).filter(Boolean);
+                if (dirs.join('\n') !== (value.scriptDirs || []).join('\n')) update({ scriptDirs: dirs.length ? dirs : undefined }, 'Script folders saved');
+              }}
+            />
+          </div>
+          {st && (
+            <div className="rounded-lg border border-white/[0.06] bg-ink-800/50 px-3 py-2 text-[11.5px] space-y-1">
+              <div className="text-ink-300">
+                Output: <span className="font-mono text-ink-100">{st.outputDir}</span> {st.outputExists ? '' : <span className="text-ink-500">(created on first run)</span>}
+              </div>
+              <div className="text-ink-300">
+                Scripts found: {st.scripts.length ? <span className="font-mono text-ink-100">{st.scripts.map((x) => x.split('/').pop()).join(', ')}</span> : <span className="text-warn">none in {st.scriptDirs.join(', ')}</span>}
+              </div>
+              <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-ink-400">
+                {Object.entries(st.programs).map(([k, v]) => (
+                  <span key={k} title={v || 'not found on PATH'}>
+                    <span className={`inline-block size-1.5 rounded-full mr-1 ${v ? 'bg-ok' : 'bg-ink-600'}`} />
+                    {k}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+        </>
+      )}
+    </Section>
+  );
+}
+
+// ---------------------------------------------------------------- host access (owner only)
+
+function HostAccess() {
+  const [st, setSt] = useState<{ owner: boolean; mode: string; accounts: { id: string; email: string; name: string; allowed: boolean }[] } | null>(null);
+  const load = () => api.get<typeof st>('/host/accounts').then(setSt).catch(() => {});
+  useEffect(() => {
+    load();
+  }, []);
+  if (!st?.owner || !st.accounts.length) return null;
+  return (
+    <Section title="Host access" sub="Which of the other accounts may run programs on this machine: local (stdio) MCP servers and the media pipeline. You, the owner, always can.">
+      {st.mode !== 'owner' && <div className="text-[11.5px] text-warn">SYNAPSE_HOST_EXEC={st.mode} is set on the server, which overrides this list.</div>}
+      {st.accounts.map((a) => (
+        <label key={a.id} className="flex items-center justify-between gap-4 cursor-pointer">
+          <span>
+            <span className="block text-[13px] text-ink-100">{a.name}</span>
+            <span className="block text-[11.5px] text-ink-400">{a.email}</span>
+          </span>
+          <Toggle
+            checked={a.allowed}
+            onChange={async (v) => {
+              try {
+                await api.put(`/host/accounts/${a.id}`, { allowed: v });
+                await load();
+                toast(v ? `${a.name} can now run programs on this machine` : `${a.name} can no longer run programs here`, 'ok');
+              } catch (e: any) {
+                toast(e.message, 'error');
+              }
+            }}
+          />
+        </label>
+      ))}
+    </Section>
+  );
+}
+
+// ---------------------------------------------------------------- image generation
+
+function ImageGeneration({ value, onSave }: { value: { providerId?: string; model?: string; size?: string }; onSave: (v: any, msg: string) => Promise<boolean> }) {
+  const [opts, setOpts] = useState<{ providers: { id: string; name: string; kind: string; suggested: string[] }[] } | null>(null);
+  const [providerId, setProviderId] = useState(value.providerId || '');
+  const [model, setModel] = useState(value.model || '');
+  const [preview, setPreview] = useState<string | null>(null);
+  const [testing, setTesting] = useState(false);
+  const refreshTools = useApp((x) => x.refreshTools);
+  useEffect(() => {
+    api.get<any>('/image/options').then(setOpts).catch(() => {});
+  }, []);
+  const prov = opts?.providers.find((p) => p.id === providerId);
+  const store = async (pid: string, m: string) => {
+    if (await onSave(pid && m ? { providerId: pid, model: m } : {}, pid && m ? `Image model: ${m}` : 'Image generation off')) refreshTools();
+  };
+  return (
+    <Section title="Image generation" sub="The generate_image tool: any agent — Claude, Codex and the other CLI models included — creates images with an image model from one of your API providers. Images are saved with the run (Code tab → Media) and, with the media pipeline on, into its output folder.">
+      {opts && !opts.providers.length ? (
+        <div className="text-[12px] text-ink-400">
+          Needs an API provider with image models: add an <b>OpenAI</b>, <b>Google Gemini</b>, <b>xAI</b>, <b>OpenRouter</b> or <b>Together</b> key under Providers. Subscriptions (CLIs) can’t make images for Synapse.
+        </div>
+      ) : (
+        <>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="label">Provider</label>
+              <div className="mt-1.5">
+                <Select
+                  value={providerId}
+                  onChange={(v) => {
+                    setProviderId(v);
+                    const m = opts?.providers.find((p) => p.id === v)?.suggested[0] || '';
+                    setModel(m);
+                    store(v, m);
+                  }}
+                  options={[{ value: '', label: 'Off' }, ...(opts?.providers || []).map((p) => ({ value: p.id, label: p.name }))]}
+                />
+              </div>
+            </div>
+            <div>
+              <label className="label">Model</label>
+              <input className="field mt-1.5 font-mono" list="image-models" value={model} disabled={!providerId} onChange={(e) => setModel(e.target.value)} onBlur={() => model !== (value.model || '') && store(providerId, model.trim())} placeholder="gpt-image-1" />
+              <datalist id="image-models">{prov?.suggested.map((m) => <option key={m} value={m} />)}</datalist>
+            </div>
+          </div>
+          {value.providerId && value.model && (
+            <div className="flex items-center gap-3">
+              <Button
+                size="sm"
+                loading={testing}
+                onClick={async () => {
+                  setTesting(true);
+                  try {
+                    setPreview((await api.post<{ preview: string }>('/image/test')).preview);
+                  } catch (e: any) {
+                    toast(e.message, 'error');
+                  } finally {
+                    setTesting(false);
+                  }
+                }}
+              >
+                Test with a sample prompt
+              </Button>
+              {preview && <img src={preview} alt="test" className="size-16 rounded-lg object-cover border border-white/[0.08]" />}
+            </div>
+          )}
+        </>
+      )}
     </Section>
   );
 }

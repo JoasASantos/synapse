@@ -1,8 +1,8 @@
 import { id as newId } from '../db.ts';
 import { streamChat } from '../providers/llm.ts';
 import { listProviders, resolveModel } from '../providers/registry.ts';
-import { TOOLS } from '../tools/index.ts';
-import { listSkills } from '../routes/library.ts';
+import { isToolName, userToolset } from '../tools/registry.ts';
+import { applyReplacements, listSkills } from '../routes/library.ts';
 import type { Graph, GraphEdge, GraphNode, ModelRef, Usage } from '../types.ts';
 
 export interface PlanResult {
@@ -28,8 +28,13 @@ function plannerSystem(userId: string, current: Graph | null, team: ModelRef[] =
   const teamRule = teamRows.length
     ? `- MODEL TEAM: the user picked the ${teamRows.length} models listed below as the team for this workflow. Set "model" on EVERY agent and worker, using only these. Cast each model where it is strongest, by what you know of it: the most capable model takes the hardest work (architecture, backend logic, building or integrating the final deliverable); fast models take research, copy, data and parallel workers. Use every model in the team at least once when there are enough agents, and make the agents' roles reflect the split.\n`
     : '';
-  const tools = TOOLS.map((t) => `- ${t.def.name}: ${t.def.description}`).join('\n');
-  const skills = listSkills(userId).map((k) => `- ${k.name}: ${k.title} — ${k.description}`).join('\n');
+  const toolset = userToolset(userId);
+  const tools = toolset.list.filter((t) => !t.server).map((t) => `- ${t.def.name}: ${t.def.description}`).join('\n');
+  // MCP servers can expose hundreds of tools: list each server with a sample, usable whole via its wildcard.
+  const servers = new Map<string, { name: string; tools: typeof toolset.list }>();
+  for (const t of toolset.list) if (t.server) (servers.get(t.server.slug) || servers.set(t.server.slug, { name: t.server.name, tools: [] }).get(t.server.slug)!).tools.push(t);
+  const mcp = [...servers].map(([slug, v]) => `- mcp__${slug}__* — ${v.name} (${v.tools.length} tools), e.g.: ${v.tools.slice(0, 12).map((t) => `${t.def.name} (${t.def.description.replace(/^\[[^\]]*\]\s*/, '').slice(0, 70)})`).join('; ')}`).join('\n');
+  const skills = listSkills(userId).map((k) => `- ${k.name}: ${applyReplacements(`${k.title} — ${k.description}`, k.replacements)}${k.overrides.trim() ? ` (user adjustments: ${applyReplacements(k.overrides.trim(), k.replacements).slice(0, 300)})` : ''}`).join('\n');
   return `SYNAPSE_PLANNER
 You are the workflow architect of Synapse, a multi-agent orchestration platform. Turn the user's request into an executable workflow of agents and steps.
 
@@ -47,9 +52,9 @@ Respond with ONLY a JSON object (no prose, no code fences) of this shape:
 If the user only asks a question that needs no workflow, return {"reply": "...answer...", "workflow": null}.
 
 STEP types (every step has "id" (short slug), "type", "label", and "after": [ids it depends on]):
-- {"type":"trigger","mode":"manual"|"schedule"|"webhook","schedule":SCHEDULE}  — exactly one, first, after: []
+- {"type":"trigger","mode":"manual"|"schedule"|"webhook","schedule":SCHEDULE,"limits":{"maxMinutes":180,"maxTokens":10000000} (optional: only for long productions such as video pipelines; defaults are 45 min / 2M tokens)}  — exactly one, first, after: []
   SCHEDULE is one of: {"every":"once","at":"YYYY-MM-DDTHH:MM"} · {"every":"interval","minutes":30} · {"every":"hourly","time":"00:15"} · {"every":"daily","time":"09:00"} · {"every":"weekdays","time":"08:00"} · {"every":"weekly","days":["Mon","Thu"],"time":"09:00"} · {"every":"monthly","dayOfMonth":1,"time":"09:00"} (local time)
-- {"type":"agent","agentName":"role name","instruction":"precise task for this agent","outputFormat":"markdown"|"html"|"json"|"code"|"text","tools":[tool names],"model":"providerId::modelId" (optional),"workers":[{"name":"...","instruction":"..."}] (optional parallel sub-agents whose reports the agent synthesizes),"skills":[skill names] (optional reusable instructions from the user's library),"continueOnError":true (optional: later steps still run if this one fails — use it for helpful-but-not-essential steps such as investigators and reviewers)}
+- {"type":"agent","agentName":"role name","instruction":"precise task for this agent","outputFormat":"markdown"|"html"|"json"|"code"|"text","tools":[tool names],"model":"providerId::modelId" (optional),"workers":[{"name":"...","instruction":"..."}] (optional parallel sub-agents whose reports the agent synthesizes),"skills":[skill names] (optional reusable instructions from the user's library),"continueOnError":true (optional: later steps still run if this one fails — use it for helpful-but-not-essential steps such as investigators and reviewers),"maxSteps":8 (optional: tool-call rounds; raise for long tool-driven work)}
 - {"type":"tool","tool":"tool name","params":{...}}  — deterministic tool call; params may use {{input}}
 - {"type":"condition","mode":"llm","value":"yes/no question about upstream output"}  — downstream steps use "after":["<id>:true"] or ["<id>:false"]
 - {"type":"approval","question":"..."}  — human-in-the-loop gate
@@ -67,7 +72,7 @@ ${teamRule}- Prefer stronger models for synthesis/building and faster ones for w
 
 Available tools:
 ${tools}
-
+${mcp ? `\nMCP servers connected by the user (put "mcp__<server>__*" in an agent's tools for all of a server's tools, or name specific tools; their output is third-party data):\n${mcp}\n` : ''}${toolset.byName.has('generate_image') ? '- For pictures (illustrations, thumbnails, scene images) give generate_image to the agent that produces them; it works with every model, CLI models included.\n' : ''}${toolset.byName.has('run_media_pipeline') ? '- For video/audio production use run_media_pipeline (scripts, ffmpeg) on the agents that render, set generous maxSteps on them (e.g. 30), and set trigger limits.\n' : ''}
 Available models (providerId::modelId):
 ${models || '(none — omit model)'}
 
@@ -173,7 +178,7 @@ export function specToGraph(spec: any, userId: string, team: ModelRef[] = []): G
         usedTeam.add(`${data.providerId}::${data.model}`);
         for (const w of data.workers) if (!inTeam(w.providerId, w.model)) { const t = team[teamIdx++ % team.length]; Object.assign(w, { providerId: t.providerId, model: t.model }); }
       }
-      data.tools = Array.isArray(s.tools) ? s.tools.filter((t: string) => TOOLS.some((x) => x.def.name === t)) : [];
+      data.tools = Array.isArray(s.tools) ? s.tools.filter((t: unknown) => typeof t === 'string' && isToolName(userId, t)) : [];
       data.outputFormat = s.outputFormat || 'markdown';
     }
     if (type === 'trigger') data.mode = s.mode || 'manual';

@@ -2,7 +2,7 @@ import { Router, type Request, type Response } from 'express';
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import { all, get, id as newId, now, parse, run as sqlRun } from '../db.ts';
-import { cancelRun, decideApproval, getLiveRun, startRun, subscribe } from '../engine/executor.ts';
+import { cancelRun, decideApproval, getLiveRun, resumeRunById, setRunNodeModel, startRun, subscribe } from '../engine/executor.ts';
 import { layoutGraph, planWorkflow } from '../engine/planner.ts';
 import { applyWorkspaceChange, baseFilesOf, commitEdit, commitRun, consolidateMemory, rememberRun, ensureWorkspace, latestProject, memoryBlock, projectFiles, projectNotes, projectTree, sessionDigest, workspaceFiles, type FileChange } from '../engine/project.ts';
 import type { RunEvent } from '../engine/reducer.ts';
@@ -14,13 +14,15 @@ import { describeSchedule } from '../engine/schedule.ts';
 import { templates } from '../engine/templates.ts';
 import { DEMO_PRESET, PRESETS, presetOf } from '../providers/catalog.ts';
 import { listModels, streamChat } from '../providers/llm.ts';
-import { bumpSkillUse, invokedSkills, library, uploadsFor } from './library.ts';
+import { applyReplacements, bumpSkillUse, invokedSkills, library, uploadsFor } from './library.ts';
 import { attachmentsBlock } from '../uploads.ts';
 import { bundleHtml, runFiles } from '../engine/reducer.ts';
 import { allCliStatus, cliLogin, cliStatus, isCliKind } from '../providers/cli.ts';
 import { getProvider, listProviders, userSettings, mergeModelStatus, markModel, MODEL_UNAVAILABLE } from '../providers/registry.ts';
 import { encrypt, hashPassword, requireAuth, signToken, userIdOf, verifyPassword } from '../security.ts';
 import { toolCatalog } from '../tools/index.ts';
+import { userToolset } from '../tools/registry.ts';
+import { mcpRoutes, mcpPublic } from './mcp.ts';
 import type { Graph } from '../types.ts';
 
 export const api = Router();
@@ -92,8 +94,10 @@ api.post('/hooks/:workflowId/:token', wrap((req, res) => {
   res.json({ runId });
 }));
 
+api.use(mcpPublic); // OAuth callback and signed media URLs: no Authorization header there
 api.use(requireAuth);
 api.use(library);
+api.use(mcpRoutes);
 
 api.get('/me', (req, res) => res.json(publicUser(get('SELECT * FROM users WHERE id=?', userIdOf(req))!)));
 
@@ -127,7 +131,7 @@ api.patch('/me', wrap((req, res) => {
 // ================================================================ meta
 
 api.get('/meta', (req, res) => {
-  res.json({ presets: [...PRESETS, DEMO_PRESET], tools: toolCatalog() });
+  res.json({ presets: [...PRESETS, DEMO_PRESET], tools: toolCatalog(userToolset(userIdOf(req)).list) });
 });
 
 api.get('/templates', (req, res) => res.json(templates(userIdOf(req))));
@@ -197,6 +201,7 @@ const providerOut = (p: ReturnType<typeof listProviders>[number]) => ({
   logo: presetOf(p.kind).logo,
   protocol: presetOf(p.kind).protocol,
   builtin: p.kind === 'sandbox',
+  options: p.options || {},
 });
 
 // Bring-your-own-subscription CLIs: installed? signed in?
@@ -221,6 +226,7 @@ const ProviderBody = z.object({
   baseUrl: z.string().max(500).optional(),
   apiKey: z.string().max(4000).optional(),
   headers: z.record(z.string(), z.string()).optional(),
+  options: z.object({ userSettings: z.boolean().optional() }).optional(),
 });
 
 /**
@@ -312,6 +318,7 @@ api.patch('/providers/:id', wrap(async (req, res) => {
   if (b.baseUrl !== undefined) sqlRun('UPDATE providers SET base_url=? WHERE id=?', b.baseUrl, p.id);
   if (b.apiKey) sqlRun('UPDATE providers SET api_key_enc=? WHERE id=?', encrypt(b.apiKey), p.id);
   if (b.headers) sqlRun('UPDATE providers SET headers_json=? WHERE id=?', JSON.stringify(b.headers), p.id);
+  if (b.options) sqlRun('UPDATE providers SET options_json=? WHERE id=?', JSON.stringify({ ...parse(p.options_json, {}), ...b.options }), p.id);
   res.json(providerOut(getProvider(uid, p.id)!));
 }));
 
@@ -628,6 +635,26 @@ api.post('/runs/:id/approve', wrap((req, res) => {
   res.json({ ok: decideApproval(String(req.params.id), b.nodeId, b.approved) });
 }));
 
+/** Change the model of a step that hasn't started yet (also while the run is going), optionally in the saved workflow too. */
+api.patch('/runs/:id/nodes/:nodeId', wrap((req, res) => {
+  const b = z.object({ providerId: z.string().max(80).optional(), model: z.string().max(200).optional(), saveToWorkflow: z.boolean().optional() }).parse(req.body);
+  try {
+    res.json(setRunNodeModel(String(req.params.id), userIdOf(req), String(req.params.nodeId), { providerId: b.providerId, model: b.model }, b.saveToWorkflow));
+  } catch (e: any) {
+    res.status(/not found/i.test(e.message) ? 404 : 400).json({ error: e.message });
+  }
+}));
+
+/** Continue a failed or stopped run: finished steps are kept, interrupted ones continue from their checkpoint. */
+api.post('/runs/:id/resume', wrap((req, res) => {
+  try {
+    resumeRunById(String(req.params.id), userIdOf(req));
+    res.json({ ok: true });
+  } catch (e: any) {
+    res.status(/not found/i.test(e.message) ? 404 : 400).json({ error: e.message });
+  }
+}));
+
 api.post('/runs/:id/cancel', wrap((req, res) => {
   if (!get('SELECT 1 AS ok FROM runs WHERE id=? AND user_id=?', req.params.id, userIdOf(req))) return res.status(404).json({ error: 'Not found' });
   res.json({ ok: cancelRun(String(req.params.id)) });
@@ -862,7 +889,7 @@ api.get('/sessions/:id', (req, res) => {
   if (!s) return res.status(404).json({ error: 'Not found' });
   const messages = all('SELECT * FROM messages WHERE session_id=? ORDER BY created_at', s.id).map((m) => ({ id: m.id, role: m.role, content: m.content, meta: parse(m.meta_json, {}), createdAt: m.created_at }));
   const runs = all('SELECT * FROM runs WHERE session_id=? ORDER BY started_at', s.id).map((r) => runOut(r));
-  res.json({ ...sessionOut(s), messages, runs });
+  res.json({ ...sessionOut(s), messages, runs, planning: planningJobs.has(s.id), queue: queueOf(s.id) });
 });
 
 api.patch('/sessions/:id', wrap((req, res) => {
@@ -889,24 +916,117 @@ api.delete('/sessions/:id', wrap((req, res) => {
   res.json({ ok: true });
 }));
 
-/** Chat → plan a workflow (streamed) → save it → optionally run it. NDJSON response. */
+/**
+ * Planning keeps going when the browser goes away (page closed, navigated, laptop asleep): the job lives here,
+ * and a client that comes back re-attaches with GET /sessions/:id/planning.
+ */
+interface PlanningJob {
+  text: string;
+  listeners: Set<(o: any) => void>;
+  ctrl: AbortController;
+}
+const planningJobs = new Map<string, PlanningJob>();
+
+api.get('/sessions/:id/planning', (req, res) => {
+  if (!get('SELECT 1 AS ok FROM sessions WHERE id=? AND user_id=?', req.params.id, userIdOf(req))) return res.status(404).json({ error: 'Not found' });
+  res.setHeader('Content-Type', 'application/x-ndjson');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders();
+  const job = planningJobs.get(String(req.params.id));
+  if (!job) return res.end(JSON.stringify({ type: 'planner:none' }) + '\n');
+  res.write(JSON.stringify({ type: 'planner:snapshot', text: job.text }) + '\n');
+  const ping = setInterval(() => res.write(JSON.stringify({ type: 'ping' }) + '\n'), 15000);
+  const fn = (o: any) => {
+    res.write(JSON.stringify(o) + '\n');
+    if (o.type === 'planner:done' || o.type === 'error') finish();
+  };
+  const finish = () => {
+    clearInterval(ping);
+    job.listeners.delete(fn);
+    if (!res.writableEnded) res.end();
+  };
+  job.listeners.add(fn);
+  req.on('close', finish);
+});
+
+api.post('/sessions/:id/planning/cancel', wrap((req, res) => {
+  if (!get('SELECT 1 AS ok FROM sessions WHERE id=? AND user_id=?', req.params.id, userIdOf(req))) return res.status(404).json({ error: 'Not found' });
+  planningJobs.get(String(req.params.id))?.ctrl.abort();
+  res.json({ ok: true });
+}));
+
+const MessageBody = z.object({ content: z.string().min(1).max(50000), providerId: z.string().optional(), model: z.string().optional(), autoRun: z.boolean().default(true), attachments: z.array(z.string()).max(20).default([]), team: z.array(z.object({ providerId: z.string(), model: z.string() })).max(8).default([]), refs: z.array(z.string()).max(10).default([]) });
+type MessageInput = z.infer<typeof MessageBody>;
+
+/** A chat is busy while its planner works or a run it started is still going: new prompts wait in its queue. */
+const sessionBusy = (sid: string) => planningJobs.has(sid) || !!get("SELECT 1 AS ok FROM runs WHERE session_id=? AND status IN ('running','waiting')", sid);
+const queueOf = (sid: string) => all('SELECT id, body_json, created_at FROM prompt_queue WHERE session_id=? ORDER BY created_at', sid).map((q) => {
+  const b = parse<any>(q.body_json, {});
+  return { id: q.id, content: String(b.content || ''), createdAt: q.created_at };
+});
+
+/** Start the next queued prompt of each idle chat (also picks queues up again after a restart). */
+function drainQueues() {
+  for (const { session_id: sid } of all('SELECT DISTINCT session_id FROM prompt_queue')) {
+    if (sessionBusy(sid)) continue;
+    const q = get('SELECT * FROM prompt_queue WHERE session_id=? ORDER BY created_at LIMIT 1', sid);
+    if (!q) continue;
+    sqlRun('DELETE FROM prompt_queue WHERE id=?', q.id);
+    if (!get('SELECT 1 AS ok FROM sessions WHERE id=? AND user_id=?', sid, q.user_id)) continue;
+    console.log(`[queue] ${sid}: starting a queued prompt`);
+    processMessage(q.user_id, sid, MessageBody.parse(parse(q.body_json, {}))).catch((e) => console.error('[queue]', e));
+  }
+}
+setInterval(drainQueues, 5000).unref();
+
+api.get('/sessions/:id/queue', (req, res) => {
+  if (!get('SELECT 1 AS ok FROM sessions WHERE id=? AND user_id=?', req.params.id, userIdOf(req))) return res.status(404).json({ error: 'Not found' });
+  res.json(queueOf(String(req.params.id)));
+});
+api.delete('/sessions/:id/queue/:qid', wrap((req, res) => {
+  if (!get('SELECT 1 AS ok FROM sessions WHERE id=? AND user_id=?', req.params.id, userIdOf(req))) return res.status(404).json({ error: 'Not found' });
+  sqlRun('DELETE FROM prompt_queue WHERE id=? AND session_id=?', req.params.qid, req.params.id);
+  res.json(queueOf(String(req.params.id)));
+}));
+
+/** Chat → plan a workflow (streamed) → save it → optionally run it. NDJSON response; queued while the chat is busy. */
 api.post('/sessions/:id/messages', async (req, res) => {
   const uid = userIdOf(req);
   const s = get('SELECT * FROM sessions WHERE id=? AND user_id=?', req.params.id, uid);
   if (!s) return res.status(404).json({ error: 'Not found' });
-  let b;
+  let b: MessageInput;
   try {
-    b = z.object({ content: z.string().min(1).max(50000), providerId: z.string().optional(), model: z.string().optional(), autoRun: z.boolean().default(true), attachments: z.array(z.string()).max(20).default([]), team: z.array(z.object({ providerId: z.string(), model: z.string() })).max(8).default([]), refs: z.array(z.string()).max(10).default([]) }).parse(req.body);
-  } catch (e: any) {
+    b = MessageBody.parse(req.body);
+  } catch {
     return res.status(400).json({ error: 'Invalid message' });
   }
   res.setHeader('Content-Type', 'application/x-ndjson');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders();
-  const write = (o: unknown) => res.write(JSON.stringify(o) + '\n');
+  if (sessionBusy(s.id) || get('SELECT 1 AS ok FROM prompt_queue WHERE session_id=?', s.id)) {
+    sqlRun('INSERT INTO prompt_queue (id,session_id,user_id,body_json,created_at) VALUES (?,?,?,?,?)', newId('pq_'), s.id, uid, JSON.stringify(b), now());
+    return res.end(JSON.stringify({ type: 'queued', queue: queueOf(s.id) }) + '\n');
+  }
+  await processMessage(uid, s.id, b, (o) => {
+    if (!res.writableEnded && !res.destroyed) res.write(JSON.stringify(o) + '\n');
+  });
+  if (!res.writableEnded) res.end();
+});
+
+/** Plan one chat message; `out` gets the events while the starting request is open, re-attached clients always. */
+async function processMessage(uid: string, sid: string, b: MessageInput, out?: (o: any) => void) {
+  const s = get('SELECT * FROM sessions WHERE id=? AND user_id=?', sid, uid)!;
   const ctrl = new AbortController();
-  res.on('close', () => !res.writableEnded && ctrl.abort());
+  const job: PlanningJob = { text: '', listeners: new Set(), ctrl };
+  planningJobs.set(s.id, job);
+  // Leaving the page doesn't stop the planner.
+  const write = (o: any) => {
+    if (o?.type === 'planner:delta') job.text += o.text;
+    out?.(o);
+    for (const fn of job.listeners) fn(o);
+  };
 
   const history = all('SELECT role, content FROM messages WHERE session_id=? ORDER BY created_at', s.id).map((m) => ({ role: m.role as 'user' | 'assistant', content: m.content }));
   const userMsgId = newId('msg_');
@@ -937,7 +1057,7 @@ api.post('/sessions/:id/messages', async (req, res) => {
       bumpSkillUse(skills.map((k) => k.id));
       parts.push(
         `The user invoked these skills. Attach each to the agent step(s) it applies to with "skills": ["name"] (usually the agent producing the main result):\n` +
-          skills.map((k) => `- /${k.name} — ${k.title}: ${k.description}`).join('\n'),
+          skills.map((k) => `- /${k.name} — ${applyReplacements(`${k.title}: ${k.description}`, k.replacements)}`).join('\n'),
       );
     }
     if (refsBlock) parts.push(`The user referenced earlier work with @ — use it:\n${refsBlock}`);
@@ -991,9 +1111,11 @@ api.post('/sessions/:id/messages', async (req, res) => {
     const msgId = newId('msg_');
     sqlRun('INSERT INTO messages (id,session_id,role,content,meta_json,created_at) VALUES (?,?,?,?,?,?)', msgId, s.id, 'assistant', `⚠️ ${msg}`, JSON.stringify({ error: true }), now());
     write({ type: 'error', error: msg });
+  } finally {
+    planningJobs.delete(s.id);
+    setTimeout(drainQueues, 1500);
   }
-  res.end();
-});
+}
 
 /** Re-run the session's workflow with an input. */
 api.post('/sessions/:id/run', wrap((req, res) => {

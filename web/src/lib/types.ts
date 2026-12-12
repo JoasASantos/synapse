@@ -56,6 +56,7 @@ export interface Provider {
   logo?: string;
   protocol?: string;
   builtin: boolean;
+  options?: { userSettings?: boolean };
 }
 
 export interface CliStatus {
@@ -87,9 +88,65 @@ export interface Preset {
 export interface ToolInfo {
   name: string;
   label: string;
-  category: 'web' | 'security' | 'data';
+  category: 'web' | 'security' | 'data' | 'host' | 'mcp';
   description: string;
   parameters: { properties?: Record<string, { type: string; description?: string }>; required?: string[] };
+  /** MCP tools: the server they come from. */
+  server?: { id: string; slug: string; name: string };
+}
+
+export type McpTransport = 'stdio' | 'http' | 'sse';
+export type McpAuth = 'none' | 'bearer' | 'oauth';
+export interface McpConfig {
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  cwd?: string;
+  url?: string;
+  headers?: Record<string, string>;
+  token?: string;
+  timeoutSec?: number;
+}
+export interface McpServer {
+  id: string;
+  name: string;
+  slug: string;
+  preset: string | null;
+  transport: McpTransport;
+  auth: McpAuth;
+  enabled: boolean;
+  config: McpConfig;
+  tools: { name: string; description: string; toolName: string }[];
+  disabledTools: string[];
+  status: 'unknown' | 'ok' | 'error' | 'needs_auth';
+  error: string | null;
+  checkedAt: number | null;
+  connectedWithOAuth: boolean;
+}
+export interface McpPreset {
+  key: string;
+  label: string;
+  transport: McpTransport;
+  auth: McpAuth;
+  blurb: string;
+  docs?: string;
+  config: McpConfig;
+  needs?: { key: string; label: string; secret?: boolean; target: 'env' | 'token' | 'arg' }[];
+  color: string;
+}
+
+export interface Artifact {
+  id: string;
+  runId: string | null;
+  name: string;
+  mime: string;
+  kind: 'video' | 'audio' | 'image' | 'text';
+  size: number;
+  source: string;
+  createdAt: number;
+  exists: boolean;
+  url: string;
+  location: string;
 }
 
 export interface WorkflowSummary {
@@ -190,6 +247,11 @@ export interface Skill {
   uses: number;
   createdAt: number;
   updatedAt: number;
+  /** Folder of the skill on the Synapse machine (scripts/, templates…). */
+  dir?: string | null;
+  scripts?: string[];
+  overrides?: string;
+  replacements?: { from: string; to: string }[];
 }
 
 export interface Upload {

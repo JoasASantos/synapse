@@ -19,6 +19,8 @@ export function GraphView(props: {
   /** Called from the details panel's "Preview" button. */
   onPreview?: () => void;
   focusRunning?: boolean;
+  /** The run shown: lets the details panel change the model of steps that haven't started. */
+  runId?: string | null;
 }) {
   return (
     <ReactFlowProvider>
@@ -27,7 +29,7 @@ export function GraphView(props: {
   );
 }
 
-function Inner({ graph, run, revealKey, onApprove, onOpenNode, onPreview, focusRunning = true }: Parameters<typeof GraphView>[0]) {
+function Inner({ graph, run, revealKey, onApprove, onOpenNode, onPreview, focusRunning = true, runId }: Parameters<typeof GraphView>[0]) {
   const rf = useReactFlow();
   const order = useMemo(() => (graph ? [...graph.nodes].sort((a, b) => a.position.x - b.position.x || a.position.y - b.position.y).map((n) => n.id) : []), [graph]);
   const [visible, setVisible] = useState<number>(Infinity);
@@ -130,7 +132,7 @@ function Inner({ graph, run, revealKey, onApprove, onOpenNode, onPreview, focusR
         <Background variant={BackgroundVariant.Dots} gap={20} size={1.2} color="rgba(255,255,255,.08)" />
         <Controls showInteractive={false} position="bottom-left" />
       </ReactFlow>
-      <NodeDetails node={selectedNode} run={run} onClose={() => setSelected(null)} onPreview={onPreview} />
+      <NodeDetails node={selectedNode} run={run} runId={runId} onClose={() => setSelected(null)} onPreview={onPreview} />
     </CanvasContext.Provider>
   );
 }

@@ -114,6 +114,7 @@ Checks: `npm run typecheck` and `npm test` (Node's built-in test runner; no API 
 | `SYNAPSE_DISABLE_SIGNUP` | off | `1` = no self sign-up once an account exists |
 | `SYNAPSE_ADMIN_EMAIL` / `SYNAPSE_ADMIN_PASSWORD` | `admin@synapse.local` / random | First-run admin account (the password is printed in the log when generated) |
 | `SYNAPSE_PUBLIC_URL` | — | Base URL used in notification links |
+| `SYNAPSE_HOST_EXEC` | `owner` | Who may run programs on the host (stdio MCP servers, media pipeline): `owner` = the first account, `all`, or `off` |
 
 Requires Node ≥ 22.18 (uses built-in `node:sqlite` and TypeScript type stripping; developed on Node 26).
 
@@ -169,6 +170,11 @@ Then connect them on the Providers page as usual. API-key providers need nothing
 - **Attachments**: drop, paste or pick files in the chat. Text/code/data, PDF, Word, Excel, PowerPoint, OpenDocument, RTF, notebooks and ZIP archives are read to text and passed to the workflow; images/media are stored with metadata.
 - **Code tab**: every file an agent writes (fenced blocks like ```` ```ts src/app.ts ````) appears in a VS Code-style explorer with a Monaco editor (tabs, minimap, ⌘S). Edits are saved per run, can be reverted, and the preview renders your edited version (local CSS/JS inlined).
 - **Node details**: click any node on a run canvas to see its task, full response, each worker's output, every tool call (arguments + result), model, time and tokens.
+- **MCP servers** (MCP servers page): give agents the tools of Model Context Protocol servers — remote over **Streamable HTTP** or the older **HTTP + SSE**, with no auth, a bearer token / custom headers, or **OAuth** (discovery, dynamic client registration and PKCE; tokens encrypted and refreshed), or local programs over **stdio** (npx, uvx, docker, any binary). Presets: HeyGen, ElevenLabs, GitHub, Notion, Linear, Sentry, Context7, Playwright, Filesystem, Fetch, Memory, plus custom. Tool lists are cached; tools can be turned off per server; agents take single tools or a whole server (`mcp__<server>__*`). API models call them through native tool calling, other CLIs through the `<tool_call>` protocol, and Claude Code runs them with its own MCP client (`--strict-mcp-config --mcp-config <generated file>`, tools pre-allowed). MCP output is labelled as untrusted data.
+- **Claude Code with your skills**: an optional switch on the Claude Code provider runs it with `--setting-sources user` and the Skill tool, so skills in `~/.claude/skills` are available to agents.
+- **Media pipeline** (Settings → Media pipeline, off by default): the `run_media_pipeline` tool runs only allowlisted programs on the host — `*.py` scripts from chosen folders (default `~/.claude/skills/canal-dark-cyber/scripts`, run with `uv run` or `python3`), `ffmpeg`/`ffprobe` and `playwright install` — with no shell, paths confined to the output folder (default `~/Videos`) and script folders, a long timeout (default 2 h, max 12 h), output streamed to the run log and a full log in `<output>/.synapse-logs`.
+- **Media artifacts**: video, audio and images produced by the media pipeline or returned by MCP tools are recorded as run artifacts — never added to the project's files or git — and listed under *Media* in the Code tab (run and project) with a video/audio player and image preview (signed, seekable URLs).
+- **Per-workflow limits**: the trigger's *Run limits* (e.g. 3 h and 10M tokens) override the Settings defaults for long productions, up to 24 h / 200M tokens; the planner sets them for long pipelines.
 - **Security tooling** (real, Node built-ins): DNS lookup, TCP port scan (≤1024 ports), TLS inspection, HTTP security-header grading, CT-log subdomain enumeration, HTTP request, web fetch. Usable as standalone steps or as agent tools. **Only scan systems you own or are authorised to test.**
 
 ## Architecture

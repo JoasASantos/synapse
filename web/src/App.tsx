@@ -15,6 +15,7 @@ import { SkillsPage } from './pages/Skills';
 import { SchedulesPage } from '@/pages/Schedules';
 import { ProjectPage } from '@/pages/Project';
 import { SettingsPage } from './pages/Settings';
+import { McpServersPage } from './pages/McpServers';
 
 function Protected() {
   const { user, booted } = useApp();
@@ -57,6 +58,7 @@ export function App() {
           <Route path="/runs" element={<RunsPage />} />
           <Route path="/runs/:id" element={<RunDetailPage />} />
           <Route path="/providers" element={<ProvidersPage />} />
+          <Route path="/mcp" element={<McpServersPage />} />
           <Route path="/usage" element={<UsagePage />} />
           <Route path="/skills" element={<SkillsPage />} />
           <Route path="/schedules" element={<SchedulesPage />} />

@@ -1,0 +1,327 @@
+/**
+ * run_media_pipeline: lets agents run a small allowlist of media programs on the Synapse host — Python scripts
+ * from folders the user chose (by default the canal-dark-cyber skill's scripts), ffmpeg/ffprobe, and
+ * Playwright's browser installer — writing into a configurable output folder (e.g. ~/Videos).
+ *
+ * Off by default (Settings → Media pipeline). No shell is involved: arguments are passed as an array, scripts
+ * must be files directly inside an allowed folder, and paths in ffmpeg arguments must stay inside the output
+ * folder or the script folders. Output streams into the run log; new media files become run artifacts.
+ */
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { userSettings } from '../providers/registry.ts';
+import { resolveBin, SEARCH_PATH } from '../providers/cli.ts';
+import { hostExecAllowed } from '../security.ts';
+import { all } from '../db.ts';
+import { registerArtifact, snapshotMedia } from '../engine/artifacts.ts';
+import type { ToolImpl, ToolRunOpts } from './index.ts';
+
+export const MEDIA_TOOL = 'run_media_pipeline';
+const args2text = (p: { argv: string[] }) => p.argv.filter((x) => !x.endsWith('.py') || !x.includes('/')).join(' ');
+
+export interface MediaSettings {
+  enabled?: boolean;
+  outputDir?: string;
+  scriptDirs?: string[];
+  timeoutMinutes?: number;
+}
+export const MEDIA_DEFAULTS = {
+  outputDir: '~/Videos',
+  scriptDirs: ['~/.claude/skills/canal-dark-cyber/scripts'],
+  timeoutMinutes: 120,
+};
+const MAX_TIMEOUT_MIN = 12 * 60;
+const MAX_RESULT = 8000;
+
+export const expandHome = (p: string) => (p === '~' ? os.homedir() : p.startsWith('~/') ? path.join(os.homedir(), p.slice(2)) : p);
+
+export function mediaConfig(userId: string) {
+  const m: MediaSettings = (userSettings(userId) as any).mediaPipeline || {};
+  const configured = (Array.isArray(m.scriptDirs) && m.scriptDirs.length ? m.scriptDirs : MEDIA_DEFAULTS.scriptDirs).map((d) => path.resolve(expandHome(String(d))));
+  // Skills imported with their folder bring their scripts/ along.
+  const fromSkills = all("SELECT dir FROM skills WHERE user_id=? AND dir IS NOT NULL AND dir != ''", userId).map((r) => path.join(r.dir, 'scripts'));
+  const dirs = [...new Set([...configured, ...fromSkills])];
+  return {
+    enabled: m.enabled === true && hostExecAllowed(userId),
+    allowed: hostExecAllowed(userId),
+    outputDir: path.resolve(expandHome(m.outputDir || MEDIA_DEFAULTS.outputDir)),
+    scriptDirs: dirs,
+    timeoutMinutes: Math.min(Math.max(Number(m.timeoutMinutes) || MEDIA_DEFAULTS.timeoutMinutes, 1), MAX_TIMEOUT_MIN),
+  };
+}
+
+export function listScripts(dirs: string[]): { name: string; dir: string; path: string }[] {
+  const out: { name: string; dir: string; path: string }[] = [];
+  for (const dir of dirs) {
+    try {
+      for (const f of fs.readdirSync(dir).sort()) if (/^[\w.-]+\.py$/.test(f) && fs.statSync(path.join(dir, f)).isFile()) out.push({ name: f, dir, path: path.join(dir, f) });
+    } catch {}
+  }
+  return out.slice(0, 200);
+}
+
+/** What the Settings page shows. */
+export function mediaStatus(userId: string) {
+  const c = mediaConfig(userId);
+  return {
+    ...c,
+    scripts: listScripts(c.scriptDirs).map((s) => s.path),
+    programs: Object.fromEntries(['python3', 'uv', 'uvx', 'ffmpeg', 'ffprobe'].map((b) => [b, resolveBin(b)])),
+    outputExists: fs.existsSync(c.outputDir),
+  };
+}
+
+const inside = (p: string, root: string) => p === root || p.startsWith(root + path.sep);
+
+/** Reject arguments that point outside the folders the tool may touch. */
+function checkPaths(args: string[], roots: string[], cwd: string) {
+  for (const a of args) {
+    if (/(^|[\\/=:'"])\.\.([\\/]|$)/.test(a)) throw new Error(`Argument "${a.slice(0, 80)}" uses "..": paths must stay inside the output or script folders`);
+    // Absolute paths anywhere in the argument (also inside filter strings like movie=/x.png or subtitles='/x.srt').
+    for (const m of a.matchAll(/(?:^|[=:'",\s])((?:~|\/)[^'",:;\s]*)/g)) {
+      const raw = m[1];
+      if ((raw === '/' && a !== '/') || raw.startsWith('//')) continue; // a lone slash (ratios) or a URL's //host
+      const p = path.resolve(cwd, expandHome(raw));
+      if (!roots.some((r) => inside(p, r))) throw new Error(`Path ${raw} is outside the allowed folders (${roots.join(', ')})`);
+    }
+    if (/^(file|concat|subfile|pipe|fd|unix|tcp|udp|rtmp|rtsp):/i.test(a) && !/^file:/.test(a)) throw new Error(`Protocol in "${a.slice(0, 40)}" is not allowed`);
+  }
+}
+
+interface Plan {
+  bin: string;
+  argv: string[];
+  label: string;
+  /** Working folder when not the output folder (cwd: "script"). */
+  cwd?: string;
+}
+
+function plan(userId: string, a: Record<string, any>): Plan {
+  const c = mediaConfig(userId);
+  const program = String(a.program || '');
+  const args: string[] = (Array.isArray(a.args) ? a.args : typeof a.args === 'string' && a.args ? [a.args] : []).map(String);
+  if (args.length > 400 || args.some((x) => x.length > 8000)) throw new Error('Too many or too long arguments');
+  const roots = [c.outputDir, ...c.scriptDirs, ...c.scriptDirs.map((d) => path.dirname(d))];
+  const uv = resolveBin('uv');
+  if (program === 'script') {
+    const name = String(a.script || '').replace(/^.*\bscripts\//, ''); // tolerate "scripts/x.py" / "~/.claude/skills/<s>/scripts/x.py"
+    if (!/^[\w.-]+\.py$/.test(name)) throw new Error('script must be a .py file name from the allowed folders, e.g. "render.py"');
+    const found = listScripts(c.scriptDirs).find((s) => s.name === name);
+    if (!found) throw new Error(`No script "${name}" in ${c.scriptDirs.join(', ')}. Available: ${listScripts(c.scriptDirs).map((s) => s.name).join(', ') || '(none)'}`);
+    const real = fs.realpathSync(found.path);
+    if (!c.scriptDirs.some((d) => inside(real, fs.existsSync(d) ? fs.realpathSync(d) : d))) throw new Error('Script resolves outside its folder');
+    checkPaths(args, roots, c.outputDir);
+    // Like the skill's own commands: `python3 -I x.py`, or `uv run --python 3.12 --with playwright python -I x.py`.
+    const pyVer = a.python ? String(a.python) : '';
+    if (pyVer && !/^3\.\d{1,2}$/.test(pyVer)) throw new Error('python must look like "3.12"');
+    const withPkgs: string[] = (Array.isArray(a.with) ? a.with : a.with ? [a.with] : []).map(String);
+    if (withPkgs.some((p) => !/^[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9,_-]+\])?([<>=!~]=?[A-Za-z0-9.*]+)?$/.test(p)) || withPkgs.length > 10) throw new Error('with: package names only, e.g. ["playwright"]');
+    const inlineMeta = /^# \/\/\/ script$/m.test(fs.readFileSync(real, 'utf8').slice(0, 4000));
+    if (uv && (pyVer || withPkgs.length || inlineMeta)) {
+      const argv = inlineMeta && !withPkgs.length ? ['run', ...(pyVer ? ['--python', pyVer] : []), real, ...args] : ['run', ...(pyVer ? ['--python', pyVer] : []), ...withPkgs.flatMap((p) => ['--with', p]), 'python', '-I', real, ...args];
+      return { bin: uv, argv, label: `uv run ${name}`, cwd: a.cwd === 'script' ? path.dirname(real) : undefined };
+    }
+    if (withPkgs.length && !uv) throw new Error('uv is needed to run with extra packages (install uv)');
+    const py = resolveBin('python3') || resolveBin('python');
+    if (!py) throw new Error('python3 is not installed on the host');
+    return { bin: py, argv: ['-I', real, ...args], label: `python3 ${name}`, cwd: a.cwd === 'script' ? path.dirname(real) : undefined };
+  }
+  if (program === 'ffmpeg' || program === 'ffprobe') {
+    const bin = resolveBin(program);
+    if (!bin) throw new Error(`${program} is not installed on the host`);
+    checkPaths(args, roots, c.outputDir);
+    const argv = program === 'ffmpeg' && !args.includes('-y') && !args.includes('-n') ? ['-hide_banner', '-nostdin', '-y', ...args] : ['-hide_banner', ...args];
+    return { bin, argv, label: program };
+  }
+  if (program === 'playwright_install') {
+    const browsers = args.length ? args : ['chromium'];
+    if (!browsers.every((b) => ['chromium', 'firefox', 'webkit', 'chrome', '--with-deps'].includes(b))) throw new Error('playwright_install accepts only: chromium, firefox, webkit, chrome, --with-deps');
+    const uvx = resolveBin('uvx');
+    if (uvx) return { bin: uvx, argv: ['playwright', 'install', ...browsers], label: 'uvx playwright install' };
+    if (uv) return { bin: uv, argv: ['run', '--with', 'playwright', 'playwright', 'install', ...browsers], label: 'uv run playwright install' };
+    const py = resolveBin('python3');
+    if (!py) throw new Error('uv / python3 not installed');
+    return { bin: py, argv: ['-m', 'playwright', 'install', ...browsers], label: 'python3 -m playwright install' };
+  }
+  throw new Error('program must be one of: script, ffmpeg, ffprobe, playwright_install, write_file, read_file, list_dir');
+}
+
+/** A path inside the output folder (relative, or absolute inside it). */
+function outPath(c: ReturnType<typeof mediaConfig>, raw: unknown): string {
+  const rel = String(raw || '').trim();
+  if (!rel) throw new Error('path is required (relative to the media output folder, e.g. "canal-dark/05-tema/roteiro.md")');
+  const abs = path.resolve(c.outputDir, expandHome(rel));
+  if (!inside(abs, c.outputDir)) throw new Error(`Path must stay inside the media output folder (${c.outputDir})`);
+  return abs;
+}
+
+/** write_file / read_file / list_dir: text files of an episode (roteiro.md, cenas.json, diagramas/*.html, QA reports). */
+function fileOp(userId: string, a: Record<string, any>, opts?: ToolRunOpts): unknown {
+  const c = mediaConfig(userId);
+  const p = outPath(c, a.path);
+  if (a.program === 'write_file') {
+    const content = String(a.content ?? '');
+    if (content.length > 2_000_000) throw new Error('File too large (max 2 MB of text)');
+    if (isMediaPath(p)) throw new Error('write_file is for text files; media files come from scripts or generate_image');
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, content);
+    opts?.onLog?.(`Wrote ${path.relative(c.outputDir, p)} (${content.length.toLocaleString('en')} chars)`);
+    return { written: path.relative(c.outputDir, p), chars: content.length };
+  }
+  if (a.program === 'read_file') {
+    if (!fs.existsSync(p) || !fs.statSync(p).isFile()) throw new Error(`No file ${path.relative(c.outputDir, p)}`);
+    if (isMediaPath(p)) return { file: path.relative(c.outputDir, p), size: fs.statSync(p).size, note: 'binary media file (not shown)' };
+    const text = fs.readFileSync(p, 'utf8');
+    return text.length > 60_000 ? `${text.slice(0, 60_000)}\n…[${text.length - 60_000} more characters]` : text;
+  }
+  // list_dir
+  if (!fs.existsSync(p)) return { path: path.relative(c.outputDir, p) || '.', exists: false };
+  const out: string[] = [];
+  const walk = (d: string, depth: number) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true }).sort((x, y) => x.name.localeCompare(y.name))) {
+      if (e.name.startsWith('.') || out.length > 400) continue;
+      const full = path.join(d, e.name);
+      out.push(`${path.relative(p, full)}${e.isDirectory() ? '/' : ` (${fs.statSync(full).size} B)`}`);
+      if (e.isDirectory() && depth < 2) walk(full, depth + 1);
+    }
+  };
+  walk(p, 0);
+  return { path: path.relative(c.outputDir, p) || '.', entries: out };
+}
+const isMediaPath = (p: string) => /\.(mp4|m4v|mov|webm|mkv|wav|mp3|m4a|aac|ogg|flac|opus|png|jpe?g|gif|webp)$/i.test(p);
+
+async function execute(userId: string, a: Record<string, any>, signal?: AbortSignal, opts?: ToolRunOpts): Promise<unknown> {
+  const c = mediaConfig(userId);
+  if (!c.enabled) throw new Error('The media pipeline is turned off (Settings → Media pipeline).');
+  if (['write_file', 'read_file', 'list_dir'].includes(String(a.program))) return fileOp(userId, a, opts);
+  return runProgram(userId, a, signal, opts);
+}
+
+function runProgram(userId: string, a: Record<string, any>, signal?: AbortSignal, opts?: ToolRunOpts): Promise<unknown> {
+  const c = mediaConfig(userId);
+  const p = plan(userId, a);
+  fs.mkdirSync(c.outputDir, { recursive: true });
+  const logDir = path.join(c.outputDir, '.synapse-logs');
+  fs.mkdirSync(logDir, { recursive: true });
+  const logFile = path.join(logDir, `${new Date().toISOString().replace(/[:.]/g, '-')}-${p.label.replace(/[^\w.-]+/g, '_')}.log`);
+  const log = fs.createWriteStream(logFile);
+  const cwd = p.cwd || c.outputDir;
+  log.write(`$ ${p.bin} ${p.argv.join(' ')}\n(cwd ${cwd})\n\n`);
+  const timeoutMs = Math.min(Number(a.timeout_minutes) || c.timeoutMinutes, MAX_TIMEOUT_MIN) * 60_000;
+  const before = snapshotMedia(c.outputDir);
+  const started = Date.now();
+  opts?.onLog?.(`▶ ${p.label} ${args2text(p)}`.slice(0, 300));
+
+  return new Promise((resolve, reject) => {
+    const child = spawn(p.bin, p.argv, {
+      cwd,
+      env: { ...process.env, PATH: SEARCH_PATH.join(path.delimiter), OUTPUT_DIR: c.outputDir, SYNAPSE_OUTPUT_DIR: c.outputDir, PYTHONUNBUFFERED: '1', NO_COLOR: '1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: true, // own process group: a timeout or cancel stops everything it started
+    });
+    let tail = '';
+    let pending = '';
+    let lastFlush = 0;
+    const flush = (force = false) => {
+      if (!pending || (!force && Date.now() - lastFlush < 1500)) return;
+      lastFlush = Date.now();
+      const lines = pending.split(/\r?\n|\r/).map((l) => l.trim()).filter(Boolean);
+      pending = '';
+      // ffmpeg rewrites its progress line with \r: keep only the latest few lines per flush.
+      for (const l of lines.slice(-4)) opts?.onLog?.(l.slice(0, 300));
+    };
+    const take = (d: Buffer) => {
+      const s = d.toString('utf8');
+      log.write(s);
+      tail = (tail + s).slice(-MAX_RESULT * 2);
+      pending += s;
+      flush();
+    };
+    child.stdout.on('data', take);
+    child.stderr.on('data', take);
+    let timedOut = false;
+    const kill = () => {
+      try {
+        process.kill(-child.pid!, 'SIGTERM');
+        setTimeout(() => {
+          try {
+            process.kill(-child.pid!, 'SIGKILL');
+          } catch {}
+        }, 5000).unref();
+      } catch {}
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      kill();
+    }, timeoutMs);
+    const onAbort = () => kill();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      log.end();
+      reject(new Error(`Could not start ${p.label}: ${e.message}`));
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      flush(true);
+      log.end(`\n[exit ${code}${timedOut ? ', timed out' : ''} after ${((Date.now() - started) / 1000).toFixed(1)}s]\n`);
+      const after = snapshotMedia(c.outputDir);
+      const produced = [...after].filter(([f, m]) => before.get(f) !== m).map(([f]) => f);
+      if (opts?.userId) for (const f of produced.slice(0, 200)) registerArtifact({ userId: opts.userId, runId: opts.runId, file: f, source: 'media' });
+      if (produced.length) opts?.onLog?.(`Saved ${produced.length} media file(s): ${produced.slice(0, 5).map((f) => path.relative(c.outputDir, f)).join(', ')}${produced.length > 5 ? '…' : ''}`);
+      const text = tail.length > MAX_RESULT ? `…[earlier output cut; full log: ${logFile}]\n${tail.slice(-MAX_RESULT)}` : tail;
+      resolve({
+        command: p.label,
+        exitCode: timedOut ? null : code,
+        timedOut,
+        durationSeconds: Math.round((Date.now() - started) / 1000),
+        outputDir: c.outputDir,
+        newMediaFiles: produced.map((f) => path.relative(c.outputDir, f)),
+        log: logFile,
+        output: text.trim() || '(no output)',
+      });
+    });
+  });
+}
+
+/** The tool as this user sees it (its description lists the scripts available). */
+export function mediaToolImpl(userId: string): ToolImpl | null {
+  const c = mediaConfig(userId);
+  if (!c.enabled) return null;
+  const scripts = listScripts(c.scriptDirs).map((s) => s.name);
+  return {
+    label: 'Media pipeline',
+    category: 'host',
+    def: {
+      name: MEDIA_TOOL,
+      description:
+        `Run a media production step on the host machine and wait for it (long jobs are fine; output streams to the run log). ` +
+ `program "script" runs one of the allowed Python scripts with python3 -I (or uv run when python/with are given or the script declares inline metadata); "ffmpeg"/"ffprobe" run those with the given args; "playwright_install" installs a browser for scripts that use Playwright. ` +
+        `The working folder is the media output folder (${c.outputDir}), also given to scripts as $OUTPUT_DIR: write results there with relative paths. ` +
+        `Paths outside the output folder or the script folders are refused. New video/audio/image files are saved as artifacts of the run. ` +
+        `write_file / read_file / list_dir work on text files inside the output folder: write an episode's roteiro.md, cenas.json, diagramas/*.html there before running the scripts that read them, and read reports such as qa/relatorio.md. ` +
+        `Available scripts: ${scripts.join(', ') || '(none found)'}.`,
+      parameters: {
+        type: 'object',
+        properties: {
+          program: { type: 'string', enum: ['script', 'ffmpeg', 'ffprobe', 'playwright_install', 'write_file', 'read_file', 'list_dir'] },
+          path: { type: 'string', description: 'For write_file / read_file / list_dir: path relative to the output folder, e.g. "canal-dark/05-tema/roteiro.md"' },
+          content: { type: 'string', description: 'For write_file: the full text to write (UTF-8)' },
+          script: { type: 'string', description: 'For program "script": the file name, e.g. "render.py"' },
+          python: { type: 'string', description: 'Python version for uv, e.g. "3.12" (when a skill says `uv run --python 3.12 …`)' },
+          with: { type: 'array', items: { type: 'string' }, description: 'Extra packages for uv, e.g. ["playwright"] (when a skill says `--with playwright`)' },
+          cwd: { type: 'string', enum: ['output', 'script'], description: 'Working folder: the output folder (default) or the script’s own folder (when a skill says `cd …/scripts && …`; then give paths as absolute paths inside the output folder)' },
+          args: { type: 'array', items: { type: 'string' }, description: 'Arguments, one per item (no shell quoting needed)' },
+          timeout_minutes: { type: 'number', description: `Default ${c.timeoutMinutes}, max ${MAX_TIMEOUT_MIN}` },
+        },
+        required: ['program'],
+      },
+    },
+    run: (args, signal, opts) => execute(userId, args, signal, { ...opts, userId }),
+  };
+}
+
+export const __test = { checkPaths, plan };

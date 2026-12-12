@@ -1,0 +1,184 @@
+/** MCP servers, the media pipeline's status, and binary artifacts. */
+import express, { Router } from 'express';
+import fs from 'node:fs';
+import { z } from 'zod';
+import { all, get, parse, run as sqlRun } from '../db.ts';
+import { hostExecAllowed, isOwner, userIdOf, verifyUrl } from '../security.ts';
+import { artifactRow, artifactsOfProject, artifactsOfRun, artifactsOfSession, removeArtifact } from '../engine/artifacts.ts';
+import { createServer, deleteServer, disconnectOAuth, finishOAuth, getServer, listServers, MCP_PRESETS, publicServer, refreshTools, startOAuth, updateServer } from '../tools/mcp.ts';
+import { mediaStatus } from '../tools/media.ts';
+import { canMakeImages, IMAGE_MODELS, imageConfig, makeImages } from '../tools/image.ts';
+import { listProviders } from '../providers/registry.ts';
+import { saveInlineMedia } from '../engine/artifacts.ts';
+
+const wrap = (fn: (req: express.Request, res: express.Response) => any) => (req: express.Request, res: express.Response) =>
+  Promise.resolve(fn(req, res)).catch((e: any) => {
+    if (res.headersSent) return;
+    res.status(e?.issues ? 400 : /not found/i.test(String(e?.message)) ? 404 : 400).json({ error: e?.issues ? e.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') : String(e?.message || e) });
+  });
+
+// ================================================================ public (no bearer token)
+
+export const mcpPublic = Router();
+
+const page = (title: string, body: string, ok: boolean) => `<!doctype html><meta charset="utf-8"><title>${title}</title>
+<body style="font:14px system-ui;background:#0e0e10;color:#e5e5e5;display:grid;place-items:center;height:100vh;margin:0">
+<div style="text-align:center;max-width:420px"><div style="font-size:28px">${ok ? '✓' : '⚠'}</div><h3>${title}</h3><p style="color:#a1a1aa">${body}</p></div>
+<script>try{window.opener&&window.opener.postMessage({type:'synapse-mcp-oauth',ok:${ok}},location.origin)}catch(e){}${ok ? 'setTimeout(()=>window.close(),1200)' : ''}</script></body>`;
+const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
+mcpPublic.get('/mcp/oauth/callback', async (req, res) => {
+  res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'");
+  if (req.query.error) return res.status(400).type('html').send(page('Sign-in cancelled', esc(String(req.query.error_description || req.query.error)), false));
+  try {
+    const s = await finishOAuth(String(req.query.code || ''), String(req.query.state || ''));
+    res.type('html').send(page(`${esc(s.name)} connected`, `${s.tools.length} tools available. You can close this window.`, true));
+  } catch (e: any) {
+    res.status(400).type('html').send(page('Sign-in failed', esc(String(e?.message || e)).slice(0, 400), false));
+  }
+});
+
+/** Stream an artifact (Range requests supported, for seeking in video/audio). The URL is signed. */
+mcpPublic.get('/artifacts/:id/raw', (req, res) => {
+  const id = String(req.params.id);
+  if (!verifyUrl(id, req.query.exp, req.query.sig)) return res.status(403).end();
+  const r = artifactRow(id);
+  if (!r || !fs.existsSync(r.path)) return res.status(404).end();
+  res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'; style-src 'unsafe-inline'");
+  res.setHeader('Cache-Control', 'private, max-age=3600');
+  if (req.query.download) res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(r.name)}`);
+  // The sandbox CSP above keeps scripts in an opened SVG from running.
+  res.type(r.mime);
+  res.sendFile(r.path, { dotfiles: 'allow', acceptRanges: true });
+});
+
+// ================================================================ authenticated
+
+export const mcpRoutes = Router();
+
+const ConfigBody = z.object({
+  command: z.string().max(500).optional(),
+  args: z.array(z.string().max(2000)).max(100).optional(),
+  env: z.record(z.string().max(200), z.string().max(4000)).optional(),
+  cwd: z.string().max(500).optional(),
+  url: z.string().max(1000).optional(),
+  headers: z.record(z.string().max(200), z.string().max(4000)).optional(),
+  token: z.string().max(4000).optional(),
+  timeoutSec: z.number().int().min(10).max(21600).optional(),
+});
+const ServerBody = z.object({
+  name: z.string().trim().min(1).max(60),
+  preset: z.string().max(40).nullish(),
+  transport: z.enum(['stdio', 'http', 'sse']),
+  auth: z.enum(['none', 'bearer', 'oauth']).default('none'),
+  config: ConfigBody,
+  enabled: z.boolean().optional(),
+  disabledTools: z.array(z.string().max(200)).max(5000).optional(),
+});
+
+mcpRoutes.get('/mcp/presets', (req, res) => res.json({ presets: MCP_PRESETS, hostExec: hostExecAllowed(userIdOf(req)) }));
+mcpRoutes.get('/mcp/servers', (req, res) => res.json(listServers(userIdOf(req)).map(publicServer)));
+
+mcpRoutes.post('/mcp/servers', wrap(async (req, res) => {
+  const uid = userIdOf(req);
+  const s = createServer(uid, ServerBody.parse(req.body));
+  // Try right away (OAuth servers usually answer "sign in first"; that's expected).
+  let warning: string | undefined;
+  try {
+    await refreshTools(uid, s.id);
+  } catch (e: any) {
+    warning = String(e?.message || e);
+  }
+  res.json({ server: publicServer(getServer(uid, s.id)!), warning });
+}));
+
+mcpRoutes.patch('/mcp/servers/:id', wrap((req, res) => {
+  const uid = userIdOf(req);
+  res.json(publicServer(updateServer(uid, String(req.params.id), ServerBody.partial().parse(req.body))));
+}));
+
+mcpRoutes.delete('/mcp/servers/:id', wrap((req, res) => {
+  deleteServer(userIdOf(req), String(req.params.id));
+  res.json({ ok: true });
+}));
+
+/** Connect and (re)load the tool list. */
+mcpRoutes.post('/mcp/servers/:id/refresh', wrap(async (req, res) => {
+  const uid = userIdOf(req);
+  try {
+    await refreshTools(uid, String(req.params.id));
+  } catch {}
+  const s = getServer(uid, String(req.params.id));
+  if (!s) return res.status(404).json({ error: 'Not found' });
+  res.json(publicServer(s));
+}));
+
+mcpRoutes.post('/mcp/servers/:id/oauth/start', wrap(async (req, res) => {
+  const { origin } = z.object({ origin: z.string().url().max(300) }).parse(req.body);
+  res.json(await startOAuth(userIdOf(req), String(req.params.id), origin));
+}));
+
+mcpRoutes.post('/mcp/servers/:id/oauth/disconnect', wrap((req, res) => {
+  disconnectOAuth(userIdOf(req), String(req.params.id));
+  res.json(publicServer(getServer(userIdOf(req), String(req.params.id))!));
+}));
+
+// ---- media pipeline status (Settings page)
+mcpRoutes.get('/media/status', (req, res) => res.json(mediaStatus(userIdOf(req))));
+
+// ---- host access: the owner decides which other accounts may run programs on this machine
+mcpRoutes.get('/host/accounts', (req, res) => {
+  const uid = userIdOf(req);
+  if (!isOwner(uid)) return res.json({ owner: false, mode: process.env.SYNAPSE_HOST_EXEC || 'owner', accounts: [] });
+  const granted: string[] = parse<any>(get('SELECT settings_json FROM users WHERE id=?', uid)?.settings_json, {}).hostExecUsers || [];
+  res.json({
+    owner: true,
+    mode: process.env.SYNAPSE_HOST_EXEC || 'owner',
+    accounts: all('SELECT id, email, name FROM users WHERE id != ? ORDER BY created_at', uid).map((u) => ({ id: u.id, email: u.email, name: u.name, allowed: granted.includes(u.id) })),
+  });
+});
+mcpRoutes.put('/host/accounts/:id', wrap((req, res) => {
+  const uid = userIdOf(req);
+  if (!isOwner(uid)) return res.status(403).json({ error: 'Only the instance owner can change host access' });
+  const { allowed } = z.object({ allowed: z.boolean() }).parse(req.body);
+  const target = String(req.params.id);
+  if (!get('SELECT 1 AS ok FROM users WHERE id=?', target)) return res.status(404).json({ error: 'Not found' });
+  const st = parse<any>(get('SELECT settings_json FROM users WHERE id=?', uid)?.settings_json, {});
+  const set = new Set<string>(st.hostExecUsers || []);
+  if (allowed) set.add(target);
+  else set.delete(target);
+  st.hostExecUsers = [...set];
+  sqlRun('UPDATE users SET settings_json=? WHERE id=?', JSON.stringify(st), uid);
+  res.json({ ok: true });
+}));
+
+// ---- image generation (Settings page)
+mcpRoutes.get('/image/options', (req, res) => {
+  const uid = userIdOf(req);
+  const cfg = imageConfig(uid);
+  res.json({
+    providers: listProviders(uid).filter(canMakeImages).map((p) => ({ id: p.id, name: p.name, kind: p.kind, suggested: IMAGE_MODELS[p.kind] || [] })),
+    current: cfg ? { providerId: cfg.provider.id, model: cfg.model, size: cfg.size } : null,
+  });
+});
+/** Try the configured image model with a prompt; the image becomes an artifact with no run. */
+mcpRoutes.post('/image/test', wrap(async (req, res) => {
+  const uid = userIdOf(req);
+  const cfg = imageConfig(uid);
+  if (!cfg) return res.status(400).json({ error: 'Choose an image provider and model first' });
+  const imgs = await makeImages(cfg.provider, cfg.model, 'A small lighthouse on a cliff at dusk, cinematic, minimal', '1024x1024', 1, AbortSignal.timeout(180_000));
+  saveInlineMedia({ userId: uid, base64: imgs[0].b64, mime: imgs[0].mime, hint: 'image-test', source: 'image' });
+  res.json({ ok: true, preview: `data:${imgs[0].mime};base64,${imgs[0].b64}` });
+}));
+
+// ---- artifacts
+mcpRoutes.get('/runs/:id/artifacts', (req, res) => res.json(artifactsOfRun(userIdOf(req), String(req.params.id))));
+mcpRoutes.get('/sessions/:id/artifacts', (req, res) => res.json(artifactsOfSession(userIdOf(req), String(req.params.id))));
+mcpRoutes.get('/projects/:id/artifacts', (req, res) => {
+  if (!get('SELECT 1 AS ok FROM projects WHERE id=? AND user_id=?', req.params.id, userIdOf(req))) return res.status(404).json({ error: 'Not found' });
+  res.json(artifactsOfProject(userIdOf(req), String(req.params.id)));
+});
+mcpRoutes.delete('/artifacts/:id', wrap((req, res) => {
+  removeArtifact(userIdOf(req), String(req.params.id));
+  res.json({ ok: true });
+}));

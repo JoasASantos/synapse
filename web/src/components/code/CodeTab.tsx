@@ -7,6 +7,7 @@ import { languageOf, runFiles, type SourceFile } from '@shared/reducer.ts';
 import { api } from '@/lib/api';
 import type { Graph, RunState } from '@/lib/types';
 import { Button, toast } from '../ui';
+import { MediaList, MediaViewer, useArtifacts } from './MediaPanel';
 
 const CodeEditor = lazy(() => import('./CodeEditor'));
 const CodeDiff = lazy(() => import('./CodeEditor').then((m) => ({ default: m.CodeDiff })));
@@ -192,6 +193,13 @@ export function CodeTab({ runId, run, graph, rf }: { runId: string | null; run: 
   const [onlyChanged, setOnlyChanged] = useState(false);
   const [diff, setDiff] = useState(true);
   const byPath = useMemo(() => new Map(files.map((f) => [f.path, f])), [files]);
+  const media = useArtifacts(runId, run.status === 'running' || run.status === 'waiting');
+  const [mediaId, setMediaId] = useState<string | null>(null);
+  const curMedia = mediaId ? media.list.find((a) => a.id === mediaId) : undefined;
+  // Media-only runs (a video pipeline): show the newest render right away.
+  useEffect(() => {
+    if (!files.length && media.list.length && !curMedia) setMediaId(media.list[media.list.length - 1].id);
+  }, [files.length, media.list.length]);
 
   // Expand folders and open the most relevant file the first time files appear.
   const seeded = useRef(false);
@@ -219,6 +227,7 @@ export function CodeTab({ runId, run, graph, rf }: { runId: string | null; run: 
   }, [streamingPath]);
 
   const openFile = (p: string) => {
+    setMediaId(null);
     setTabs((t) => (t.includes(p) ? t : [...t, p]));
     setActive(p);
   };
@@ -290,7 +299,7 @@ export function CodeTab({ runId, run, graph, rf }: { runId: string | null; run: 
     return n;
   });
 
-  if (!files.length) {
+  if (!files.length && !media.list.length) {
     const running = run.status === 'running';
     return (
       <div className="h-full grid place-items-center text-center px-8">
@@ -353,14 +362,28 @@ export function CodeTab({ runId, run, graph, rf }: { runId: string | null; run: 
               />
             </div>
           )}
+          <MediaList list={media.list} active={curMedia?.id} onOpen={(a) => setMediaId(a.id)} />
           <Tree nodes={tree} depth={0} active={active} open={filter ? new Set(shown.flatMap((f) => f.path.split('/').slice(0, -1).map((_, i, a) => a.slice(0, i + 1).join('/')))) : open} toggle={toggle} onOpen={openFile} />
         </div>
         <div className="border-t border-white/[0.05] px-3 py-2 text-[11px] text-ink-400 shrink-0">
-          {files.length} file{files.length === 1 ? '' : 's'} · {(files.reduce((s, f) => s + f.content.length, 0) / 1024).toFixed(1)} KB
+          {files.length} file{files.length === 1 ? '' : 's'} · {(files.reduce((s, f) => s + f.content.length, 0) / 1024).toFixed(1)} KB{media.list.length ? ` · ${media.list.length} media` : ''}
         </div>
       </div>
 
       {/* editor */}
+      {curMedia ? (
+        <div className="flex-1 min-w-0 flex flex-col">
+          <div className="h-9 flex items-center gap-2 px-3 border-b border-white/[0.06] bg-ink-900 shrink-0 text-[12px] text-ink-50">
+            {curMedia.name}
+            <button onClick={() => setMediaId(null)} className="ml-auto size-5 grid place-items-center rounded hover:bg-white/[0.08] text-ink-300">
+              <X className="size-3" />
+            </button>
+          </div>
+          <div className="flex-1 min-h-0">
+            <MediaViewer a={curMedia} onRemove={() => media.remove(curMedia.id).then(() => setMediaId(null))} />
+          </div>
+        </div>
+      ) : (
       <div className="flex-1 min-w-0 flex flex-col">
         <div className="h-9 flex items-stretch border-b border-white/[0.06] bg-ink-900 shrink-0 overflow-x-auto">
           {tabs.filter((t) => byPath.has(t)).map((t) => {
@@ -479,6 +502,7 @@ export function CodeTab({ runId, run, graph, rf }: { runId: string | null; run: 
           <span>UTF-8</span>
         </div>
       </div>
+      )}
     </div>
   );
 }
