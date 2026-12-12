@@ -79,7 +79,13 @@ bridgeRoutes.post('/bridge/:token/call', (req, res) => {
     .finally(() => {
       s.busy--;
       job.done = true;
-      for (const w of job.waiters.splice(0)) w();
+      for (const w of job.waiters.splice(0)) {
+        try {
+          w();
+        } catch (e) {
+          console.error('[bridge]', e);
+        }
+      }
     });
   res.json({ job: id });
 });
@@ -88,16 +94,26 @@ bridgeRoutes.get('/bridge/:token/jobs/:job', (req, res) => {
   const s = sessions.get(req.params.token)!;
   const job = s.jobs.get(req.params.job);
   if (!job) return void res.status(404).json({ error: 'No such job' });
+  let sent = false;
   const reply = () => {
-    if (!job.done) return res.json({ done: false });
+    if (sent || res.headersSent) return;
+    sent = true;
+    job.waiters = job.waiters.filter((w) => w !== wake);
+    if (!job.done) return void res.json({ done: false });
     s.jobs.delete(req.params.job);
     res.json({ done: true, result: job.result, error: !!job.error });
   };
-  if (job.done) return reply();
-  const wait = Math.min(Number(req.query.wait) || 0, 30) * 1000;
-  const t = setTimeout(reply, wait);
-  job.waiters.push(() => {
+  const wake = () => {
     clearTimeout(t);
     reply();
+  };
+  if (job.done) return reply();
+  const wait = Math.min(Number(req.query.wait) || 0, 30) * 1000;
+  // One answer per request: a timeout (still running) or the result, whichever comes first.
+  const t = setTimeout(reply, wait);
+  job.waiters.push(wake);
+  req.on('close', () => {
+    clearTimeout(t);
+    job.waiters = job.waiters.filter((w) => w !== wake);
   });
 });

@@ -27,6 +27,9 @@ if (fs.existsSync(dist)) {
   app.get(/^(?!\/api).*/, (_req, res) => res.sendFile(path.join(dist, 'index.html')));
 }
 
+// A stray rejected promise (a late reply on a closed request, say) must not take down every run in progress.
+process.on('unhandledRejection', (e) => console.error('[unhandled rejection]', e));
+
 ensureAdmin();
 
 const port = Number(process.env.PORT) || 8787;

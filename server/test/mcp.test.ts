@@ -510,3 +510,39 @@ test('media file ops: read-only folders can be read (symlinks resolved) but neve
   assert.deepEqual(arts.map((a) => [a.name, a.kind]), [['canal-dark/05-x/imagens/c1/notes.md', 'doc']]);
   sqlRun("UPDATE users SET settings_json='{}' WHERE id='u_owner'");
 });
+
+test('tool bridge: a call longer than one long-poll answers each poll once (no double reply)', { timeout: 30_000 }, async () => {
+  const { default: express } = await import('express');
+  const { bridgeRoutes, openBridge } = await import('../src/tools/bridge.ts');
+  const app = express();
+  app.use(express.json());
+  app.use('/api', bridgeRoutes);
+  const errors: unknown[] = [];
+  const onErr = (e: unknown) => errors.push(e);
+  process.on('unhandledRejection', onErr);
+  const srv = app.listen(0, '127.0.0.1');
+  await new Promise((r) => srv.once('listening', r));
+  const prev = process.env.PORT;
+  process.env.PORT = String((srv.address() as any).port);
+  const b = openBridge([{ name: 'slow', description: '', parameters: { type: 'object', properties: {} } }], async () => {
+    await new Promise((r) => setTimeout(r, 2500));
+    return { result: 'finished' };
+  });
+  process.env.PORT = prev;
+  try {
+    const base = b.server.env.SYNAPSE_BRIDGE_URL;
+    const { job } = await (await fetch(`${base}/call`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'slow', args: {} }) })).json();
+    const first = await (await fetch(`${base}/jobs/${job}?wait=1`)).json();
+    assert.equal(first.done, false);
+    let r: any;
+    do r = await (await fetch(`${base}/jobs/${job}?wait=1`)).json();
+    while (!r.done);
+    assert.equal(r.result, 'finished');
+    await new Promise((res) => setTimeout(res, 200));
+    assert.deepEqual(errors, []);
+  } finally {
+    process.off('unhandledRejection', onErr);
+    b.close();
+    srv.close();
+  }
+});
