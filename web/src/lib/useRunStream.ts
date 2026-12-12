@@ -33,11 +33,20 @@ export interface LiveRun {
   error?: string;
 }
 
+export const announceRunRestarted = (runId: string) => window.dispatchEvent(new CustomEvent('synapse:run-restarted', { detail: { runId } }));
+
 /** Subscribe to a run (live or finished). Events are batched per animation frame. */
 export function useRunStream(runId: string | null | undefined): LiveRun {
   const [view, setView] = useState<LiveRun>({ state: null, graph: null, live: false });
   const queue = useRef<RunEvent[]>([]);
   const frame = useRef<number>(0);
+  // A finished run that was started again (steps redone) under the same id: reconnect to its stream.
+  const [nonce, setNonce] = useState(0);
+  useEffect(() => {
+    const h = (e: Event) => (e as CustomEvent).detail?.runId === runId && setNonce((n) => n + 1);
+    window.addEventListener('synapse:run-restarted', h);
+    return () => window.removeEventListener('synapse:run-restarted', h);
+  }, [runId]);
 
   useEffect(() => {
     setView({ state: null, graph: null, live: false });
@@ -61,6 +70,7 @@ export function useRunStream(runId: string | null | undefined): LiveRun {
           onLine: (o) => {
             if (o.type === 'ping') return;
             if (o.type === 'snapshot') {
+              attempt = 0; // connected: a later drop starts the backoff over
               queue.current = [];
               const st = o.state && o.state.nodes ? (o.state as RunState) : null;
               live = !!st && (st.status === 'running' || st.status === 'waiting');
@@ -72,11 +82,12 @@ export function useRunStream(runId: string | null | undefined): LiveRun {
             if (!frame.current) frame.current = requestAnimationFrame(flush);
           },
         });
-        // Stream closed while the run is still live (proxy timeout etc.): reconnect; the snapshot restores state.
-        if (live && !cancelled && attempt < 20) setTimeout(() => connect(attempt + 1), 800);
+        // Stream closed while the run is still live (proxy timeout, server restart): reconnect; the snapshot restores state.
+        if (live && !cancelled) setTimeout(() => connect(attempt + 1), Math.min(800 * 2 ** attempt, 10_000));
       } catch (e: any) {
         if (cancelled || e?.name === 'AbortError') return;
-        if (attempt < 20) setTimeout(() => connect(attempt + 1), 1000 + attempt * 300);
+        // Keep trying while the run may still be going (server restarting); a finished run gives up after a while.
+        if (live || attempt < 20) setTimeout(() => connect(attempt + 1), Math.min(1000 + attempt * 500, 10_000));
         else setView((v) => ({ ...v, error: String(e?.message || e) }));
       }
     };
@@ -88,7 +99,7 @@ export function useRunStream(runId: string | null | undefined): LiveRun {
       frame.current = 0;
       queue.current = [];
     };
-  }, [runId]);
+  }, [runId, nonce]);
 
   return view;
 }

@@ -25,6 +25,8 @@ export interface MediaSettings {
   enabled?: boolean;
   outputDir?: string;
   scriptDirs?: string[];
+  /** Folders read_file / list_dir may also read (never write): a skill's config, rules, earlier episodes. */
+  readDirs?: string[];
   timeoutMinutes?: number;
 }
 export const MEDIA_DEFAULTS = {
@@ -43,11 +45,26 @@ export function mediaConfig(userId: string) {
   // Skills imported with their folder bring their scripts/ along.
   const fromSkills = all("SELECT dir FROM skills WHERE user_id=? AND dir IS NOT NULL AND dir != ''", userId).map((r) => path.join(r.dir, 'scripts'));
   const dirs = [...new Set([...configured, ...fromSkills])];
+  // Read-only: the folders of imported skills (their references) and the ones the user listed.
+  const real = (d: string) => {
+    try {
+      return fs.realpathSync(d);
+    } catch {
+      return d;
+    }
+  };
+  const readDirs = [
+    ...new Set([
+      ...(Array.isArray(m.readDirs) ? m.readDirs : []).map((d) => path.resolve(expandHome(String(d)))),
+      ...all("SELECT dir FROM skills WHERE user_id=? AND dir IS NOT NULL AND dir != ''", userId).map((r) => path.resolve(String(r.dir))),
+    ]),
+  ].map(real);
   return {
     enabled: m.enabled === true && hostExecAllowed(userId),
     allowed: hostExecAllowed(userId),
     outputDir: path.resolve(expandHome(m.outputDir || MEDIA_DEFAULTS.outputDir)),
     scriptDirs: dirs,
+    readDirs,
     timeoutMinutes: Math.min(Math.max(Number(m.timeoutMinutes) || MEDIA_DEFAULTS.timeoutMinutes, 1), MAX_TIMEOUT_MIN),
   };
 }
@@ -148,36 +165,47 @@ function plan(userId: string, a: Record<string, any>): Plan {
   throw new Error('program must be one of: script, ffmpeg, ffprobe, playwright_install, write_file, read_file, list_dir');
 }
 
-/** A path inside the output folder (relative, or absolute inside it). */
-function outPath(c: ReturnType<typeof mediaConfig>, raw: unknown): string {
+/** A path inside the output folder (relative, or absolute inside it); for reading, also inside a read-only folder. */
+function outPath(c: ReturnType<typeof mediaConfig>, raw: unknown, forWrite = true): string {
   const rel = String(raw || '').trim();
   if (!rel) throw new Error('path is required (relative to the media output folder, e.g. "canal-dark/05-tema/roteiro.md")');
   const abs = path.resolve(c.outputDir, expandHome(rel));
-  if (!inside(abs, c.outputDir)) throw new Error(`Path must stay inside the media output folder (${c.outputDir})`);
-  return abs;
+  if (inside(abs, c.outputDir)) return abs;
+  if (!forWrite) {
+    // Symlinks resolved first, so a link inside a read-only folder can't point anywhere else.
+    let real = abs;
+    try {
+      real = fs.realpathSync(abs);
+    } catch {}
+    if (c.readDirs.some((d) => inside(real, d))) return real;
+    if (c.readDirs.length) throw new Error(`Path must be inside the media output folder (${c.outputDir}) or a read-only folder: ${c.readDirs.join(', ')}`);
+  }
+  throw new Error(`Path must stay inside the media output folder (${c.outputDir})`);
 }
 
 /** write_file / read_file / list_dir: text files of an episode (roteiro.md, cenas.json, diagramas/*.html, QA reports). */
 function fileOp(userId: string, a: Record<string, any>, opts?: ToolRunOpts): unknown {
   const c = mediaConfig(userId);
-  const p = outPath(c, a.path);
+  const p = outPath(c, a.path, a.program === 'write_file');
   if (a.program === 'write_file') {
     const content = String(a.content ?? '');
     if (content.length > 2_000_000) throw new Error('File too large (max 2 MB of text)');
     if (isMediaPath(p)) throw new Error('write_file is for text files; media files come from scripts or generate_image');
     fs.mkdirSync(path.dirname(p), { recursive: true });
     fs.writeFileSync(p, content);
+    if (opts?.userId) registerArtifact({ userId: opts.userId, runId: opts.runId, file: p, name: path.relative(c.outputDir, p), source: 'agent' });
     opts?.onLog?.(`Wrote ${path.relative(c.outputDir, p)} (${content.length.toLocaleString('en')} chars)`);
     return { written: path.relative(c.outputDir, p), chars: content.length };
   }
+  const shown = inside(p, c.outputDir) ? path.relative(c.outputDir, p) : p;
   if (a.program === 'read_file') {
-    if (!fs.existsSync(p) || !fs.statSync(p).isFile()) throw new Error(`No file ${path.relative(c.outputDir, p)}`);
-    if (isMediaPath(p)) return { file: path.relative(c.outputDir, p), size: fs.statSync(p).size, note: 'binary media file (not shown)' };
+    if (!fs.existsSync(p) || !fs.statSync(p).isFile()) throw new Error(`No file ${shown}`);
+    if (isMediaPath(p)) return { file: shown, size: fs.statSync(p).size, note: 'binary media file (not shown)' };
     const text = fs.readFileSync(p, 'utf8');
     return text.length > 60_000 ? `${text.slice(0, 60_000)}\n…[${text.length - 60_000} more characters]` : text;
   }
   // list_dir
-  if (!fs.existsSync(p)) return { path: path.relative(c.outputDir, p) || '.', exists: false };
+  if (!fs.existsSync(p)) return { path: shown || '.', exists: false };
   const out: string[] = [];
   const walk = (d: string, depth: number) => {
     for (const e of fs.readdirSync(d, { withFileTypes: true }).sort((x, y) => x.name.localeCompare(y.name))) {
@@ -188,7 +216,7 @@ function fileOp(userId: string, a: Record<string, any>, opts?: ToolRunOpts): unk
     }
   };
   walk(p, 0);
-  return { path: path.relative(c.outputDir, p) || '.', entries: out };
+  return { path: shown || '.', entries: out };
 }
 const isMediaPath = (p: string) => /\.(mp4|m4v|mov|webm|mkv|wav|mp3|m4a|aac|ogg|flac|opus|png|jpe?g|gif|webp)$/i.test(p);
 
@@ -210,7 +238,8 @@ function runProgram(userId: string, a: Record<string, any>, signal?: AbortSignal
   const cwd = p.cwd || c.outputDir;
   log.write(`$ ${p.bin} ${p.argv.join(' ')}\n(cwd ${cwd})\n\n`);
   const timeoutMs = Math.min(Number(a.timeout_minutes) || c.timeoutMinutes, MAX_TIMEOUT_MIN) * 60_000;
-  const before = snapshotMedia(c.outputDir);
+  // Deep enough for <episode>/imagens/<scene>/<file> under folders like canal-dark/.
+  const before = snapshotMedia(c.outputDir, 8, true);
   const started = Date.now();
   opts?.onLog?.(`▶ ${p.label} ${args2text(p)}`.slice(0, 300));
 
@@ -268,10 +297,10 @@ function runProgram(userId: string, a: Record<string, any>, signal?: AbortSignal
       signal?.removeEventListener('abort', onAbort);
       flush(true);
       log.end(`\n[exit ${code}${timedOut ? ', timed out' : ''} after ${((Date.now() - started) / 1000).toFixed(1)}s]\n`);
-      const after = snapshotMedia(c.outputDir);
+      const after = snapshotMedia(c.outputDir, 8, true);
       const produced = [...after].filter(([f, m]) => before.get(f) !== m).map(([f]) => f);
-      if (opts?.userId) for (const f of produced.slice(0, 200)) registerArtifact({ userId: opts.userId, runId: opts.runId, file: f, source: 'media' });
-      if (produced.length) opts?.onLog?.(`Saved ${produced.length} media file(s): ${produced.slice(0, 5).map((f) => path.relative(c.outputDir, f)).join(', ')}${produced.length > 5 ? '…' : ''}`);
+      if (opts?.userId) for (const f of produced.slice(0, 2000)) registerArtifact({ userId: opts.userId, runId: opts.runId, file: f, name: path.relative(c.outputDir, f), source: 'media' });
+      if (produced.length) opts?.onLog?.(`Saved ${produced.length} file(s): ${produced.slice(0, 5).map((f) => path.relative(c.outputDir, f)).join(', ')}${produced.length > 5 ? '…' : ''}`);
       const text = tail.length > MAX_RESULT ? `…[earlier output cut; full log: ${logFile}]\n${tail.slice(-MAX_RESULT)}` : tail;
       resolve({
         command: p.label,
@@ -279,7 +308,7 @@ function runProgram(userId: string, a: Record<string, any>, signal?: AbortSignal
         timedOut,
         durationSeconds: Math.round((Date.now() - started) / 1000),
         outputDir: c.outputDir,
-        newMediaFiles: produced.map((f) => path.relative(c.outputDir, f)),
+        newFiles: produced.map((f) => path.relative(c.outputDir, f)),
         log: logFile,
         output: text.trim() || '(no output)',
       });
@@ -303,6 +332,7 @@ export function mediaToolImpl(userId: string): ToolImpl | null {
         `The working folder is the media output folder (${c.outputDir}), also given to scripts as $OUTPUT_DIR: write results there with relative paths. ` +
         `Paths outside the output folder or the script folders are refused. New video/audio/image files are saved as artifacts of the run. ` +
         `write_file / read_file / list_dir work on text files inside the output folder: write an episode's roteiro.md, cenas.json, diagramas/*.html there before running the scripts that read them, and read reports such as qa/relatorio.md. ` +
+        (c.readDirs.length ? `read_file / list_dir can also read (not write) absolute paths inside: ${c.readDirs.join(', ')} (skill folders, channel config). ` : '') +
         `Available scripts: ${scripts.join(', ') || '(none found)'}.`,
       parameters: {
         type: 'object',

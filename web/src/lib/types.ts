@@ -140,7 +140,7 @@ export interface Artifact {
   runId: string | null;
   name: string;
   mime: string;
-  kind: 'video' | 'audio' | 'image' | 'text';
+  kind: 'video' | 'audio' | 'image' | 'text' | 'doc';
   size: number;
   source: string;
   createdAt: number;

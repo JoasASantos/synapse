@@ -8,6 +8,7 @@ import { notifyScheduledRun } from './notify.ts';
 import { stringifyResult, type ToolImpl } from '../tools/index.ts';
 import { userToolset, type Toolset } from '../tools/registry.ts';
 import { claudeMcpConfig } from '../tools/mcp.ts';
+import { BRIDGE_SERVER, openBridge } from '../tools/bridge.ts';
 import { ARTIFACT_DIR, registerArtifact, snapshotMedia } from './artifacts.ts';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -186,6 +187,33 @@ export function resumeRunById(runId: string, userId: string): void {
   live.delete(runId);
   sqlRun("UPDATE runs SET status='running', resumes=0, error=NULL, finished_at=NULL WHERE id=?", runId);
   resumeRun({ ...r, status: 'running' }, true);
+}
+
+/**
+ * Redo some steps of a finished or stopped run (and every step after them), keeping the rest: for steps that
+ * "finished" but did the wrong thing (a tool was missing, a bad answer). Returns the steps that will run again.
+ */
+export function rerunSteps(runId: string, userId: string, nodeIds: string[]): string[] {
+  const r = get('SELECT * FROM runs WHERE id=? AND user_id=?', runId, userId);
+  if (!r) throw new Error('Not found');
+  if (live.has(runId) && ['running', 'waiting'].includes(live.get(runId)!.state.status)) throw new Error('This run is still going');
+  const graph = parse<Graph>(r.graph_json, { nodes: [], edges: [] });
+  const state = parse<RunState | null>(r.state_json, null);
+  if (!state) throw new Error('This run has no saved state');
+  const redo = new Set(nodeIds.filter((id) => graph.nodes.some((n) => n.id === id)));
+  if (!redo.size) throw new Error('No such step in this run');
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const e of graph.edges) if (redo.has(e.source) && !redo.has(e.target)) redo.add(e.target), (grew = true);
+  }
+  for (const id of redo) {
+    const st = state.nodes[id];
+    if (st) Object.assign(st, { status: 'error', tools: [], output: undefined, html: undefined, question: undefined, finishedAt: undefined });
+    sqlRun("DELETE FROM run_checkpoints WHERE run_id=? AND (slot=? OR slot LIKE ? || '/%')", runId, id, id);
+  }
+  sqlRun("UPDATE runs SET state_json=?, status='failed' WHERE id=?", JSON.stringify(state), runId);
+  resumeRunById(runId, userId);
+  return [...redo];
 }
 
 /**
@@ -647,6 +675,54 @@ async function agentLoop(
   }
   const defs: ToolDef[] = [...impls.map((t) => t.def), ...(ctx.project && !native ? [...PROJECT_TOOL_DEFS, ...EDIT_TOOL_DEFS] : []), ...(canRun ? [RUN_TOOL_DEF] : [])];
   if (native) opts = { ...opts, system: opts.system.replace(PATCH_RULES, NATIVE_PATCH_RULES) };
+  const execCall = async (call: { id: string; name: string; args: Record<string, any> }) => {
+        ctx.emit({ type: 'node:tool', nodeId: n.id, workerId: opts.workerId, call });
+        const impl = impls.find((t) => t.def.name === call.name);
+        try {
+          const projectTool = !!ctx.project && isProjectTool(call.name);
+          const editTool = !!ctx.project && isEditTool(call.name);
+          const runTool = canRun && call.name === RUN_TOOL_DEF.name;
+          if (!projectTool && !editTool && !runTool && !impl) throw new Error(`Tool ${call.name} is not enabled for this agent`);
+          if ('__invalid_json' in call.args) throw new Error('Arguments were not valid JSON; re-issue the call.');
+          let out: string;
+          if (runTool) {
+            // Its own copy of the project (dependencies installed there persist for the run; nothing flows back).
+            const dir = syncWorkingCopy(ctx.runId, currentProject(ctx), 'exec');
+            const r = await runInSandbox({ dir, command: String(call.args.command || ''), runtime: call.args.runtime, timeoutMs: (Number(call.args.timeout_seconds) || 180) * 1000, signal: ctx.signal });
+            ctx.log(`${label(n)} ran \`${String(call.args.command).slice(0, 80)}\` → ${r.timedOut ? 'timed out' : `exit ${r.exitCode}`}`, r.exitCode === 0 ? 'info' : 'warn', n.id);
+            out = formatSandboxResult(r);
+          } else if (editTool) {
+            const r = applyEditTool(currentProject(ctx), call.name, call.args);
+            ctx.emit({ type: 'node:file', nodeId: n.id, path: r.path, content: r.content });
+            out = r.message;
+          } else if (projectTool) out = stringifyResult(runProjectTool(currentProject(ctx), call.name, call.args));
+          else out = untrusted(impl!, stringifyResult(await impl!.run(call.args, ctx.signal, toolOpts(ctx, n))));
+          ctx.emit({ type: 'node:tool_result', nodeId: n.id, callId: call.id, result: out });
+          return { call, content: out };
+        } catch (e: any) {
+          const err = String(e?.message || e);
+          ctx.emit({ type: 'node:tool_result', nodeId: n.id, callId: call.id, error: err });
+          return { call, content: `ERROR: ${err}` };
+        }
+};
+  // Claude Code: Synapse's own tools go to it as a local MCP server (real tools, any number of calls in one
+  // process) instead of the text protocol, which it ignores once other tools are native.
+  let bridge: ReturnType<typeof openBridge> | undefined;
+  if (isCliKind(provider.kind) && cliSupportsNativeMcp(provider.kind) && defs.length) {
+    bridge = openBridge(defs, async (name, args) => {
+      const call = { id: newId('call_'), name, args };
+      const r = await execCall(call);
+      return { result: r.content, error: r.content.startsWith('ERROR: ') };
+    });
+    // Claude Code shows them as mcp__synapse__<name>: use that exact name in the instructions, or a model may
+    // decide the tool it was told to use "isn't there".
+    const rename = (t: string) => defs.reduce((acc, d) => acc.replace(new RegExp(`(?<![\\w_])${d.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w])`, 'g'), `mcp__${BRIDGE_SERVER}__${d.name}`), t);
+    opts = { ...opts, system: rename(opts.system), user: rename(opts.user) };
+    mcp = {
+      config: { mcpServers: { ...(mcp?.config?.mcpServers || {}), [BRIDGE_SERVER]: bridge.server } },
+      allowedTools: [...(mcp?.allowedTools || []), bridge.allowedTool],
+    };
+  }
   const slot = opts.workerId || n.id;
   const ckSlot = opts.workerId ? `${n.id}/${opts.workerId}` : n.id;
   const ck = loadCheckpoint(ctx.runId, ckSlot);
@@ -659,6 +735,7 @@ async function agentLoop(
     ctx.log(`${label(n)}${opts.workerId ? ' (worker)' : ''} continues from its checkpoint: ${ck.step} tool round(s) already done are kept`, 'info', n.id);
     if (finalText) ctx.emit({ type: 'node:delta', nodeId: n.id, workerId: opts.workerId, text: finalText });
   }
+  try {
   for (let step = ck?.step || 0; step < maxSteps; step++) {
     if (step > 0) ctx.emit({ type: 'node:delta', nodeId: n.id, workerId: opts.workerId, text: '\n\n' });
     const snapshot = ctx.project ? currentProject(ctx) : undefined;
@@ -670,7 +747,8 @@ async function agentLoop(
       model,
       system: opts.system,
       messages,
-      tools: defs.length ? defs : undefined,
+      tools: defs.length && !bridge ? defs : undefined,
+      busy: bridge?.busy,
       temperature: opts.temperature,
       maxTokens: Number(n.data?.maxTokens) || undefined,
       signal: ctx.signal,
@@ -703,42 +781,14 @@ async function agentLoop(
     if (!res.toolCalls.length) break;
 
     messages.push({ role: 'assistant', content: res.text, toolCalls: res.toolCalls, raw: res.raw });
-    const results = await Promise.all(
-      res.toolCalls.map(async (call) => {
-        ctx.emit({ type: 'node:tool', nodeId: n.id, workerId: opts.workerId, call });
-        const impl = impls.find((t) => t.def.name === call.name);
-        try {
-          const projectTool = !!ctx.project && isProjectTool(call.name);
-          const editTool = !!ctx.project && isEditTool(call.name);
-          const runTool = canRun && call.name === RUN_TOOL_DEF.name;
-          if (!projectTool && !editTool && !runTool && !impl) throw new Error(`Tool ${call.name} is not enabled for this agent`);
-          if ('__invalid_json' in call.args) throw new Error('Arguments were not valid JSON; re-issue the call.');
-          let out: string;
-          if (runTool) {
-            // Its own copy of the project (dependencies installed there persist for the run; nothing flows back).
-            const dir = syncWorkingCopy(ctx.runId, currentProject(ctx), 'exec');
-            const r = await runInSandbox({ dir, command: String(call.args.command || ''), runtime: call.args.runtime, timeoutMs: (Number(call.args.timeout_seconds) || 180) * 1000, signal: ctx.signal });
-            ctx.log(`${label(n)} ran \`${String(call.args.command).slice(0, 80)}\` → ${r.timedOut ? 'timed out' : `exit ${r.exitCode}`}`, r.exitCode === 0 ? 'info' : 'warn', n.id);
-            out = formatSandboxResult(r);
-          } else if (editTool) {
-            const r = applyEditTool(currentProject(ctx), call.name, call.args);
-            ctx.emit({ type: 'node:file', nodeId: n.id, path: r.path, content: r.content });
-            out = r.message;
-          } else if (projectTool) out = stringifyResult(runProjectTool(currentProject(ctx), call.name, call.args));
-          else out = untrusted(impl!, stringifyResult(await impl!.run(call.args, ctx.signal, toolOpts(ctx, n))));
-          ctx.emit({ type: 'node:tool_result', nodeId: n.id, callId: call.id, result: out });
-          return { call, content: out };
-        } catch (e: any) {
-          const err = String(e?.message || e);
-          ctx.emit({ type: 'node:tool_result', nodeId: n.id, callId: call.id, error: err });
-          return { call, content: `ERROR: ${err}` };
-        }
-      }),
-    );
+    const results = await Promise.all(res.toolCalls.map(execCall));
     for (const r of results) messages.push({ role: 'tool', toolCallId: r.call.id, toolName: r.call.name, content: r.content });
     // Saved after every completed tool round: a restart or a stop continues from here.
     saveCheckpoint(ctx.runId, ckSlot, { messages, finalText, step: step + 1, providerId: provider.id });
     if (step === maxSteps - 2) messages.push({ role: 'user', content: 'Tool budget nearly exhausted. Write your final answer now without calling more tools.' });
+  }
+  } finally {
+    bridge?.close();
   }
   return finalText;
 }

@@ -1,5 +1,5 @@
 import clsx from 'clsx';
-import { Bot, Code2, Check, ChevronRight, Copy, Download, FileText, Globe, ListTree, Loader2, Square, Terminal, Coins, X, Hand } from 'lucide-react';
+import { Bot, Code2, FolderOpen, Check, ChevronRight, Copy, Download, FileText, Globe, ListTree, Loader2, Square, Terminal, Coins, X, Hand } from 'lucide-react';
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { bundleHtml, extractHtml } from '@shared/reducer.ts';
 import { CodeTab, useRunFiles } from './code/CodeTab';
@@ -8,9 +8,10 @@ import { fmtDuration, fmtTokens } from '@/lib/format';
 import type { Graph, GraphNode, NodeRunState, RunState } from '@/lib/types';
 import { NODE_META, TOOL_ICONS } from '@/canvas/meta';
 import { BrowserPreview } from './BrowserPreview';
+import { FilesTab } from './FilesTab';
 import { Button, Markdown, StatusBadge, toast } from './ui';
 
-export type RunTab = 'output' | 'preview' | 'code' | 'agents' | 'logs' | 'tokens';
+export type RunTab = 'output' | 'preview' | 'files' | 'code' | 'agents' | 'logs' | 'tokens';
 
 export function useNow(active: boolean) {
   const [now, setNow] = useState(Date.now());
@@ -93,6 +94,7 @@ export function RunPanel({
   const tabs: { key: RunTab; label: string; icon: any; hidden?: boolean; badge?: ReactNode }[] = [
     { key: 'output', label: 'Output', icon: FileText },
     { key: 'preview', label: 'Preview', icon: Globe, hidden: !hasPreview, badge: live.streaming ? <span className="size-1.5 rounded-full bg-lav-400 animate-pulse" /> : null },
+    { key: 'files', label: 'Files', icon: FolderOpen },
     {
       key: 'code',
       label: 'Code',
@@ -137,7 +139,7 @@ export function RunPanel({
         </div>
       )}
 
-      <div className={clsx('flex-1 min-h-0', tab === 'code' ? 'overflow-hidden' : 'overflow-auto')}>
+      <div className={clsx('flex-1 min-h-0', tab === 'code' || tab === 'files' ? 'overflow-hidden' : 'overflow-auto')}>
         {!run || !graph ? (
           <div className="h-full grid place-items-center text-[13px] text-ink-400">No run selected</div>
         ) : tab === 'output' ? (
@@ -146,6 +148,8 @@ export function RunPanel({
           <div className="h-full p-3">
             <BrowserPreview html={previewHtml} streaming={live.streaming} title={graph.nodes.find((n) => n.type === 'output')?.data?.title || 'preview'} />
           </div>
+        ) : tab === 'files' ? (
+          <FilesTab runId={runId} run={run} />
         ) : tab === 'code' ? (
           <CodeTab runId={runId} run={run} graph={graph} rf={rf} />
         ) : tab === 'agents' ? (

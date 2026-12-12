@@ -132,7 +132,7 @@ test('media pipeline runs a script, streams its log and registers new media', { 
   const lines: string[] = [];
   const r: any = await media.mediaToolImpl('u_owner')!.run({ program: 'script', script: 'make.py', args: ['voice.wav'] }, undefined, { userId: 'u_owner', runId: 'run_media', onLog: (l) => lines.push(l) });
   assert.equal(r.exitCode, 0, r.output);
-  assert.deepEqual(r.newMediaFiles, ['voice.wav']);
+  assert.deepEqual(r.newFiles, ['voice.wav']);
   assert.ok(lines.some((l) => /step 1|done/.test(l)));
   assert.ok(fs.existsSync(r.log));
   const arts = artifactsOfRun('u_owner', 'run_media');
@@ -404,4 +404,109 @@ test('a step not started yet can get another model while the run is going, and t
   assert.deepEqual(hits, ['B']);
   assert.equal(JSON.parse(get("SELECT graph_json FROM workflows WHERE id='wf_m'")!.graph_json).nodes[2].data.model, 'b-1');
   assert.throws(() => setRunNodeModel(id, 'u_owner', 'later', { providerId: 'prv_A', model: 'a-1' }), /done/);
+});
+
+test('tool bridge: Claude Code reaches Synapse tools through a local stdio MCP server', { timeout: 60_000 }, async () => {
+  const { default: express } = await import('express');
+  const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+  const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
+  const { bridgeRoutes, openBridge } = await import('../src/tools/bridge.ts');
+  const app = express();
+  app.use(express.json());
+  app.use('/api', bridgeRoutes);
+  const srv = app.listen(0, '127.0.0.1');
+  await new Promise((r) => srv.once('listening', r));
+  const port = (srv.address() as any).port;
+  const prev = process.env.PORT;
+  process.env.PORT = String(port);
+  const seen: any[] = [];
+  const b = openBridge([{ name: 'run_media_pipeline', description: 'test', parameters: { type: 'object', properties: { text: { type: 'string' } } } }], async (name, args) => {
+    seen.push([name, args]);
+    const busyDuringCall = b.busy();
+    return { result: `${String(args.text).toUpperCase()}:${busyDuringCall}` };
+  });
+  process.env.PORT = prev;
+  const client = new Client({ name: 't', version: '1' });
+  try {
+    await client.connect(new StdioClientTransport({ command: b.server.command, args: ['--disable-warning=ExperimentalWarning', ...b.server.args], env: { ...process.env, ...b.server.env } as any }));
+    const { tools } = await client.listTools();
+    assert.deepEqual(tools.map((t) => t.name), ['run_media_pipeline']);
+    const r: any = await client.callTool({ name: 'run_media_pipeline', arguments: { text: 'ok' } });
+    assert.equal(r.content[0].text, 'OK:true');
+    assert.deepEqual(seen, [['run_media_pipeline', { text: 'ok' }]]);
+    assert.equal(b.busy(), false);
+    // A closed bridge (the CLI call ended) no longer answers.
+    b.close();
+    const res = await fetch(`${b.server.env.SYNAPSE_BRIDGE_URL}/tools`);
+    assert.equal(res.status, 404);
+  } finally {
+    await client.close();
+    srv.close();
+  }
+});
+
+test('redo from a step: a completed run reruns that step and the ones after it, keeping the rest', { timeout: 30_000 }, async () => {
+  const http = await import('node:http');
+  const { rerunSteps, getLiveRun } = await import('../src/engine/executor.ts');
+  let n = 0;
+  const srv = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      n++;
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: `redone ${n}` }, finish_reason: 'stop' }] })}\n\n`);
+      res.end('data: [DONE]\n\n');
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+  sqlRun('UPDATE providers SET base_url=? WHERE id=?', `http://127.0.0.1:${(srv.address() as any).port}/v1`, 'prv_mock');
+  const agent = (id: string) => ({ id, type: 'agent', position: { x: 0, y: 0 }, data: { label: id, providerId: 'prv_mock', model: 'mock-1' } });
+  const graph = {
+    nodes: [{ id: 'tri', type: 'trigger', position: { x: 0, y: 0 }, data: { label: 'T' } }, agent('img'), agent('voice'), agent('edit')],
+    edges: [{ id: 'e1', source: 'tri', target: 'img' }, { id: 'e2', source: 'tri', target: 'voice' }, { id: 'e3', source: 'voice', target: 'edit' }, { id: 'e4', source: 'img', target: 'edit' }],
+  };
+  const done = (output: string) => ({ status: 'done', text: output, output, tools: [{ id: 'x', name: 'web_fetch', args: {} }], workers: {}, usage: { input: 0, output: 0 } });
+  const state = { runId: 'run_redo', status: 'completed', startedAt: Date.now(), usage: { input: 0, output: 0 }, logs: [], nodes: { tri: done('in'), img: done('280 images'), voice: done('blocked: tool missing'), edit: done('blocked') } };
+  sqlRun("INSERT INTO runs (id,user_id,workflow_name,trigger,status,input,graph_json,state_json,started_at) VALUES ('run_redo','u_owner','t','manual','completed','in',?,?,0)", JSON.stringify(graph), JSON.stringify(state));
+  assert.throws(() => rerunSteps('run_redo', 'u_other', ['voice']), /Not found/);
+  assert.throws(() => rerunSteps('run_redo', 'u_owner', ['nope']), /No such step/);
+  assert.deepEqual(rerunSteps('run_redo', 'u_owner', ['voice']).sort(), ['edit', 'voice']);
+  let st: any;
+  for (let i = 0; i < 200; i++) {
+    st = getLiveRun('run_redo')?.state;
+    if (st && !['running', 'waiting'].includes(st.status)) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  srv.close();
+  assert.equal(st.status, 'completed');
+  assert.equal(n, 2, 'only the redone steps called the model');
+  assert.equal(st.nodes.img.output, '280 images');
+  assert.match(st.nodes.voice.output, /^redone/);
+  assert.match(st.nodes.edit.output, /^redone/);
+});
+
+test('media file ops: read-only folders can be read (symlinks resolved) but never written; nested output files become artifacts', async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'synapse-ro-')));
+  const outDir = path.join(root, 'out');
+  const studio = path.join(root, 'studio');
+  const links = path.join(root, 'links');
+  fs.mkdirSync(path.join(studio, 'config'), { recursive: true });
+  fs.mkdirSync(links, { recursive: true });
+  fs.writeFileSync(path.join(studio, 'config', 'canal.json'), '{"voz":{"voice_id":"v1"}}');
+  fs.writeFileSync(path.join(root, 'secret.txt'), 'nope');
+  fs.symlinkSync(path.join(studio, 'config', 'canal.json'), path.join(links, 'canal.json'));
+  fs.symlinkSync(path.join(root, 'secret.txt'), path.join(links, 'escape.txt'));
+  sqlRun('UPDATE users SET settings_json=? WHERE id=?', JSON.stringify({ mediaPipeline: { enabled: true, outputDir: outDir, scriptDirs: [], readDirs: [studio, links] } }), 'u_owner');
+  sqlRun("INSERT INTO runs (id,user_id,workflow_name,trigger,status,graph_json,started_at) VALUES ('run_ro','u_owner','t','manual','running','{}',0)");
+  const t = media.mediaToolImpl('u_owner')!;
+  const opts = { userId: 'u_owner', runId: 'run_ro' };
+  assert.match(String(await t.run({ program: 'read_file', path: path.join(studio, 'config', 'canal.json') }, undefined, opts)), /v1/);
+  assert.match(String(await t.run({ program: 'read_file', path: path.join(links, 'canal.json') }, undefined, opts)), /v1/);
+  await assert.rejects(t.run({ program: 'read_file', path: path.join(links, 'escape.txt') }, undefined, opts), /read-only folder/);
+  await assert.rejects(t.run({ program: 'read_file', path: path.join(root, 'secret.txt') }, undefined, opts), /read-only folder/);
+  await assert.rejects(t.run({ program: 'write_file', path: path.join(studio, 'x.md'), content: 'x' }, undefined, opts), /stay inside the media output folder/);
+  await t.run({ program: 'write_file', path: 'canal-dark/05-x/imagens/c1/notes.md', content: '# hi' }, undefined, opts);
+  const arts = artifactsOfRun('u_owner', 'run_ro');
+  assert.deepEqual(arts.map((a) => [a.name, a.kind]), [['canal-dark/05-x/imagens/c1/notes.md', 'doc']]);
+  sqlRun("UPDATE users SET settings_json='{}' WHERE id='u_owner'");
 });

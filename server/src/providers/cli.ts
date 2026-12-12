@@ -74,6 +74,9 @@ const DRIVERS: Record<string, Driver> = {
     nativeSystem: true,
     nativeFiles: true,
     nativeMcp: true,
+    // Only the servers Synapse hands it: not the claude.ai connectors of the signed-in account. Bridged
+    // Synapse tools (renders) may run for hours.
+    env: { ENABLE_CLAUDEAI_MCP_SERVERS: 'false', MCP_TOOL_TIMEOUT: String(24 * 3600_000) },
     build: (model, prompt, system, x) => {
       // Built-in tools: none (or file tools confined to the working folder for patch runs); Skill when the
       // user's ~/.claude skills are loaded. MCP servers: only the ones Synapse generated a config for.
@@ -496,7 +499,7 @@ async function cliStreamOnce(p: ProviderRecord, o: StreamOptions): Promise<Strea
   const mcp = d.nativeMcp && o.mcp ? o.mcp : undefined;
   const note = [
     typeof d.note === 'function' ? d.note(native) : d.note || '',
-    mcp ? 'MCP tools from the configured servers are available to you directly: call them yourself when they help.' : '',
+    mcp ? 'MCP tools from the configured servers are available to you directly: call them yourself when they help. Synapse tools named in your instructions (run_media_pipeline, generate_image, web_fetch, ...) are the mcp__synapse__* tools.' : '',
     userSettings ? 'Your skills from ~/.claude/skills are available through the Skill tool. You cannot run shell commands here: when a skill says to run a script with Bash, use the run_media_pipeline tool instead if it is offered.' : '',
   ].filter(Boolean).join('\n');
   const system = [o.system, note, o.tools?.length ? toolProtocol(o.tools) : ''].filter(Boolean).join('\n\n');
@@ -547,6 +550,7 @@ async function spawnAndParse(p: ProviderRecord, o: StreamOptions, d: Driver, arg
     clearTimeout(idle);
     const limit = started ? ACTIVE_IDLE_TIMEOUT : IDLE_TIMEOUT;
     idle = setTimeout(() => {
+      if (o.busy?.()) return bump(); // waiting on a bridged tool call (a render can run for hours)
       error ||= started
         ? `${path.basename(argv0)} went quiet for ${limit / 60_000} minutes and was stopped`
         : `${path.basename(argv0)} produced no output for ${limit / 1000}s (is it signed in? try: ${d.loginHint})`;

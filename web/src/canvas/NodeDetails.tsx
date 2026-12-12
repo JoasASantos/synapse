@@ -6,6 +6,7 @@ import type { GraphNode, NodeRunState, RunState } from '@/lib/types';
 import { fmtDuration, fmtTokens } from '@/lib/format';
 import { Markdown, ModelPicker, StatusBadge, toast } from '@/components/ui';
 import { api } from '@/lib/api';
+import { announceRunRestarted } from '@/lib/useRunStream';
 import { NODE_META, TOOL_ICONS } from './meta';
 
 /** Side panel with everything a node did in a run: its instructions, full answer, workers, tool calls and tokens. */
@@ -24,6 +25,9 @@ export function NodeDetails({ node, run, runId, onClose, onPreview }: { node: Gr
         >
           {node.type === 'agent' && runId && run && ['running', 'waiting', 'failed', 'cancelled'].includes(run.status) && !['running', 'done'].includes(run.nodes[node.id]?.status || '') && (
             <ChangeModel key={node.id} node={node} runId={runId} />
+          )}
+          {node.type !== 'trigger' && runId && run && ['completed', 'failed', 'cancelled'].includes(run.status) && ['done', 'error', 'skipped'].includes(run.nodes[node.id]?.status || '') && (
+            <RedoStep key={`redo-${node.id}`} node={node} runId={runId} />
           )}
           <Body node={node} st={run?.nodes[node.id]} onClose={onClose} onPreview={onPreview} />
         </motion.aside>
@@ -219,6 +223,38 @@ function ChangeModel({ node, runId }: { node: GraphNode; runId: string }) {
         <input type="checkbox" className="accent-[#b79cff]" checked={save} onChange={(e) => setSave(e.target.checked)} />
         Also save it in the workflow (next runs and reuse in other projects)
       </label>
+    </div>
+  );
+}
+
+/** Redo this step and every step after it (the others are kept): for a step that finished but went wrong. */
+function RedoStep({ node, runId }: { node: GraphNode; runId: string }) {
+  const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const go = async () => {
+    setBusy(true);
+    try {
+      const r = await api.post<{ nodes: string[] }>(`/runs/${runId}/rerun`, { nodeIds: [node.id] });
+      toast(`Redoing ${r.nodes.length} step(s) — the others are kept`, 'ok');
+      announceRunRestarted(runId);
+    } catch (e: any) {
+      toast(e.message, 'error');
+    } finally {
+      setBusy(false);
+      setConfirm(false);
+    }
+  };
+  return (
+    <div className="mx-4 mt-3 flex items-center gap-2 shrink-0">
+      {confirm ? (
+        <>
+          <span className="text-[11.5px] text-ink-300 flex-1">Redo this step and every step after it?</span>
+          <button disabled={busy} onClick={go} className="h-7 px-2.5 rounded-md text-[12px] bg-lav-400/20 text-lav-100 hover:bg-lav-400/30">Redo</button>
+          <button onClick={() => setConfirm(false)} className="h-7 px-2.5 rounded-md text-[12px] text-ink-300 hover:bg-white/[0.06]">Cancel</button>
+        </>
+      ) : (
+        <button onClick={() => setConfirm(true)} className="h-7 px-2.5 rounded-md text-[12px] border border-white/[0.08] text-ink-200 hover:bg-white/[0.06]">Redo from this step</button>
+      )}
     </div>
   );
 }

@@ -362,7 +362,7 @@ export function CodeTab({ runId, run, graph, rf }: { runId: string | null; run: 
               />
             </div>
           )}
-          <MediaList list={media.list} active={curMedia?.id} onOpen={(a) => setMediaId(a.id)} />
+          <MediaList list={media.list.filter((a) => a.kind !== 'doc')} active={curMedia?.id} onOpen={(a) => setMediaId(a.id)} />
           <Tree nodes={tree} depth={0} active={active} open={filter ? new Set(shown.flatMap((f) => f.path.split('/').slice(0, -1).map((_, i, a) => a.slice(0, i + 1).join('/')))) : open} toggle={toggle} onOpen={openFile} />
         </div>
         <div className="border-t border-white/[0.05] px-3 py-2 text-[11px] text-ink-400 shrink-0">

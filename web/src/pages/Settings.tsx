@@ -236,7 +236,7 @@ interface MediaStatus {
   outputExists: boolean;
 }
 
-function MediaPipeline({ enabled, value, onSave }: { enabled: boolean; value: { outputDir?: string; scriptDirs?: string[]; timeoutMinutes?: number }; onSave: (v: any, msg: string) => Promise<boolean> }) {
+function MediaPipeline({ enabled, value, onSave }: { enabled: boolean; value: { outputDir?: string; scriptDirs?: string[]; readDirs?: string[]; timeoutMinutes?: number }; onSave: (v: any, msg: string) => Promise<boolean> }) {
   const [st, setSt] = useState<MediaStatus | null>(null);
   const load = () => api.get<MediaStatus>('/media/status').then(setSt).catch(() => {});
   const refreshTools = useApp((x) => x.refreshTools);
@@ -282,6 +282,19 @@ function MediaPipeline({ enabled, value, onSave }: { enabled: boolean; value: { 
               onBlur={(e) => {
                 const dirs = e.target.value.split('\n').map((x) => x.trim()).filter(Boolean);
                 if (dirs.join('\n') !== (value.scriptDirs || []).join('\n')) update({ scriptDirs: dirs.length ? dirs : undefined }, 'Script folders saved');
+              }}
+            />
+          </div>
+          <div>
+            <label className="label">Read-only folders (one per line: skill config, channel rules, earlier episodes; skill folders are included)</label>
+            <textarea
+              className="field mt-1.5 font-mono !text-[12px]"
+              rows={2}
+              defaultValue={(value.readDirs || []).join('\n')}
+              placeholder="~/papo-de-cyber-studio"
+              onBlur={(e) => {
+                const dirs = e.target.value.split('\n').map((x) => x.trim()).filter(Boolean);
+                if (dirs.join('\n') !== (value.readDirs || []).join('\n')) update({ readDirs: dirs.length ? dirs : undefined }, 'Read-only folders saved');
               }}
             />
           </div>

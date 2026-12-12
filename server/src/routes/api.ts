@@ -2,7 +2,7 @@ import { Router, type Request, type Response } from 'express';
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import { all, get, id as newId, now, parse, run as sqlRun } from '../db.ts';
-import { cancelRun, decideApproval, getLiveRun, resumeRunById, setRunNodeModel, startRun, subscribe } from '../engine/executor.ts';
+import { cancelRun, decideApproval, getLiveRun, resumeRunById, rerunSteps, setRunNodeModel, startRun, subscribe } from '../engine/executor.ts';
 import { layoutGraph, planWorkflow } from '../engine/planner.ts';
 import { applyWorkspaceChange, baseFilesOf, commitEdit, commitRun, consolidateMemory, rememberRun, ensureWorkspace, latestProject, memoryBlock, projectFiles, projectNotes, projectTree, sessionDigest, workspaceFiles, type FileChange } from '../engine/project.ts';
 import type { RunEvent } from '../engine/reducer.ts';
@@ -23,6 +23,7 @@ import { encrypt, hashPassword, requireAuth, signToken, userIdOf, verifyPassword
 import { toolCatalog } from '../tools/index.ts';
 import { userToolset } from '../tools/registry.ts';
 import { mcpRoutes, mcpPublic } from './mcp.ts';
+import { bridgeRoutes } from '../tools/bridge.ts';
 import type { Graph } from '../types.ts';
 
 export const api = Router();
@@ -94,6 +95,7 @@ api.post('/hooks/:workflowId/:token', wrap((req, res) => {
   res.json({ runId });
 }));
 
+api.use(bridgeRoutes); // Claude Code's tool bridge: localhost + per-call token
 api.use(mcpPublic); // OAuth callback and signed media URLs: no Authorization header there
 api.use(requireAuth);
 api.use(library);
@@ -610,21 +612,49 @@ api.get('/runs/:id/stream', (req, res) => {
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders();
-  const lr = getLiveRun(r.id);
   const write = (o: unknown) => res.write(JSON.stringify(o) + '\n');
-  write({ type: 'snapshot', state: lr?.state || parse(r.state_json, {}), graph: parse(r.graph_json, {}) });
-  if (!lr || ['completed', 'failed', 'cancelled'].includes(lr.state.status)) return res.end();
+  const FINAL = ['completed', 'failed', 'cancelled'];
+  let unsub = () => {};
+  let closed = false;
+  let wait: NodeJS.Timeout | undefined;
   const ping = setInterval(() => write({ type: 'ping' }), 15000);
-  const unsub = subscribe(r.id, (e: RunEvent) => {
-    write(e);
-    if (e.type === 'run:done') {
-      clearInterval(ping);
-      unsub();
-      res.end();
-    }
-  });
-  req.on('close', () => {
+  const finish = () => {
+    closed = true;
     clearInterval(ping);
+    clearInterval(wait);
+    unsub();
+    res.end();
+  };
+  const attach = (): boolean => {
+    const lr = getLiveRun(r.id);
+    if (lr) {
+      write({ type: 'snapshot', state: lr.state, graph: lr.graph || parse(r.graph_json, {}) });
+      if (FINAL.includes(lr.state.status)) return finish(), true;
+      unsub = subscribe(r.id, (e: RunEvent) => {
+        write(e);
+        if (e.type === 'run:done') finish();
+      });
+      return true;
+    }
+    const row = get('SELECT status, state_json, graph_json FROM runs WHERE id=?', r.id);
+    if (!row || FINAL.includes(row.status)) {
+      write({ type: 'snapshot', state: parse(row?.state_json || r.state_json, {}), graph: parse(row?.graph_json || r.graph_json, {}) });
+      return finish(), true;
+    }
+    return false;
+  };
+  // Not live yet but not finished either (the server just restarted and is about to resume it): show the
+  // saved state and wait for the run to come back instead of closing (the page would think it is stuck).
+  if (!attach()) {
+    write({ type: 'snapshot', state: parse(r.state_json, {}), graph: parse(r.graph_json, {}) });
+    wait = setInterval(() => {
+      if (!closed && attach()) clearInterval(wait);
+    }, 2000);
+  }
+  req.on('close', () => {
+    closed = true;
+    clearInterval(ping);
+    clearInterval(wait);
     unsub();
   });
 });
@@ -640,6 +670,16 @@ api.patch('/runs/:id/nodes/:nodeId', wrap((req, res) => {
   const b = z.object({ providerId: z.string().max(80).optional(), model: z.string().max(200).optional(), saveToWorkflow: z.boolean().optional() }).parse(req.body);
   try {
     res.json(setRunNodeModel(String(req.params.id), userIdOf(req), String(req.params.nodeId), { providerId: b.providerId, model: b.model }, b.saveToWorkflow));
+  } catch (e: any) {
+    res.status(/not found/i.test(e.message) ? 404 : 400).json({ error: e.message });
+  }
+}));
+
+/** Redo the given steps (and everything after them) of a finished or stopped run, keeping the other steps. */
+api.post('/runs/:id/rerun', wrap((req, res) => {
+  const b = z.object({ nodeIds: z.array(z.string().max(80)).min(1).max(200) }).parse(req.body);
+  try {
+    res.json({ ok: true, nodes: rerunSteps(String(req.params.id), userIdOf(req), b.nodeIds) });
   } catch (e: any) {
     res.status(/not found/i.test(e.message) ? 404 : 400).json({ error: e.message });
   }

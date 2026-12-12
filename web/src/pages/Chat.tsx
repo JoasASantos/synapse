@@ -11,7 +11,7 @@ import { SessionSidebar } from '@/components/SessionSidebar';
 import { Composer, KIND_ICON, fmtSize } from '@/components/Composer';
 import { fmtIn, fmtWhen } from '@/components/ScheduleEditor';
 import { auth } from '@/lib/api';
-import { useRunStream } from '@/lib/useRunStream';
+import { announceRunRestarted, useRunStream } from '@/lib/useRunStream';
 import { GraphView } from '@/canvas/GraphView';
 import { NODE_META } from '@/canvas/meta';
 import { RunHeader, RunPanel, useLiveHtml, useNow, type RunTab } from '@/components/RunPanel';
@@ -260,6 +260,19 @@ export function ChatPage() {
     }
   };
 
+  // Redo a run from one of its steps (even a completed run whose later steps went wrong): earlier steps are kept.
+  const redoFrom = async (runId: string, nodeId: string) => {
+    try {
+      const r = await api.post<{ nodes: string[] }>(`/runs/${runId}/rerun`, { nodeIds: [nodeId] });
+      announceRunRestarted(runId);
+      setActiveRunId(runId);
+      setTab('canvas');
+      toast(`Redoing ${r.nodes.length} step(s) from there — earlier steps are kept`, 'ok');
+    } catch (e: any) {
+      toast(e.message, 'error');
+    }
+  };
+
   const resumeRun = async (runId: string) => {
     try {
       await api.post(`/runs/${runId}/resume`);
@@ -327,7 +340,7 @@ export function ChatPage() {
         <div ref={scroller} className="flex-1 overflow-auto px-4 py-5 space-y-5">
           {!messages.length && !planning && <EmptyChat onPick={(t) => send(t)} />}
           {messages.map((m) => (
-            <Message key={m.id} m={m} active={m.meta.runId === activeRunId} liveState={m.meta.runId === activeRunId ? live.state : null} runs={session?.runs || []} onSelectRun={(id) => { setActiveRunId(id); setTab('canvas'); }} onRerun={rerun} onApprove={approve} onResend={() => send(m.content)} onEdit={() => setInput(m.content)} onResume={resumeRun} />
+            <Message key={m.id} m={m} active={m.meta.runId === activeRunId} liveState={m.meta.runId === activeRunId ? live.state : null} liveGraph={m.meta.runId === activeRunId ? live.graph : null} onRedo={redoFrom} runs={session?.runs || []} onSelectRun={(id) => { setActiveRunId(id); setTab('canvas'); }} onRerun={rerun} onApprove={approve} onResend={() => send(m.content)} onEdit={() => setInput(m.content)} onResume={resumeRun} />
           ))}
           {planning && <PlanningBubble text={planning.text} />}
         </div>
@@ -488,6 +501,8 @@ function Message({
   m,
   active,
   liveState,
+  liveGraph,
+  onRedo,
   runs,
   onSelectRun,
   onRerun,
@@ -502,6 +517,8 @@ function Message({
   m: ChatMessage;
   active: boolean;
   liveState: RunState | null;
+  liveGraph: Graph | null;
+  onRedo: (runId: string, nodeId: string) => void;
   runs: RunSummary[];
   onSelectRun: (id: string) => void;
   onRerun: () => void;
@@ -628,7 +645,7 @@ function Message({
             </div>
           </div>
         )}
-        {m.meta.runId && <RunCard runId={m.meta.runId} active={active} state={liveState} summary={runs.find((r) => r.id === m.meta.runId)} onSelect={() => onSelectRun(m.meta.runId!)} onApprove={onApprove} onResume={() => onResume(m.meta.runId!)} />}
+        {m.meta.runId && <RunCard runId={m.meta.runId} active={active} state={liveState} summary={runs.find((r) => r.id === m.meta.runId)} onSelect={() => onSelectRun(m.meta.runId!)} onApprove={onApprove} onResume={() => onResume(m.meta.runId!)} graph={liveGraph} onRedo={(nodeId) => onRedo(m.meta.runId!, nodeId)} />}
         {m.meta.usage && (
           <div className="flex items-center gap-2 text-[10.5px] text-ink-500">
             <span className="font-mono">planner · {m.meta.model}</span>
@@ -640,7 +657,8 @@ function Message({
   );
 }
 
-function RunCard({ runId, active, state, summary, onSelect, onApprove, onResume }: { runId: string; active: boolean; state: RunState | null; summary?: RunSummary; onSelect: () => void; onApprove: (nodeId: string, ok: boolean) => void; onResume: () => void }) {
+function RunCard({ runId, active, state, summary, onSelect, onApprove, onResume, graph, onRedo }: { runId: string; active: boolean; state: RunState | null; summary?: RunSummary; onSelect: () => void; onApprove: (nodeId: string, ok: boolean) => void; onResume: () => void; graph: Graph | null; onRedo: (nodeId: string) => void }) {
+  const [redoOpen, setRedoOpen] = useState(false);
   const status = state?.status || summary?.status || 'running';
   const isLive = status === 'running' || status === 'waiting';
   const now = useNow(isLive && active);
@@ -685,6 +703,39 @@ function RunCard({ runId, active, state, summary, onSelect, onApprove, onResume 
             Resume
           </Button>
           <span className="text-[11px] text-ink-400">Keeps the {state ? Object.values(state.nodes).filter((n) => n.status === 'done').length : ''} finished steps and runs the failed and skipped ones; an interrupted step continues from its checkpoint.</span>
+        </div>
+      )}
+      {active && state && graph && !isLive && (
+        <div className="mt-2.5" onClick={(e) => e.stopPropagation()}>
+          <Button size="sm" variant="ghost" icon={<RotateCw className="size-3" />} onClick={() => setRedoOpen((o) => !o)}>
+            Redo from a step…
+          </Button>
+          {redoOpen && (
+            <div className="mt-1.5 rounded-lg border border-white/[0.07] bg-ink-900/60 p-1 max-h-[260px] overflow-auto">
+              <div className="px-2 py-1 text-[11px] text-ink-400">Runs the chosen step and everything after it again; earlier steps are kept.</div>
+              {[...graph.nodes]
+                .filter((n) => n.type !== 'trigger' && ['done', 'error', 'skipped'].includes(state.nodes[n.id]?.status || ''))
+                .sort((a, b) => a.position.x - b.position.x || a.position.y - b.position.y)
+                .map((n) => {
+                  const st = state.nodes[n.id]?.status;
+                  const meta = NODE_META[n.type];
+                  return (
+                    <button
+                      key={n.id}
+                      onClick={() => {
+                        setRedoOpen(false);
+                        onRedo(n.id);
+                      }}
+                      className="w-full flex items-center gap-2 h-7 px-2 rounded-md text-[12px] text-ink-100 hover:bg-white/[0.06] text-left"
+                    >
+                      <meta.icon className="size-3 shrink-0" style={{ color: meta.color }} />
+                      <span className="truncate">{n.data.label}</span>
+                      <span className={clsx('ml-auto text-[10.5px]', st === 'error' ? 'text-bad' : st === 'skipped' ? 'text-ink-500' : 'text-ok')}>{st}</span>
+                    </button>
+                  );
+                })}
+            </div>
+          )}
         </div>
       )}
     </div>

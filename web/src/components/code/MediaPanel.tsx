@@ -29,7 +29,7 @@ export function useArtifacts(scope: string | null, live: boolean) {
   return { list, remove };
 }
 
-const KIND_ICON = { video: { icon: FileVideo, color: '#f472b6' }, audio: { icon: FileAudio, color: '#5ee08f' }, image: { icon: FileImage, color: '#7cc7ff' }, text: { icon: FileText, color: '#8e8e98' } };
+export const KIND_ICON = { video: { icon: FileVideo, color: '#f472b6' }, audio: { icon: FileAudio, color: '#5ee08f' }, image: { icon: FileImage, color: '#7cc7ff' }, text: { icon: FileText, color: '#8e8e98' }, doc: { icon: FileText, color: '#c4b5fd' } };
 export const fmtSize = (n: number) => (n > 1 << 30 ? `${(n / (1 << 30)).toFixed(2)} GB` : n > 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
 
 export function MediaList({ list, active, onOpen }: { list: Artifact[]; active?: string; onOpen: (a: Artifact) => void }) {

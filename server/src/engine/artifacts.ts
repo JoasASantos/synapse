@@ -16,17 +16,22 @@ export const MEDIA_TYPES: Record<string, string> = {
   png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml',
   srt: 'text/plain', vtt: 'text/vtt',
 };
+/** Text deliverables (scripts, scene lists, reports, diagrams) listed next to the media in a run's Files. */
+export const DOC_TYPES: Record<string, string> = {
+  md: 'text/markdown', txt: 'text/plain', json: 'application/json', html: 'text/html', csv: 'text/csv', pdf: 'application/pdf', ass: 'text/plain',
+};
 const EXT_OF: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp', 'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/mpeg': 'mp3', 'audio/mp4': 'm4a', 'audio/ogg': 'ogg', 'video/mp4': 'mp4', 'video/webm': 'webm' };
 
-export const mimeOf = (file: string) => MEDIA_TYPES[path.extname(file).slice(1).toLowerCase()];
-export const isMedia = (file: string) => !!mimeOf(file);
+export const mimeOf = (file: string) => { const e = path.extname(file).slice(1).toLowerCase(); return MEDIA_TYPES[e] || DOC_TYPES[e]; };
+export const isMedia = (file: string) => !!MEDIA_TYPES[path.extname(file).slice(1).toLowerCase()];
+export const isOutputFile = (file: string) => !!mimeOf(file);
 
 export interface ArtifactOut {
   id: string;
   runId: string | null;
   name: string;
   mime: string;
-  kind: 'video' | 'audio' | 'image' | 'text';
+  kind: 'video' | 'audio' | 'image' | 'text' | 'doc';
   size: number;
   source: string;
   createdAt: number;
@@ -37,7 +42,8 @@ export interface ArtifactOut {
   location: string;
 }
 
-const kindOf = (mime: string): ArtifactOut['kind'] => (mime.startsWith('video/') ? 'video' : mime.startsWith('audio/') ? 'audio' : mime.startsWith('image/') ? 'image' : 'text');
+const kindOf = (mime: string): ArtifactOut['kind'] =>
+  mime.startsWith('video/') ? 'video' : mime.startsWith('audio/') ? 'audio' : mime.startsWith('image/') ? 'image' : Object.values(DOC_TYPES).includes(mime) ? 'doc' : 'text';
 
 /** Record a file on disk as an artifact of a run (idempotent per run + path). */
 export function registerArtifact(o: { userId: string; runId?: string | null; file: string; name?: string; source?: string }): string | null {
@@ -103,7 +109,7 @@ export function removeArtifact(userId: string, id: string) {
 }
 
 /** Media files (recursively, a few levels) with their modification times — to see what a command produced. */
-export function snapshotMedia(dir: string, depth = 3): Map<string, number> {
+export function snapshotMedia(dir: string, depth = 3, withDocs = false): Map<string, number> {
   const seen = new Map<string, number>();
   const walk = (d: string, level: number) => {
     let entries: fs.Dirent[];
@@ -117,7 +123,7 @@ export function snapshotMedia(dir: string, depth = 3): Map<string, number> {
       const p = path.join(d, e.name);
       if (e.isDirectory()) {
         if (level < depth) walk(p, level + 1);
-      } else if (e.isFile() && isMedia(e.name)) {
+      } else if (e.isFile() && (withDocs ? isOutputFile(e.name) : isMedia(e.name))) {
         try {
           seen.set(p, fs.statSync(p).mtimeMs);
         } catch {}

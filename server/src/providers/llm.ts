@@ -19,6 +19,8 @@ export interface StreamOptions {
   nativeFiles?: boolean;
   /** CLIs with their own MCP client (Claude Code): the servers to load and the tools allowed. */
   mcp?: { config: any; allowedTools: string[] };
+  /** True while a tool the CLI called through Synapse's bridge is running: the CLI is waiting, not stuck. */
+  busy?: () => boolean;
 }
 
 export interface StreamResult {
