@@ -8,7 +8,8 @@ import { test, after } from 'node:test';
 const { run: sqlRun } = await import('../src/db.ts');
 const mcp = await import('../src/tools/mcp.ts');
 const { userToolset } = await import('../src/tools/registry.ts');
-const { artifactsOfRun } = await import('../src/engine/artifacts.ts');
+const artifactsMod = await import('../src/engine/artifacts.ts');
+const { artifactsOfRun } = artifactsMod;
 const { runLimits } = await import('../src/engine/executor.ts');
 const media = await import('../src/tools/media.ts');
 const cli = await import('../src/providers/cli.ts');
@@ -509,6 +510,24 @@ test('media file ops: read-only folders can be read (symlinks resolved) but neve
   const arts = artifactsOfRun('u_owner', 'run_ro');
   assert.deepEqual(arts.map((a) => [a.name, a.kind]), [['canal-dark/05-x/imagens/c1/notes.md', 'doc']]);
   sqlRun("UPDATE users SET settings_json='{}' WHERE id='u_owner'");
+});
+
+test('snapshotMedia follows symlinked folders (once) and sees a file rewritten in place', () => {
+  const { snapshotMedia } = artifactsMod;
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'synapse-snap-')));
+  const real = path.join(root, 'real', 'ep', 'imagens');
+  fs.mkdirSync(real, { recursive: true });
+  fs.mkdirSync(path.join(root, 'out'));
+  fs.symlinkSync(path.join(root, 'real'), path.join(root, 'out', 'canal'));
+  fs.symlinkSync(path.join(root, 'out'), path.join(root, 'real', 'loop')); // a cycle must not hang or duplicate
+  const mp4 = path.join(real, '..', 'final.mp4');
+  fs.writeFileSync(mp4, 'a');
+  const before = snapshotMedia(path.join(root, 'out'), 8, true);
+  const key = path.join(root, 'out', 'canal', 'ep', 'final.mp4');
+  assert.ok(before.has(key));
+  fs.writeFileSync(mp4, 'abc'); // same mtime is possible on a fast rewrite: the size still differs
+  const after = snapshotMedia(path.join(root, 'out'), 8, true);
+  assert.notEqual(after.get(key), before.get(key));
 });
 
 test('tool bridge: a call longer than one long-poll answers each poll once (no double reply)', { timeout: 30_000 }, async () => {

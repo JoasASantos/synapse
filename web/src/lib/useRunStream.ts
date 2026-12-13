@@ -61,13 +61,34 @@ export function useRunStream(runId: string | null | undefined): LiveRun {
       if (!batch.length || cancelled) return;
       setView((v) => (v.state ? { ...v, state: applyBatch(v.state, batch), live: !batch.some((e) => e.type === 'run:done') && v.live } : v));
     };
+    // requestAnimationFrame never fires in a hidden tab: fall back to a timer so the view keeps up.
+    const schedule = () => {
+      if (frame.current) return;
+      frame.current = document.hidden ? (setTimeout(flush, 250) as unknown as number) : requestAnimationFrame(flush);
+    };
 
     let live = false;
+    let current: AbortController | null = null;
     const connect = async (attempt = 0): Promise<void> => {
+      // Each connection has its own abort, so a silent one (half-open socket, sleeping laptop, a proxy that kept
+      // the page side open while the server died) can be dropped and redone: the server pings every 15 s.
+      const conn = new AbortController();
+      current = conn;
+      const onOuter = () => conn.abort();
+      ctrl.signal.addEventListener('abort', onOuter);
+      let stalled = false;
+      let last = Date.now();
+      const watchdog = setInterval(() => {
+        if (Date.now() - last > 45_000) {
+          stalled = true;
+          conn.abort();
+        }
+      }, 5000);
       try {
         await streamNdjson(`/runs/${runId}/stream`, {
-          signal: ctrl.signal,
+          signal: conn.signal,
           onLine: (o) => {
+            last = Date.now();
             if (o.type === 'ping') return;
             if (o.type === 'snapshot') {
               attempt = 0; // connected: a later drop starts the backoff over
@@ -79,23 +100,43 @@ export function useRunStream(runId: string | null | undefined): LiveRun {
             }
             if (o.type === 'run:done') live = false;
             queue.current.push(o as RunEvent);
-            if (!frame.current) frame.current = requestAnimationFrame(flush);
+            schedule();
           },
         });
         // Stream closed while the run is still live (proxy timeout, server restart): reconnect; the snapshot restores state.
         if (live && !cancelled) setTimeout(() => connect(attempt + 1), Math.min(800 * 2 ** attempt, 10_000));
       } catch (e: any) {
-        if (cancelled || e?.name === 'AbortError') return;
+        if (cancelled) return;
+        if (stalled || (e?.name === 'AbortError' && current !== conn)) {
+          if (stalled && current === conn) setTimeout(() => connect(attempt + 1), 500);
+          return;
+        }
+        if (e?.name === 'AbortError') return;
         // Keep trying while the run may still be going (server restarting); a finished run gives up after a while.
         if (live || attempt < 20) setTimeout(() => connect(attempt + 1), Math.min(1000 + attempt * 500, 10_000));
         else setView((v) => ({ ...v, error: String(e?.message || e) }));
+      } finally {
+        clearInterval(watchdog);
+        ctrl.signal.removeEventListener('abort', onOuter);
       }
     };
     connect();
+    // Coming back to the tab (or waking the laptop) on a live run: reconnect at once for a fresh snapshot.
+    const onVisible = () => {
+      if (!document.hidden && live && !cancelled) {
+        current?.abort();
+        connect();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
     return () => {
       cancelled = true;
+      document.removeEventListener('visibilitychange', onVisible);
       ctrl.abort();
-      if (frame.current) cancelAnimationFrame(frame.current);
+      if (frame.current) {
+        cancelAnimationFrame(frame.current);
+        clearTimeout(frame.current);
+      }
       frame.current = 0;
       queue.current = [];
     };

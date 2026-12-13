@@ -111,9 +111,14 @@ export function removeArtifact(userId: string, id: string) {
 /** Media files (recursively, a few levels) with their modification times — to see what a command produced. */
 export function snapshotMedia(dir: string, depth = 3, withDocs = false): Map<string, number> {
   const seen = new Map<string, number>();
+  // Folders are often symlinks (an output dir that links each channel elsewhere): follow them, once each.
+  const visited = new Set<string>();
   const walk = (d: string, level: number) => {
     let entries: fs.Dirent[];
     try {
+      const real = fs.realpathSync(d);
+      if (visited.has(real)) return;
+      visited.add(real);
       entries = fs.readdirSync(d, { withFileTypes: true });
     } catch {
       return;
@@ -121,11 +126,23 @@ export function snapshotMedia(dir: string, depth = 3, withDocs = false): Map<str
     for (const e of entries) {
       if (e.name.startsWith('.') || e.name === 'node_modules') continue;
       const p = path.join(d, e.name);
-      if (e.isDirectory()) {
-        if (level < depth) walk(p, level + 1);
-      } else if (e.isFile() && (withDocs ? isOutputFile(e.name) : isMedia(e.name))) {
+      let isDir = e.isDirectory();
+      let isFile = e.isFile();
+      if (e.isSymbolicLink()) {
         try {
-          seen.set(p, fs.statSync(p).mtimeMs);
+          const st = fs.statSync(p);
+          isDir = st.isDirectory();
+          isFile = st.isFile();
+        } catch {
+          continue;
+        }
+      }
+      if (isDir) {
+        if (level < depth) walk(p, level + 1);
+      } else if (isFile && (withDocs ? isOutputFile(e.name) : isMedia(e.name))) {
+        try {
+          const st = fs.statSync(p);
+          seen.set(p, st.mtimeMs + st.size / 1e12);
         } catch {}
       }
       if (seen.size > 20_000) return;
