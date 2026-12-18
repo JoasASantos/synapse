@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      width: 320px;
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+      background: #0f0f14;
+      color: #e4e4eb;
+      padding: 20px;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 20px;
+    }
+    .header svg { width: 28px; height: 28px; }
+    .header h1 { font-size: 15px; font-weight: 600; letter-spacing: 0.02em; }
+    .status {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 14px;
+      border-radius: 10px;
+      background: rgba(255,255,255,0.04);
+      margin-bottom: 16px;
+      font-size: 13px;
+    }
+    .dot {
+      width: 8px; height: 8px;
+      border-radius: 50%;
+      background: #6b7280;
+      flex-shrink: 0;
+    }
+    .dot.on { background: #22c55e; }
+    label {
+      display: block;
+      font-size: 11px;
+      font-weight: 500;
+      color: #9ca3af;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      margin-bottom: 6px;
+    }
+    input {
+      width: 100%;
+      padding: 9px 12px;
+      border-radius: 8px;
+      border: 1px solid rgba(255,255,255,0.08);
+      background: rgba(255,255,255,0.04);
+      color: #e4e4eb;
+      font-size: 13px;
+      outline: none;
+      margin-bottom: 14px;
+      transition: border-color 0.15s;
+    }
+    input:focus { border-color: #b79cff; }
+    input::placeholder { color: #4b5563; }
+    .actions { display: flex; gap: 8px; }
+    button {
+      flex: 1;
+      padding: 9px 0;
+      border-radius: 8px;
+      border: none;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.15s, opacity 0.15s;
+    }
+    .btn-primary {
+      background: #b79cff;
+      color: #0f0f14;
+    }
+    .btn-primary:hover { background: #c9b3ff; }
+    .btn-secondary {
+      background: rgba(255,255,255,0.06);
+      color: #9ca3af;
+    }
+    .btn-secondary:hover { background: rgba(255,255,255,0.1); color: #e4e4eb; }
+    .info {
+      margin-top: 16px;
+      font-size: 11px;
+      color: #6b7280;
+      text-align: center;
+      line-height: 1.5;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <svg viewBox="0 0 24 24" fill="none">
+      <circle cx="12" cy="12" r="10" stroke="#b79cff" stroke-width="1.5"/>
+      <path d="M8 12h8M12 8v8" stroke="#b79cff" stroke-width="1.5" stroke-linecap="round"/>
+    </svg>
+    <h1>Synapse Browser Control</h1>
+  </div>
+
+  <div class="status" id="status">
+    <span class="dot" id="dot"></span>
+    <span id="statusText">Checking…</span>
+  </div>
+
+  <label>Server URL</label>
+  <input id="serverUrl" type="text" placeholder="ws://127.0.0.1:8787/ws/browser" spellcheck="false">
+
+  <label>Token (optional)</label>
+  <input id="token" type="password" placeholder="API token">
+
+  <div class="actions">
+    <button class="btn-primary" id="connectBtn">Connect</button>
+    <button class="btn-secondary" id="disconnectBtn">Disconnect</button>
+  </div>
+
+  <div class="info">
+    Works with Synapse workflows, Claude Code, and OpenCode.<br>
+    Manifest V3 · Chrome &amp; Firefox
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

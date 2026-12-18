@@ -1,6 +1,8 @@
 import express from 'express';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
+import { attachBrowserBridge } from './browser-bridge.ts';
 import { ensureAdmin } from './bootstrap.ts';
 import { run as sqlRun } from './db.ts';
 import { resumeInterruptedRuns } from './engine/executor.ts';
@@ -44,7 +46,10 @@ for (const sig of ['SIGTERM', 'SIGINT'] as const)
     process.exit(0);
   });
 
-app.listen(port, host, () => {
+const server = http.createServer(app);
+attachBrowserBridge(server);
+
+server.listen(port, host, () => {
   console.log(`⚡ Synapse API listening on http://${host}:${port}`);
   startScheduler();
   resumeInterruptedRuns();

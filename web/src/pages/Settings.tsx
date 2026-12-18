@@ -1,24 +1,39 @@
 import { useEffect, useState, type ReactNode } from 'react';
+import clsx from 'clsx';
+import { User as UserIcon, Cpu, Image, Film, Bell, Gauge, Shield, Bot, ArrowLeftRight, Lock, X } from 'lucide-react';
 import { api } from '@/lib/api';
 import { useApp } from '@/lib/store';
 import type { User } from '@/lib/types';
-import { PageHeader } from '@/components/Shell';
 import { Button, ModelPicker, Select, TeamPicker, Toggle, toast } from '@/components/ui';
 
 function Section({ title, sub, children }: { title: string; sub?: string; children: ReactNode }) {
   return (
-    <div className="panel p-5 grid grid-cols-[220px_1fr] gap-6">
+    <div className="space-y-4">
       <div>
-        <div className="text-[13.5px] font-medium text-ink-50">{title}</div>
-        {sub && <div className="text-[12px] text-ink-400 mt-1 leading-snug">{sub}</div>}
+        <div className="text-[15px] font-semibold text-ink-50">{title}</div>
+        {sub && <div className="text-[12px] text-ink-400 mt-1 leading-snug max-w-xl">{sub}</div>}
       </div>
       <div className="space-y-3">{children}</div>
     </div>
   );
 }
 
-export function SettingsPage() {
+type SettingsTab = 'profile' | 'execution' | 'models' | 'media' | 'notifications' | 'limits' | 'network' | 'image';
+
+const TABS: { id: SettingsTab; label: string; icon: typeof UserIcon }[] = [
+  { id: 'profile', label: 'Profile & Password', icon: UserIcon },
+  { id: 'models', label: 'Models', icon: Bot },
+  { id: 'execution', label: 'Code Execution', icon: Cpu },
+  { id: 'image', label: 'Image Generation', icon: Image },
+  { id: 'media', label: 'Media Pipeline', icon: Film },
+  { id: 'notifications', label: 'Notifications', icon: Bell },
+  { id: 'limits', label: 'Run Limits', icon: Gauge },
+  { id: 'network', label: 'Network Access', icon: Shield },
+];
+
+export function SettingsPage({ initialTab }: { initialTab?: SettingsTab } = {}) {
   const { user, setUser } = useApp();
+  const [tab, setTab] = useState<SettingsTab>(initialTab || 'profile');
   const [name, setName] = useState(user?.name || '');
   const [cur, setCur] = useState('');
   const [next, setNext] = useState('');
@@ -37,103 +52,164 @@ export function SettingsPage() {
   useEffect(() => {
     api.get<{ ok: boolean; detail: string }>('/sandbox/status').then(setSandbox).catch(() => {});
   }, []);
+
   return (
-    <div className="h-full overflow-auto">
-      <div className="max-w-[860px] mx-auto px-8 py-9 space-y-4">
-        <PageHeader title="Settings" />
-        <Section title="Profile">
-          <div>
-            <label className="label">Name</label>
-            <input className="field mt-1.5" value={name} onChange={(e) => setName(e.target.value)} />
-          </div>
-          <div>
-            <label className="label">Email</label>
-            <input className="field mt-1.5 opacity-60" value={user?.email} disabled />
-          </div>
-          <Button variant="primary" onClick={() => save({ name }, 'Profile saved')}>
-            Save
-          </Button>
-        </Section>
-        <Section title="Code execution" sub="In project chats, agents can install dependencies and run tests or builds in a throwaway Docker container (2 CPUs, 2 GB, time-limited) that only sees a copy of the project.">
-          <div className="flex items-center gap-2 text-[13px]">
-            <span className={`size-2 rounded-full ${sandbox?.ok ? 'bg-ok' : 'bg-warn'}`} />
-            {sandbox === null ? 'Checking…' : sandbox.ok ? `Available · ${sandbox.detail}` : 'Not available — start Docker (Docker Desktop on macOS) to let agents run code.'}
-          </div>
-          {sandbox && !sandbox.ok && <div className="text-[11.5px] text-ink-500 font-mono">{sandbox.detail}</div>}
-        </Section>
-        <HostAccess />
-        <ImageGeneration value={(s as any).imageGen || {}} onSave={(v, msg) => save({ settings: { imageGen: v } }, msg)} />
-        <MediaPipeline enabled={(s as any).mediaPipeline?.enabled === true} value={(s as any).mediaPipeline || {}} onSave={(v, msg) => save({ settings: { mediaPipeline: v } }, msg)} />
-        <Notifications appUrl={(s as any).appUrl} onAppUrl={(v) => save({ settings: { appUrl: v } }, 'Link address saved')} />
-        <Section title="Run limits" sub="Guard rails for every run, including scheduled ones. A run that goes over is stopped and marked failed, keeping what it finished. Tokens count fresh input plus output; input served from a prompt cache is not counted.">
-          <div className="grid grid-cols-3 gap-3">
-            {(
-              [
-                ['maxTokensPerRun', 'Tokens per run', 2000000, 10000],
-                ['maxMinutesPerRun', 'Minutes per run', 45, 1],
-                ['maxConcurrentRuns', 'Runs at once', 3, 1],
-              ] as const
-            ).map(([key, label, def, min]) => (
-              <div key={key}>
-                <label className="label">{label}</label>
-                <input
-                  className="field mt-1.5"
-                  type="number"
-                  min={min}
-                  defaultValue={(s as any).limits?.[key] ?? ''}
-                  placeholder={def.toLocaleString('en')}
-                  onBlur={(e) => {
-                    const v = e.target.value === '' ? undefined : Math.max(min, Number(e.target.value));
-                    if (v === ((s as any).limits?.[key] ?? undefined)) return;
-                    save({ settings: { limits: { ...((s as any).limits || {}), [key]: v } } }, `${label}: ${v ?? `default (${def.toLocaleString('en')})`}`);
-                  }}
-                />
-              </div>
-            ))}
-          </div>
-          <div className="text-[11.5px] text-ink-500">Leave a field empty for the default. Extra runs wait for a free slot instead of failing.</div>
-        </Section>
-        <Section title="Agent network access" sub="Web pages and files can carry instructions aimed at agents. By default, tools only reach public internet addresses — never this machine, your private network or cloud metadata endpoints.">
-          <label className="flex items-start justify-between gap-4 cursor-pointer">
-            <span>
-              <span className="block text-[13px] text-ink-100">Allow private networks</span>
-              <span className="block text-[11.5px] text-ink-400 mt-0.5">Let tools reach localhost, 10.x / 172.16.x / 192.168.x and link-local addresses — for scanning your own internal systems. Keep off unless you need it.</span>
-            </span>
-            <Toggle checked={s.allowPrivateNetwork === true} onChange={(v) => save({ settings: { allowPrivateNetwork: v } }, v ? 'Agents can now reach private networks' : 'Private networks blocked')} />
-          </label>
-        </Section>
-        <Section title="Models" sub="Agents without an explicit model use the default. The planner designs workflows from chat.">
-          <div>
-            <label className="label">Default agent model</label>
-            <div className="mt-1.5">
-              <ModelPicker allowDefault={false} providerId={s.defaultModel?.providerId} model={s.defaultModel?.model} onChange={(providerId, model) => save({ settings: { defaultModel: { providerId, model } } }, 'Default model saved')} />
-            </div>
-          </div>
-          <div>
-            <label className="label">Chat planner model</label>
-            <div className="mt-1.5">
-              <ModelPicker providerId={s.plannerModel?.providerId} model={s.plannerModel?.model} onChange={(providerId, model) => save({ settings: { plannerModel: providerId ? { providerId, model } : null } }, 'Planner model saved')} />
-            </div>
-          </div>
-        </Section>
-        <Section title="Fallback models" sub="When a model runs out — plan usage limit, quota, credits, rate limit — the step switches to the first model here on another provider and carries on from where it was. Your default model is the last resort.">
-          <TeamPicker value={((s as any).fallbackModels || []) as { providerId: string; model: string }[]} onChange={(v) => save({ settings: { fallbackModels: v } }, v.length ? `Fallback order: ${v.map((x) => x.model).join(' → ')}` : 'No fallback models')} />
-          <div className="text-[11.5px] text-ink-500">Order matters: the first one that isn’t on the exhausted provider is used. Example: Codex hits its limit → Claude Sonnet takes over.</div>
-        </Section>
-        <Section title="Password">
-          <input className="field" type="password" placeholder="Current password" value={cur} onChange={(e) => setCur(e.target.value)} />
-          <input className="field" type="password" placeholder="New password (min 8 chars)" value={next} onChange={(e) => setNext(e.target.value)} />
-          <Button
-            onClick={async () => {
-              if (await save({ currentPassword: cur, newPassword: next }, 'Password changed')) {
-                setCur('');
-                setNext('');
-              }
-            }}
+    <div className="h-full flex">
+      {/* tab sidebar */}
+      <div className="w-[220px] shrink-0 border-r border-white/[0.05] bg-ink-900/50 py-6 px-3 space-y-0.5 overflow-y-auto">
+        <div className="text-[11px] uppercase tracking-[0.12em] text-ink-500 px-2.5 mb-3 font-medium">Settings</div>
+        {TABS.map((t) => (
+          <button
+            key={t.id}
+            onClick={() => setTab(t.id)}
+            className={clsx(
+              'w-full flex items-center gap-2.5 h-9 px-2.5 rounded-lg text-[13px] font-medium transition text-left',
+              tab === t.id ? 'bg-white/[0.07] text-ink-50' : 'text-ink-300 hover:text-ink-100 hover:bg-white/[0.03]',
+            )}
           >
-            Change password
-          </Button>
-        </Section>
+            <t.icon className="size-4 shrink-0" />
+            {t.label}
+          </button>
+        ))}
+      </div>
+
+      {/* tab content */}
+      <div className="flex-1 min-w-0 overflow-y-auto">
+        <div className="max-w-[640px] mx-auto px-8 py-8">
+          {tab === 'profile' && (
+            <div className="space-y-8">
+              <Section title="Profile">
+                <div className="flex items-center gap-4 mb-2">
+                  <div className="size-14 rounded-full bg-gradient-to-br from-lav-300 to-lav-600 grid place-items-center text-[18px] font-semibold text-ink-950">
+                    {user?.name?.[0]?.toUpperCase()}
+                  </div>
+                  <div>
+                    <div className="text-[14px] font-medium text-ink-50">{user?.name}</div>
+                    <div className="text-[12px] text-ink-400">{user?.email}</div>
+                  </div>
+                </div>
+                <div>
+                  <label className="label">Name</label>
+                  <input className="field mt-1.5" value={name} onChange={(e) => setName(e.target.value)} />
+                </div>
+                <div>
+                  <label className="label">Email</label>
+                  <input className="field mt-1.5 opacity-60" value={user?.email} disabled />
+                </div>
+                <Button variant="primary" onClick={() => save({ name }, 'Profile saved')}>
+                  Save
+                </Button>
+              </Section>
+              <div className="border-t border-white/[0.06]" />
+              <Section title="Change Password">
+                <input className="field" type="password" placeholder="Current password" value={cur} onChange={(e) => setCur(e.target.value)} />
+                <input className="field" type="password" placeholder="New password (min 8 chars)" value={next} onChange={(e) => setNext(e.target.value)} />
+                <Button
+                  onClick={async () => {
+                    if (await save({ currentPassword: cur, newPassword: next }, 'Password changed')) {
+                      setCur('');
+                      setNext('');
+                    }
+                  }}
+                >
+                  Change password
+                </Button>
+              </Section>
+            </div>
+          )}
+
+          {tab === 'execution' && (
+            <div className="space-y-8">
+              <Section title="Code Execution" sub="In project chats, agents can install dependencies and run tests or builds in a throwaway Docker container (2 CPUs, 2 GB, time-limited) that only sees a copy of the project.">
+                <div className="flex items-center gap-2 text-[13px]">
+                  <span className={`size-2 rounded-full ${sandbox?.ok ? 'bg-ok' : 'bg-warn'}`} />
+                  {sandbox === null ? 'Checking…' : sandbox.ok ? `Available · ${sandbox.detail}` : 'Not available — start Docker (Docker Desktop on macOS) to let agents run code.'}
+                </div>
+                {sandbox && !sandbox.ok && <div className="text-[11.5px] text-ink-500 font-mono">{sandbox.detail}</div>}
+              </Section>
+              <HostAccess />
+            </div>
+          )}
+
+          {tab === 'models' && (
+            <div className="space-y-8">
+              <Section title="Models" sub="Agents without an explicit model use the default. The planner designs workflows from chat.">
+                <div>
+                  <label className="label">Default agent model</label>
+                  <div className="mt-1.5">
+                    <ModelPicker allowDefault={false} providerId={s.defaultModel?.providerId} model={s.defaultModel?.model} onChange={(providerId, model) => save({ settings: { defaultModel: { providerId, model } } }, 'Default model saved')} />
+                  </div>
+                </div>
+                <div>
+                  <label className="label">Chat planner model</label>
+                  <div className="mt-1.5">
+                    <ModelPicker providerId={s.plannerModel?.providerId} model={s.plannerModel?.model} onChange={(providerId, model) => save({ settings: { plannerModel: providerId ? { providerId, model } : null } }, 'Planner model saved')} />
+                  </div>
+                </div>
+              </Section>
+              <div className="border-t border-white/[0.06]" />
+              <Section title="Fallback Models" sub="When a model runs out — plan usage limit, quota, credits, rate limit — the step switches to the first model here on another provider and carries on from where it was. Your default model is the last resort.">
+                <TeamPicker value={((s as any).fallbackModels || []) as { providerId: string; model: string }[]} onChange={(v) => save({ settings: { fallbackModels: v } }, v.length ? `Fallback order: ${v.map((x) => x.model).join(' → ')}` : 'No fallback models')} />
+                <div className="text-[11.5px] text-ink-500">Order matters: the first one that isn't on the exhausted provider is used.</div>
+              </Section>
+            </div>
+          )}
+
+          {tab === 'image' && (
+            <ImageGeneration value={(s as any).imageGen || {}} onSave={(v, msg) => save({ settings: { imageGen: v } }, msg)} />
+          )}
+
+          {tab === 'media' && (
+            <MediaPipeline enabled={(s as any).mediaPipeline?.enabled === true} value={(s as any).mediaPipeline || {}} onSave={(v, msg) => save({ settings: { mediaPipeline: v } }, msg)} />
+          )}
+
+          {tab === 'notifications' && (
+            <Notifications appUrl={(s as any).appUrl} onAppUrl={(v) => save({ settings: { appUrl: v } }, 'Link address saved')} />
+          )}
+
+          {tab === 'limits' && (
+            <Section title="Run Limits" sub="Guard rails for every run, including scheduled ones. A run that goes over is stopped and marked failed, keeping what it finished.">
+              <div className="grid grid-cols-3 gap-3">
+                {(
+                  [
+                    ['maxTokensPerRun', 'Tokens per run', 2000000, 10000],
+                    ['maxMinutesPerRun', 'Minutes per run', 45, 1],
+                    ['maxConcurrentRuns', 'Runs at once', 3, 1],
+                  ] as const
+                ).map(([key, label, def, min]) => (
+                  <div key={key}>
+                    <label className="label">{label}</label>
+                    <input
+                      className="field mt-1.5"
+                      type="number"
+                      min={min}
+                      defaultValue={(s as any).limits?.[key] ?? ''}
+                      placeholder={def.toLocaleString('en')}
+                      onBlur={(e) => {
+                        const v = e.target.value === '' ? undefined : Math.max(min, Number(e.target.value));
+                        if (v === ((s as any).limits?.[key] ?? undefined)) return;
+                        save({ settings: { limits: { ...((s as any).limits || {}), [key]: v } } }, `${label}: ${v ?? `default (${def.toLocaleString('en')})`}`);
+                      }}
+                    />
+                  </div>
+                ))}
+              </div>
+              <div className="text-[11.5px] text-ink-500">Leave a field empty for the default. Extra runs wait for a free slot instead of failing.</div>
+            </Section>
+          )}
+
+          {tab === 'network' && (
+            <Section title="Agent Network Access" sub="Web pages and files can carry instructions aimed at agents. By default, tools only reach public internet addresses.">
+              <label className="flex items-start justify-between gap-4 cursor-pointer">
+                <span>
+                  <span className="block text-[13px] text-ink-100">Allow private networks</span>
+                  <span className="block text-[11.5px] text-ink-400 mt-0.5">Let tools reach localhost, 10.x / 172.16.x / 192.168.x and link-local addresses — for scanning your own internal systems.</span>
+                </span>
+                <Toggle checked={s.allowPrivateNetwork === true} onChange={(v) => save({ settings: { allowPrivateNetwork: v } }, v ? 'Agents can now reach private networks' : 'Private networks blocked')} />
+              </label>
+            </Section>
+          )}
+        </div>
       </div>
     </div>
   );
@@ -250,9 +326,9 @@ function MediaPipeline({ enabled, value, onSave }: { enabled: boolean; value: { 
     }
   };
   return (
-    <Section title="Media pipeline" sub="The run_media_pipeline tool: agents run allowlisted Python scripts (with uv or python3), ffmpeg/ffprobe and Playwright’s browser installer on this machine, writing into an output folder. New video, audio and images show up in the Code tab. Off by default.">
+    <Section title="Media pipeline" sub="The run_media_pipeline tool: agents run allowlisted Python scripts (with uv or python3), ffmpeg/ffprobe and Playwright's browser installer on this machine, writing into an output folder. New video, audio and images show up in the Code tab. Off by default.">
       {st && !st.allowed ? (
-        <div className="text-[12px] text-ink-400">This account can’t run programs on this machine. The instance owner (first account) can allow it in Settings → Host access.</div>
+        <div className="text-[12px] text-ink-400">This account can't run programs on this machine. The instance owner (first account) can allow it in Settings → Host access.</div>
       ) : (
         <>
           <label className="flex items-start justify-between gap-4 cursor-pointer">
@@ -260,7 +336,7 @@ function MediaPipeline({ enabled, value, onSave }: { enabled: boolean; value: { 
               <span className="block text-[13px] text-ink-100">Enable run_media_pipeline</span>
               <span className="block text-[11.5px] text-ink-400 mt-0.5">No shell: only the scripts in the folders below, ffmpeg/ffprobe and playwright install; paths must stay inside the output and script folders.</span>
             </span>
-            <Toggle checked={enabled} onChange={(v) => update({ enabled: v }, v ? 'Media pipeline enabled — add it to an agent’s tools' : 'Media pipeline disabled')} />
+            <Toggle checked={enabled} onChange={(v) => update({ enabled: v }, v ? 'Media pipeline enabled — add it to an agent\u2019s tools' : 'Media pipeline disabled')} />
           </label>
           <div className="grid grid-cols-[1fr_140px] gap-3">
             <div>
@@ -378,7 +454,7 @@ function ImageGeneration({ value, onSave }: { value: { providerId?: string; mode
     <Section title="Image generation" sub="The generate_image tool: any agent — Claude, Codex and the other CLI models included — creates images with an image model from one of your API providers. Images are saved with the run (Code tab → Media) and, with the media pipeline on, into its output folder.">
       {opts && !opts.providers.length ? (
         <div className="text-[12px] text-ink-400">
-          Needs an API provider with image models: add an <b>OpenAI</b>, <b>Google Gemini</b>, <b>xAI</b>, <b>OpenRouter</b> or <b>Together</b> key under Providers. Subscriptions (CLIs) can’t make images for Synapse.
+          Needs an API provider with image models: add an <b>OpenAI</b>, <b>Google Gemini</b>, <b>xAI</b>, <b>OpenRouter</b> or <b>Together</b> key under Providers. Subscriptions (CLIs) can't make images for Synapse.
         </div>
       ) : (
         <>

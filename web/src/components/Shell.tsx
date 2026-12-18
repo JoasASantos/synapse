@@ -55,10 +55,10 @@ export function Shell({ children }: { children: ReactNode }) {
             </button>
           )}
           <div className="flex items-center gap-2.5 rounded-xl px-2 py-2 hover:bg-white/[0.03] group">
-            <div className="size-8 rounded-full bg-gradient-to-br from-lav-300 to-lav-600 grid place-items-center text-[12px] font-semibold text-ink-950">
+            <button onClick={() => nav('/settings')} title="Profile & password" className="size-8 rounded-full bg-gradient-to-br from-lav-300 to-lav-600 grid place-items-center text-[12px] font-semibold text-ink-950 hover:ring-2 hover:ring-lav-300/40 transition">
               {user?.name?.[0]?.toUpperCase()}
-            </div>
-            <div className="min-w-0 flex-1">
+            </button>
+            <div className="min-w-0 flex-1 cursor-pointer" onClick={() => nav('/settings')}>
               <div className="text-[12.5px] font-medium text-ink-50 truncate">{user?.name}</div>
               <div className="text-[11px] text-ink-400 truncate">{user?.email}</div>
             </div>
