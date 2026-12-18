@@ -41,3 +41,22 @@ test('failed runs stay private, retries replace their own results and respect la
   assert.equal(commitRun('del')[0].kind, 'D');
   assert.equal(latestProject('s'), null);
 });
+
+test('file references select only project paths and bound context', async () => {
+  const { fileReferences } = await import('../src/engine/project.ts');
+  const files = [{ path: 'src/a.ts', content: 'a'.repeat(7000) }, { path: 'b', content: 'private' }];
+  const result = fileReferences(files, 'Read @src/a.ts, @src/a.ts and @../b');
+  assert.match(result, /truncated/);
+  assert.doesNotMatch(result, /private/);
+  assert.ok(result.length < 6100);
+});
+
+test('check discovery uses fixed commands, ordered from typecheck to build', async () => {
+  const { projectChecks } = await import('../src/engine/validation.ts');
+  const pkg = JSON.stringify({ scripts: { build: 'vite', test: 'node --test', typecheck: 'tsc', unknown: 'ignored' } });
+  assert.deepEqual(projectChecks(new Map([['package.json',pkg],['package-lock.json','']])), ['npm ci','npm run typecheck','npm run test','npm run build']);
+  assert.deepEqual(projectChecks(new Map([['index.html','']])), []);
+  assert.deepEqual(projectChecks(new Map([['go.mod','']])), ['go test ./...', 'go build ./...']);
+  assert.deepEqual(projectChecks(new Map([['Cargo.toml','']])), ['cargo check','cargo test']);
+  assert.ok(projectChecks(new Map([['tests/test_api.py','']])).includes('python -m pytest'));
+});

@@ -11,6 +11,7 @@ import type { ToolDef } from '../types.ts';
 const IMAGES: Record<string, string> = {
   node: 'node:22-bookworm-slim',
   python: 'python:3.13-slim',
+  rust: 'rust:slim',
   go: 'golang:1.24-bookworm',
 };
 const MAX_OUT = 14_000;
@@ -35,6 +36,7 @@ export function detectRuntime(dir: string): keyof typeof IMAGES {
   if (has('package.json')) return 'node';
   if (has('requirements.txt') || has('pyproject.toml') || has('setup.py')) return 'python';
   if (has('go.mod')) return 'go';
+  if (has('Cargo.toml')) return 'rust';
   return 'node';
 }
 

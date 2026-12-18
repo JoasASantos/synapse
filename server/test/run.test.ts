@@ -39,3 +39,21 @@ test('a run retries a passing failure and tolerates a failed step marked continu
   assert.equal(st.status, 'completed');
   assert.ok(st.logs.some((l) => /retrying in 5s/.test(l.message)));
 });
+
+test('a circular graph fails without starting agents', async () => {
+  const graph: any = { nodes: [agent('a','a'), agent('b','b')], edges: [
+    { id: 'ab', source: 'a', target: 'b' }, { id: 'ba', source: 'b', target: 'a' },
+  ] };
+  const state = await waitDone(startRun({ userId: 'u_test', graph, workflowName: 'cycle', input: '', trigger: 'manual' }));
+  assert.equal(state.status, 'failed');
+  assert.match(state.error!, /Circular/);
+  assert.equal(state.nodes.a.startedAt, undefined);
+});
+
+test('explicit checks fail closed when a project has no checks', async () => {
+  const graph: any = { nodes: [{ id: 't', type: 'trigger', position: { x: 0, y: 0 }, data: {} }], edges: [] };
+  const state = await waitDone(startRun({ userId: 'u_test', graph, workflowName: 'verify', input: '', trigger: 'manual', verify: true,
+    base: { runId: 'workspace', files: [{ path: 'index.html', content: 'Hello' }] } }));
+  assert.equal(state.status, 'failed');
+  assert.match(Object.values(state.nodes).at(-1)?.error || '', /No supported checks/);
+});

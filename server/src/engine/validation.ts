@@ -44,3 +44,23 @@ export function checkWrites(graph: Graph, state: RunState, ancestors: ReturnType
     }
   }
 }
+
+/** No user-supplied strings are interpolated into shell commands. */
+export function projectChecks(files: Map<string, string>) {
+  if (files.has('package.json')) {
+    const pkg = JSON.parse(files.get('package.json')!);
+    const checks = ['typecheck', 'lint', 'test', 'build'].filter(k => typeof pkg.scripts?.[k] === 'string');
+    if (!checks.length) return [];
+    return [files.has('package-lock.json') ? 'npm ci' : 'npm install', ...checks.map(k => 'npm run ' + k)];
+  }
+  if (files.has('go.mod')) return ['go test ./...', 'go build ./...'];
+  if (files.has('Cargo.toml')) return ['cargo check', 'cargo test'];
+  if ([...files.keys()].some(name => name.endsWith('.py'))) {
+    const commands = ['python -m compileall -q .'];
+    if ([...files.keys()].some(name => /(^|\/)(test_.*|.*_test)\.py$/.test(name))) {
+      commands.push('python -m pip install pytest' + (files.has('requirements.txt') ? ' -r requirements.txt' : ''), 'python -m pytest');
+    }
+    return commands;
+  }
+  return [];
+}

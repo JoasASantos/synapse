@@ -334,9 +334,12 @@ export function extractFiles(text: string, opts: { nodeId?: string; namedOnly?: 
  */
 export function runFiles(state: RunState, order: { id: string; outputFormat?: string }[], opts: { namedOnly?: boolean } = {}): SourceFile[] {
   const byPath = new Map<string, SourceFile>();
-  for (const { id, outputFormat } of order) {
+  // The canvas can list a downstream writer before its producer.
+  const ordered = [...order].sort((a, b) => (state.nodes[a.id]?.finishedAt ?? Infinity) - (state.nodes[b.id]?.finishedAt ?? Infinity));
+  for (const { id, outputFormat } of ordered) {
     const st = state.nodes[id];
     if (!st?.text && !st?.files) continue;
+    if (st.status === 'error' && state.status !== 'failed' && state.status !== 'cancelled') continue;
     const codey = outputFormat === 'html' || outputFormat === 'code';
     for (const f of extractFiles(st.text || '', { nodeId: id, namedOnly: opts.namedOnly || !codey, streaming: st.status === 'running' })) byPath.set(f.path, f);
     for (const [path, content] of Object.entries(st.files || {})) byPath.set(path, { path, language: languageOf(path), content: content ?? '', ...(content === null ? { deleted: true } : {}), nodeId: id });

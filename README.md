@@ -77,6 +77,14 @@ Synapse drives the official CLIs headlessly — `claude -p`, `codex exec`, `open
 <td width="50%"><a href="docs/media/synapse-multi-model.mp4"><img src="docs/media/previews/synapse-multi-model.gif" alt="Sonnet, Haiku and Opus in one workflow"></a><br><sub><b>Several models, one workflow</b> — Sonnet and Haiku work in parallel and Opus assembles the result, all through one Claude Code subscription.</sub></td>
 </tr></table>
 
+## Developing an existing project
+
+Choose **Ask** to discuss a change without launching a workflow, **Plan** to review and edit a workflow before running it, or **Build** to start automatically. Schedules created in Plan stay paused. Mention a project file with `@src/app.ts`. Up to four exact paths are included, capped at 6,000 characters each.
+
+**Checks** is optional for chat runs. Enable it only for trusted projects. It installs dependencies and runs project scripts in a temporary Docker container with network access. Synapse looks for npm scripts at the project root (typecheck, lint, test, build), Python files and pytest tests, a Go module or a Cargo manifest. A failing check can trigger up to two additional AI repair attempts. The Code explorer shows command output. Missing Docker, unsupported projects and unresolved failures block automatic publication to the shared workspace. Checks do not roll back external effects of workflow tools.
+
+Failed runs keep their files for inspection. To retry, use **Redo from a step** and optionally add instructions for the selected agent. Parallel agents should own different files. If another chat edited a file in the meantime, start a fresh patch from the latest project. In **Project → Timeline**, revert a change or an individual file. A conflicting later edit blocks the restore.
+
 ## What you can do with it
 
 - **Build software**: landing pages, dashboards, games and interactive apps that render live; full-stack projects (database, API, tests, frontend) delivered as a file tree you can edit, download and keep iterating on.

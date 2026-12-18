@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { all, get, id as newId, now, parse, run as sqlRun } from '../db.ts';
 import { cancelRun, decideApproval, getLiveRun, resumeRunById, rerunSteps, setRunNodeModel, startRun, subscribe } from '../engine/executor.ts';
 import { layoutGraph, planWorkflow } from '../engine/planner.ts';
-import { applyWorkspaceChange, baseFilesOf, commitEdit, commitRun, consolidateMemory, rememberRun, ensureWorkspace, latestProject, memoryBlock, projectFiles, projectNotes, projectTree, sessionDigest, workspaceFiles, type FileChange } from '../engine/project.ts';
+import { applyWorkspaceChange, fileReferences, baseFilesOf, commitEdit, commitRun, consolidateMemory, rememberRun, ensureWorkspace, latestProject, memoryBlock, projectFiles, projectNotes, projectTree, sessionDigest, workspaceFiles, type FileChange } from '../engine/project.ts';
 import type { RunEvent } from '../engine/reducer.ts';
 import { fireWorkflow, nextRunOf, scheduleTrigger } from '../engine/scheduler.ts';
 import { dockerStatus } from '../engine/sandbox.ts';
@@ -678,9 +678,9 @@ api.patch('/runs/:id/nodes/:nodeId', wrap((req, res) => {
 
 /** Redo the given steps (and everything after them) of a finished or stopped run, keeping the other steps. */
 api.post('/runs/:id/rerun', wrap((req, res) => {
-  const b = z.object({ nodeIds: z.array(z.string().max(80)).min(1).max(200) }).parse(req.body);
+  const b = z.object({ nodeIds: z.array(z.string().max(80)).min(1).max(200), guidance: z.string().max(2000).optional() }).parse(req.body);
   try {
-    res.json({ ok: true, nodes: rerunSteps(String(req.params.id), userIdOf(req), b.nodeIds) });
+    res.json({ ok: true, nodes: rerunSteps(String(req.params.id), userIdOf(req), b.nodeIds, b.guidance) });
   } catch (e: any) {
     res.status(/not found/i.test(e.message) ? 404 : 400).json({ error: e.message });
   }
@@ -1003,7 +1003,7 @@ api.post('/sessions/:id/planning/cancel', wrap((req, res) => {
   res.json({ ok: true });
 }));
 
-const MessageBody = z.object({ content: z.string().min(1).max(50000), providerId: z.string().optional(), model: z.string().optional(), autoRun: z.boolean().default(true), attachments: z.array(z.string()).max(20).default([]), team: z.array(z.object({ providerId: z.string(), model: z.string() })).max(8).default([]), refs: z.array(z.string()).max(10).default([]) });
+const MessageBody = z.object({ content: z.string().min(1).max(50000), providerId: z.string().optional(), model: z.string().optional(), autoRun: z.boolean().default(true), mode: z.enum(['ask', 'plan', 'build']).optional(), verify: z.boolean().optional(), attachments: z.array(z.string()).max(20).default([]), team: z.array(z.object({ providerId: z.string(), model: z.string() })).max(8).default([]), refs: z.array(z.string()).max(10).default([]) });
 type MessageInput = z.infer<typeof MessageBody>;
 
 /** A chat is busy while its planner works or a run it started is still going: new prompts wait in its queue. */
@@ -1099,6 +1099,8 @@ async function processMessage(uid: string, sid: string, b: MessageInput, out?: (
     write({ type: 'planner:start', userMessageId: userMsgId, userMeta });
     const proj = s.project_id ? get('SELECT name, instructions FROM projects WHERE id=?', s.project_id) : null;
     const parts: string[] = [];
+    const selected = project ? fileReferences(project.files, b.content) : '';
+    if (selected) parts.push(selected);
     if (proj?.instructions) parts.push(`Project "${proj.name}" guidelines (apply to everything you design):\n${proj.instructions}`);
     if (skills.length) {
       bumpSkillUse(skills.map((k) => k.id));
@@ -1110,12 +1112,13 @@ async function processMessage(uid: string, sid: string, b: MessageInput, out?: (
     if (refsBlock) parts.push(`The user referenced earlier work with @ — use it:\n${refsBlock}`);
     if (files.length) parts.push(`${attachmentsBlock(files, 24_000)}\n\n(The full attachments are passed to the workflow as part of its input; design steps that use them.)`);
     const message = parts.length ? `${parts.join('\n\n---\n\n')}\n\n---\n\n${b.content}` : b.content;
-    const plan = await planWorkflow({ userId: uid, message, history, current, ref, team: b.team, project: project ? { tree: projectTree(project.files), count: project.files.length } : undefined, memory: memory || undefined, signal: ctrl.signal, onDelta: (text) => write({ type: 'planner:delta', text }) });
+    const plan = await planWorkflow({ ask: b.mode === 'ask', userId: uid, message, history, current, ref, team: b.team, project: project ? { tree: projectTree(project.files), count: project.files.length } : undefined, memory: memory || undefined, signal: ctrl.signal, onDelta: (text) => write({ type: 'planner:delta', text }) });
     let workflowId = s.workflow_id as string | null;
     const patch = plan.workflow?.patch && project ? project : null;
     if (plan.workflow) {
       // Scheduled runs start from the trigger's own input.
       const t = scheduleTrigger(plan.workflow.graph);
+      if (t && b.mode === 'plan') t.data.enabled = false;
       if (t && !t.data?.input) t.data = { ...t.data, input: plan.workflow.input };
     }
     if (plan.workflow && patch) {
@@ -1123,13 +1126,13 @@ async function processMessage(uid: string, sid: string, b: MessageInput, out?: (
       workflowId = newId('wf_');
       sqlRun("INSERT INTO workflows (id,user_id,name,description,graph_json,webhook_token,kind,created_at,updated_at) VALUES (?,?,?,?,?,?,'patch',?,?)", workflowId, uid, plan.workflow.name, plan.workflow.description, JSON.stringify(plan.workflow.graph), crypto.randomBytes(18).toString('base64url'), now(), now());
     } else if (plan.workflow) {
-      if (workflowId && get('SELECT 1 AS ok FROM workflows WHERE id=?', workflowId)) {
+      if (b.mode !== 'plan' && workflowId && get('SELECT 1 AS ok FROM workflows WHERE id=?', workflowId)) {
         sqlRun('UPDATE workflows SET name=?, description=?, graph_json=?, updated_at=? WHERE id=?', plan.workflow.name, plan.workflow.description, JSON.stringify(plan.workflow.graph), now(), workflowId);
       } else {
         workflowId = newId('wf_');
         sqlRun('INSERT INTO workflows (id,user_id,name,description,graph_json,webhook_token,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)', workflowId, uid, plan.workflow.name, plan.workflow.description, JSON.stringify(plan.workflow.graph), crypto.randomBytes(18).toString('base64url'), now(), now());
       }
-      sqlRun('UPDATE sessions SET workflow_id=? WHERE id=?', workflowId, s.id);
+      if (b.mode !== 'plan') sqlRun('UPDATE sessions SET workflow_id=? WHERE id=?', workflowId, s.id);
     }
     let runId: string | undefined;
     // A scheduled workflow is armed, not run now; its first run is the next scheduled time.
@@ -1139,13 +1142,15 @@ async function processMessage(uid: string, sid: string, b: MessageInput, out?: (
       sqlRun('UPDATE workflows SET last_scheduled_at=? WHERE id=?', now(), workflowId);
       scheduled.nextRun = nextRunOf(get('SELECT * FROM workflows WHERE id=?', workflowId)!);
     }
-    if (plan.workflow && b.autoRun && !scheduled) {
+    if (plan.workflow && !scheduled) {
       let input = files.length ? `${plan.workflow.input || b.content}\n\n${attachmentsBlock(files)}` : plan.workflow.input;
+      if (selected) input += '\n\n' + selected;
       if (refsBlock) input += `\n\n# Referenced work\n${refsBlock}`;
-      runId = startRun({ userId: uid, graph: plan.workflow.graph, workflowId, workflowName: plan.workflow.name, sessionId: s.id, input, trigger: 'chat', defaultModel: ref, base: patch || undefined, memory: memory || undefined });
+      if (b.mode === 'plan' || !b.autoRun) plan.workflow.input = input;
+      else runId = startRun({ userId: uid, graph: plan.workflow.graph, workflowId, workflowName: plan.workflow.name, sessionId: s.id, input, trigger: 'chat', verify: b.verify, defaultModel: ref, base: patch || undefined, memory: memory || undefined });
     }
     const meta = {
-      workflowId, workflow: plan.workflow, runId, usage: plan.usage, model: plan.model, provider: plan.provider,
+      workflowId: plan.workflow ? workflowId : undefined, workflow: plan.workflow, defaultModel: ref, runId, usage: plan.usage, model: plan.model, provider: plan.provider,
       patch: patch ? { baseRunId: patch.runId, files: patch.files.length } : undefined,
       schedule: scheduled,
     };
@@ -1168,11 +1173,17 @@ async function processMessage(uid: string, sid: string, b: MessageInput, out?: (
 api.post('/sessions/:id/run', wrap((req, res) => {
   const uid = userIdOf(req);
   const s = get('SELECT * FROM sessions WHERE id=? AND user_id=?', req.params.id, uid);
-  if (!s?.workflow_id) return res.status(404).json({ error: 'No workflow in this session' });
-  const w = get('SELECT * FROM workflows WHERE id=?', s.workflow_id);
+  if (!s) return res.status(404).json({ error: 'No such session' });
+  const message = req.body?.messageId && get("SELECT meta_json FROM messages WHERE id=? AND session_id=? AND role='assistant'", req.body.messageId, s.id);
+  const meta = parse<any>(message?.meta_json, {});
+  if (req.body?.messageId && !meta.workflowId) return res.status(404).json({ error: 'No such plan' });
+  const w = get('SELECT * FROM workflows WHERE id=? AND user_id=?', meta.workflowId || s.workflow_id || '', uid);
   if (!w) return res.status(404).json({ error: 'Workflow deleted' });
   const input = String(req.body?.input ?? '');
-  const runId = startRun({ userId: uid, graph: parse(w.graph_json, { nodes: [], edges: [] }), workflowId: w.id, workflowName: w.name, sessionId: s.id, input, trigger: 'chat' });
+  const base = w.kind === 'patch' ? latestProject(s.id) : undefined;
+  if (w.kind === 'patch' && !base) return res.status(409).json({ error: 'No project files to patch' });
+  const runId = startRun({ userId: uid, graph: parse(w.graph_json, { nodes: [], edges: [] }), workflowId: w.id, workflowName: w.name, sessionId: s.id, input, trigger: 'chat', defaultModel: meta.defaultModel, verify: req.body?.verify === true, base: base || undefined, memory: s.project_id ? memoryBlock(s.project_id) : undefined });
+  if (message && !meta.runId) sqlRun('UPDATE messages SET meta_json=? WHERE id=?', JSON.stringify({ ...meta, runId }), req.body.messageId);
   res.json({ runId });
 }));
 

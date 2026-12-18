@@ -59,7 +59,8 @@ export function ChatPage() {
     return p?.providerId && p.model ? [{ providerId: p.providerId, model: p.model }] : [];
   });
   const setTeam = (t: { providerId: string; model: string }[]) => { setTeamState(t); localStorage.setItem('synapse.team', JSON.stringify(t)); };
-  const [autoRun, setAutoRun] = useState(true);
+  const [mode, setMode] = useState('build');
+  const [verify, setVerify] = useState(false);
   const [chatWidth, setChatWidth] = useState(() => Number(localStorage.getItem('synapse.chatWidth')) || 440);
   const [chatCollapsed, setChatCollapsed] = useState(false);
   const onDividerPointerDown = useCallback((e: RPointerEvent) => {
@@ -110,7 +111,8 @@ export function ChatPage() {
         setMessages(s.messages);
         setQueue(s.queue || []);
         const lastRun = [...s.messages].reverse().find((m) => m.meta.runId)?.meta.runId || s.runs.at(-1)?.id || null;
-        setActiveRunId(lastRun);
+        const latest = [...s.messages].reverse().find(m => m.meta.workflow || m.meta.runId);
+        setActiveRunId(latest?.meta.workflow && !latest.meta.runId ? null : lastRun);
         setRevealKey(undefined);
         setTab('canvas');
         if (s.planning) reattach(s.id);
@@ -149,14 +151,14 @@ export function ChatPage() {
   const live = useRunStream(activeRunId);
   const latestWorkflow = useMemo(() => [...messages].reverse().find((m) => m.meta.workflow)?.meta.workflow || null, [messages]);
   const [editedGraph, setEditedGraph] = useState<Graph | null>(null);
-  // When a new workflow arrives and auto-run is off (no runId), seed the editable copy.
+  // Keep the pending plan editable until it starts.
   const latestWfMsg = useMemo(() => [...messages].reverse().find((m) => m.meta.workflow) || null, [messages]);
   useEffect(() => {
-    if (latestWfMsg && !latestWfMsg.meta.runId && latestWorkflow?.graph) setEditedGraph(structuredClone(latestWorkflow.graph));
+    if (latestWfMsg && !latestWfMsg.meta.schedule && !latestWfMsg.meta.runId && latestWorkflow?.graph) setEditedGraph(structuredClone(latestWorkflow.graph));
     else setEditedGraph(null);
   }, [latestWfMsg?.id]);
   const graph: Graph | null = live.graph || editedGraph || latestWorkflow?.graph || null;
-  const canvasEditable = !autoRun && !!editedGraph && !activeRunId && !live.state;
+  const canvasEditable = !!editedGraph && !activeRunId && !live.state;
   const updateCanvasNode = useCallback((nodeId: string, patch: Record<string, any>) => {
     setEditedGraph((g) => {
       if (!g) return g;
@@ -166,16 +168,18 @@ export function ChatPage() {
   const runEditedWorkflow = useCallback(async () => {
     if (!session || !editedGraph || !latestWorkflow) return;
     // Save the edited graph to the workflow, then start the run.
-    if (session.workflowId) await api.put(`/workflows/${session.workflowId}`, { graph: editedGraph }).catch(() => {});
     try {
-      const r = await api.post<{ runId: string }>(`/sessions/${session.id}/run`, { input: latestWorkflow.input || '' });
+      if (!latestWfMsg?.meta.workflowId) throw new Error('Missing workflow');
+      await api.put(`/workflows/${latestWfMsg.meta.workflowId}`, { graph: editedGraph });
+      const r = await api.post<{ runId: string }>(`/sessions/${session.id}/run`, { messageId: latestWfMsg.id, verify, input: latestWorkflow.input || '' });
       setActiveRunId(r.runId);
+      setMessages(items => items.map(m => m.id === latestWfMsg.id ? { ...m, meta: { ...m.meta, runId: r.runId } } : m));
       setEditedGraph(null);
       setTab('canvas');
     } catch (e: any) {
       toast(e.message, 'error');
     }
-  }, [session, editedGraph, latestWorkflow]);
+  }, [session, editedGraph, latestWorkflow, latestWfMsg, verify]);
 
   // Auto-open the browser when an agent starts writing HTML.
   const liveHtml = useLiveHtml(graph, live.state);
@@ -217,7 +221,7 @@ export function ChatPage() {
       const msg = o.message as ChatMessage;
       setMessages((m) => (m.some((x) => x.id === msg.id) ? m : [...m, msg]));
       if (msg.meta.workflow) setRevealKey(msg.id);
-      if (msg.meta.runId) setActiveRunId(msg.meta.runId);
+      if (msg.meta.workflow) setActiveRunId(msg.meta.runId || null);
     }
     if (o.type === 'error') {
       setMessages((m) => [...m, { id: `err_${Date.now()}`, role: 'assistant', content: `⚠️ ${o.error}`, meta: { error: true }, createdAt: Date.now() }]);
@@ -285,7 +289,7 @@ export function ChatPage() {
       sendingRef.current = !busy;
       await streamNdjson(`/sessions/${sid}/messages`, {
         method: 'POST',
-        body: { content, providerId: team[0]?.providerId ?? modelRef.providerId, model: team[0]?.model ?? modelRef.model, autoRun, attachments, refs, team: team.length > 1 ? team : [] },
+        body: { content, providerId: team[0]?.providerId ?? modelRef.providerId, model: team[0]?.model ?? modelRef.model, mode, verify, autoRun: mode === 'build', attachments, refs, team: team.length > 1 ? team : [] },
         onLine: (o) => {
           if (o.type === 'queued') {
             queued = true;
@@ -309,10 +313,10 @@ export function ChatPage() {
     setQueue(await api.del(`/sessions/${session.id}/queue/${qid}`));
   };
 
-  const rerun = async () => {
+  const rerun = async (message: ChatMessage) => {
     if (!session) return;
     try {
-      const r = await api.post<{ runId: string }>(`/sessions/${session.id}/run`, { input: latestWorkflow?.input || '' });
+      const r = await api.post<{ runId: string }>(`/sessions/${session.id}/run`, { messageId: message.id, verify, input: message.meta.workflow?.input || '' });
       setActiveRunId(r.runId);
       setTab('canvas');
       setMessages((m) => [...m, { id: `run_${r.runId}`, role: 'assistant', content: 'Re-running the workflow.', meta: { runId: r.runId }, createdAt: Date.now() }]);
@@ -322,9 +326,9 @@ export function ChatPage() {
   };
 
   // Redo a run from one of its steps (even a completed run whose later steps went wrong): earlier steps are kept.
-  const redoFrom = async (runId: string, nodeId: string) => {
+  const redoFrom = async (runId: string, nodeId: string, guidance?: string) => {
     try {
-      const r = await api.post<{ nodes: string[] }>(`/runs/${runId}/rerun`, { nodeIds: [nodeId] });
+      const r = await api.post<{ nodes: string[] }>(`/runs/${runId}/rerun`, { nodeIds: [nodeId], guidance });
       announceRunRestarted(runId);
       setActiveRunId(runId);
       setTab('canvas');
@@ -401,7 +405,7 @@ export function ChatPage() {
         <div ref={scroller} className="flex-1 overflow-auto px-4 py-5 space-y-5">
           {!messages.length && !planning && <EmptyChat onPick={(t) => send(t)} />}
           {messages.map((m) => (
-            <Message key={m.id} m={m} active={m.meta.runId === activeRunId} liveState={m.meta.runId === activeRunId ? live.state : null} liveGraph={m.meta.runId === activeRunId ? live.graph : null} onRedo={redoFrom} runs={session?.runs || []} onSelectRun={(id) => { setActiveRunId(id); setTab('canvas'); }} onRerun={rerun} onApprove={approve} onResend={() => send(m.content)} onEdit={() => setInput(m.content)} onResume={resumeRun} />
+            <Message key={m.id} m={m} active={m.meta.runId === activeRunId} liveState={m.meta.runId === activeRunId ? live.state : null} liveGraph={m.meta.runId === activeRunId ? live.graph : null} onRedo={redoFrom} runs={session?.runs || []} onSelectRun={(id) => { setActiveRunId(id); setTab('canvas'); }} onRerun={() => rerun(m)} onApprove={approve} onResend={() => send(m.content)} onEdit={() => setInput(m.content)} onResume={resumeRun} />
           ))}
           {planning && <PlanningBubble text={planning.text} />}
         </div>
@@ -436,12 +440,19 @@ export function ChatPage() {
                   <TeamPicker value={team} onChange={setTeam} />
                 </div>
                 <label className="flex items-center gap-1.5 text-[11.5px] text-ink-300 ml-1 cursor-pointer">
-                  <Toggle checked={autoRun} onChange={setAutoRun} /> Auto-run
+                  <select aria-label="Chat mode" className="rounded-md bg-ink-800 px-1.5 py-1 text-ink-100" value={mode} onChange={e => setMode(e.target.value)}>
+                    <option value="ask">Ask</option>
+                    <option value="plan">Plan</option>
+                    <option value="build">Build</option>
+                  </select>
                 </label>
+                {mode !== 'ask' && <label title="Run project scripts in Docker with network access. Up to two AI repairs. Requires Docker." className="flex items-center gap-1 text-[11px] text-ink-300">
+                  <Toggle checked={verify} onChange={setVerify} /> Checks
+                </label>}
               </>
             }
           />
-          <div className="text-[10.5px] text-ink-500 text-center mt-2">Pick one or more models: the first plans the workflow, and agents are cast from all of them.</div>
+          <div className="text-[10.5px] text-ink-500 text-center mt-2">{mode === 'ask' ? 'Discuss without running a workflow. Mention a file with @src/app.ts.' : mode === 'plan' ? 'Review the workflow before running. Schedules stay paused.' : 'Run automatically. Mention a project file with @src/app.ts.'}</div>
         </div>
       </div>
 
@@ -604,7 +615,7 @@ function Message({
   active: boolean;
   liveState: RunState | null;
   liveGraph: Graph | null;
-  onRedo: (runId: string, nodeId: string) => void;
+  onRedo: (runId: string, nodeId: string, guidance?: string) => void;
   runs: RunSummary[];
   onSelectRun: (id: string) => void;
   onRerun: () => void;
@@ -718,9 +729,9 @@ function Message({
                   Open in editor
                 </Button>
               )}
-              {!m.meta.patch && (
+              {!m.meta.patch && (m.meta.runId || m.meta.schedule) && (
                 <Button size="sm" variant="ghost" icon={m.meta.schedule ? <Play className="size-3" /> : <RotateCw className="size-3" />} onClick={onRerun}>
-                  {m.meta.schedule ? 'Run now' : 'Run again'}
+                  {m.meta.schedule ? 'Run now' : m.meta.runId ? 'Run again' : 'Run plan'}
                 </Button>
               )}
               {m.meta.schedule && (
@@ -731,7 +742,7 @@ function Message({
             </div>
           </div>
         )}
-        {m.meta.runId && <RunCard runId={m.meta.runId} active={active} state={liveState} summary={runs.find((r) => r.id === m.meta.runId)} onSelect={() => onSelectRun(m.meta.runId!)} onApprove={onApprove} onResume={() => onResume(m.meta.runId!)} graph={liveGraph} onRedo={(nodeId) => onRedo(m.meta.runId!, nodeId)} />}
+        {m.meta.runId && <RunCard runId={m.meta.runId} active={active} state={liveState} summary={runs.find((r) => r.id === m.meta.runId)} onSelect={() => onSelectRun(m.meta.runId!)} onApprove={onApprove} onResume={() => onResume(m.meta.runId!)} graph={liveGraph} onRedo={(nodeId, guidance) => onRedo(m.meta.runId!, nodeId, guidance)} />}
         {m.meta.usage && (
           <div className="flex items-center gap-2 text-[10.5px] text-ink-500">
             <span className="font-mono">planner · {m.meta.model}</span>
@@ -743,7 +754,8 @@ function Message({
   );
 }
 
-function RunCard({ runId, active, state, summary, onSelect, onApprove, onResume, graph, onRedo }: { runId: string; active: boolean; state: RunState | null; summary?: RunSummary; onSelect: () => void; onApprove: (nodeId: string, ok: boolean) => void; onResume: () => void; graph: Graph | null; onRedo: (nodeId: string) => void }) {
+function RunCard({ runId, active, state, summary, onSelect, onApprove, onResume, graph, onRedo }: { runId: string; active: boolean; state: RunState | null; summary?: RunSummary; onSelect: () => void; onApprove: (nodeId: string, ok: boolean) => void; onResume: () => void; graph: Graph | null; onRedo: (nodeId: string, guidance?: string) => void }) {
+  const [guidance, setGuidance] = useState('');
   const [redoOpen, setRedoOpen] = useState(false);
   const status = state?.status || summary?.status || 'running';
   const isLive = status === 'running' || status === 'waiting';
@@ -798,7 +810,8 @@ function RunCard({ runId, active, state, summary, onSelect, onApprove, onResume,
           </Button>
           {redoOpen && (
             <div className="mt-1.5 rounded-lg border border-white/[0.07] bg-ink-900/60 p-1 max-h-[260px] overflow-auto">
-              <div className="px-2 py-1 text-[11px] text-ink-400">Runs the chosen step and everything after it again; earlier steps are kept.</div>
+              <div className="px-2 py-1 text-[11px] text-ink-400">Choose a step to rerun it and its dependents.</div>
+              <input className="w-full rounded bg-ink-800 px-2 py-1 text-xs" maxLength={2000} value={guidance} placeholder="Optional instructions for the selected agent" onChange={e => setGuidance(e.target.value)} />
               {[...graph.nodes]
                 .filter((n) => n.type !== 'trigger' && ['done', 'error', 'skipped'].includes(state.nodes[n.id]?.status || ''))
                 .sort((a, b) => a.position.x - b.position.x || a.position.y - b.position.y)
@@ -810,7 +823,8 @@ function RunCard({ runId, active, state, summary, onSelect, onApprove, onResume,
                       key={n.id}
                       onClick={() => {
                         setRedoOpen(false);
-                        onRedo(n.id);
+                        onRedo(n.id, guidance);
+                        setGuidance('');
                       }}
                       className="w-full flex items-center gap-2 h-7 px-2 rounded-md text-[12px] text-ink-100 hover:bg-white/[0.06] text-left"
                     >

@@ -181,6 +181,11 @@ function Tree({ nodes, depth, active, open, toggle, onOpen }: { nodes: TreeNode[
 
 export function CodeTab({ runId, run, graph, rf }: { runId: string | null; run: RunState; graph: Graph; rf: ReturnType<typeof useRunFiles> }) {
   const { files, write, revert } = rf;
+  const checks = Object.values(run.nodes || {}).flatMap(n => n.tools.filter(t => t.name === 'project_checks'));
+  const lastCheck = checks.at(-1);
+  const removed = rf.extracted.filter(f => f.deleted);
+  const added = files.filter(f => !rf.hasBase || f.added || f.created).length;
+  const modified = files.filter(f => f.changed || (f.base !== undefined && f.content !== f.base)).length;
   const [tabs, setTabs] = useState<string[]>([]);
   const [active, setActive] = useState<string | undefined>();
   const [drafts, setDrafts] = useState<Record<string, string>>({});
@@ -291,6 +296,9 @@ export function CodeTab({ runId, run, graph, rf }: { runId: string | null; run: 
     return n;
   });
 
+  if (!files.length && removed.length) {
+    return <div className="p-6 text-sm text-ink-300">All files removed. Review the changes in the project timeline after publication.</div>;
+  }
   if (!files.length) {
     const running = run.status === 'running';
     return (
@@ -357,6 +365,12 @@ export function CodeTab({ runId, run, graph, rf }: { runId: string | null; run: 
           <Tree nodes={tree} depth={0} active={active} open={filter ? new Set(shown.flatMap((f) => f.path.split('/').slice(0, -1).map((_, i, a) => a.slice(0, i + 1).join('/')))) : open} toggle={toggle} onOpen={openFile} />
         </div>
         <div className="border-t border-white/[0.05] px-3 py-2 text-[11px] text-ink-400 shrink-0">
+          {run.nodes && <div className="mb-1">{added} added · {modified} modified · {removed.length} deleted</div>}
+          {run.nodes && <details className="mb-1 max-h-40 overflow-auto">
+            <summary className="cursor-pointer">Checks · {lastCheck?.status === 'done' ? 'Passed at run time' : lastCheck?.status === 'error' ? 'Failed' : lastCheck ? 'Running' : 'Not run'}</summary>
+            {checks.map(c => <pre key={c.id} className="whitespace-pre-wrap break-all py-1">{c.args.command}{'\n'}{c.error || c.result}</pre>)}
+            {removed.map(f => <div key={f.path}>Deleted {f.path}</div>)}
+          </details>}
           {files.length} file{files.length === 1 ? '' : 's'} · {(files.reduce((s, f) => s + f.content.length, 0) / 1024).toFixed(1)} KB
         </div>
       </div>

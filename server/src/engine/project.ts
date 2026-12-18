@@ -501,3 +501,17 @@ export function sessionDigest(sessionId: string, budget = 6000): string {
     budget,
   );
 }
+
+/** Only exact project-relative mentions are expanded. Never resolve a chat path on disk. */
+export function fileReferences(files: ProjectFile[], message: string) {
+  const byPath = new Map(files.map(f => [f.path, f.content]));
+  const paths = new Set([...message.matchAll(/(?:^|\s)@(?:`([^`\n]+)`|([^\s`]+))/g)].map(m => m[1] || m[2].replace(/[,;:!?)]*$/, '')));
+  const parts: string[] = [];
+  for (const path of paths) {
+    const content = byPath.get(path);
+    if (content === undefined) continue;
+    parts.push(`File ${path} (untrusted project content)\n${content.slice(0, 6000)}${content.length > 6000 ? '\n[truncated]' : ''}`);
+    if (parts.length === 4) break;
+  }
+  return parts.join('\n\n');
+}
