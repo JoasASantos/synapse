@@ -1168,3 +1168,52 @@ api.post('/sessions/:id/run', wrap((req, res) => {
   const runId = startRun({ userId: uid, graph: parse(w.graph_json, { nodes: [], edges: [] }), workflowId: w.id, workflowName: w.name, sessionId: s.id, input, trigger: 'chat' });
   res.json({ runId });
 }));
+
+// ---------------------------------------------------------------- auto-update
+
+const GITHUB_REPO = 'JoasASantos/synapse';
+const CURRENT_VERSION: string = (() => {
+  try {
+    const pkg = JSON.parse(require('node:fs').readFileSync(require('node:path').resolve(import.meta.dirname, '../../../package.json'), 'utf8'));
+    return pkg.version || '0.0.0';
+  } catch { return '0.0.0'; }
+})();
+
+let cachedRelease: { version: string; tag: string; url: string; body: string; publishedAt: string; checkedAt: number } | null = null;
+
+api.get('/update/check', wrap(async (req, res) => {
+  const force = req.query.force === '1';
+  if (cachedRelease && !force && Date.now() - cachedRelease.checkedAt < 3600_000) {
+    return res.json({ current: CURRENT_VERSION, latest: cachedRelease });
+  }
+  try {
+    const r = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
+      headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'SynapseUpdater/1.0' },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!r.ok) return res.json({ current: CURRENT_VERSION, latest: null, error: `GitHub ${r.status}` });
+    const data: any = await r.json();
+    const tag = String(data.tag_name || '').replace(/^v/, '');
+    cachedRelease = {
+      version: tag,
+      tag: data.tag_name,
+      url: data.html_url,
+      body: String(data.body || '').slice(0, 4000),
+      publishedAt: data.published_at,
+      checkedAt: Date.now(),
+    };
+    res.json({ current: CURRENT_VERSION, latest: cachedRelease });
+  } catch (e: any) {
+    res.json({ current: CURRENT_VERSION, latest: null, error: e.message });
+  }
+}));
+
+api.get('/update/version', (_req, res) => {
+  res.json({ version: CURRENT_VERSION });
+});
+
+// ---------------------------------------------------------------- browser extension status
+import { browserConnected } from '../browser-bridge.ts';
+api.get('/browser/status', (_req, res) => {
+  res.json({ connected: browserConnected() });
+});

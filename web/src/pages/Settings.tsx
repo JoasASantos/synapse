@@ -1,10 +1,11 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import clsx from 'clsx';
-import { User as UserIcon, Cpu, Image, Film, Bell, Gauge, Shield, Bot, ArrowLeftRight, Lock, X } from 'lucide-react';
+import { User as UserIcon, Cpu, Image, Film, Bell, Gauge, Shield, Bot, Download, Globe, Monitor } from 'lucide-react';
 import { api } from '@/lib/api';
 import { useApp } from '@/lib/store';
 import type { User } from '@/lib/types';
 import { Button, ModelPicker, Select, TeamPicker, Toggle, toast } from '@/components/ui';
+import { UpdateCheckButton } from '@/components/UpdateChecker';
 
 function Section({ title, sub, children }: { title: string; sub?: string; children: ReactNode }) {
   return (
@@ -18,7 +19,7 @@ function Section({ title, sub, children }: { title: string; sub?: string; childr
   );
 }
 
-type SettingsTab = 'profile' | 'execution' | 'models' | 'media' | 'notifications' | 'limits' | 'network' | 'image';
+type SettingsTab = 'profile' | 'execution' | 'models' | 'media' | 'notifications' | 'limits' | 'network' | 'image' | 'browser' | 'updates';
 
 const TABS: { id: SettingsTab; label: string; icon: typeof UserIcon }[] = [
   { id: 'profile', label: 'Profile & Password', icon: UserIcon },
@@ -29,6 +30,8 @@ const TABS: { id: SettingsTab; label: string; icon: typeof UserIcon }[] = [
   { id: 'notifications', label: 'Notifications', icon: Bell },
   { id: 'limits', label: 'Run Limits', icon: Gauge },
   { id: 'network', label: 'Network Access', icon: Shield },
+  { id: 'browser', label: 'Browser Extension', icon: Globe },
+  { id: 'updates', label: 'Updates', icon: Download },
 ];
 
 export function SettingsPage({ initialTab }: { initialTab?: SettingsTab } = {}) {
@@ -207,6 +210,16 @@ export function SettingsPage({ initialTab }: { initialTab?: SettingsTab } = {}) 
                 </span>
                 <Toggle checked={s.allowPrivateNetwork === true} onChange={(v) => save({ settings: { allowPrivateNetwork: v } }, v ? 'Agents can now reach private networks' : 'Private networks blocked')} />
               </label>
+            </Section>
+          )}
+
+          {tab === 'browser' && (
+            <BrowserExtensionSettings />
+          )}
+
+          {tab === 'updates' && (
+            <Section title="Updates" sub="Check for new Synapse releases on GitHub. When a new version is available, a popup will appear every 3 days until you update or skip it.">
+              <UpdateCheckButton />
             </Section>
           )}
         </div>
@@ -504,5 +517,105 @@ function ImageGeneration({ value, onSave }: { value: { providerId?: string; mode
         </>
       )}
     </Section>
+  );
+}
+
+// ---------------------------------------------------------------- browser extension
+
+function BrowserExtensionSettings() {
+  const [status, setStatus] = useState<{ connected: boolean } | null>(null);
+  const [checking, setChecking] = useState(false);
+
+  const checkConnection = async () => {
+    setChecking(true);
+    try {
+      const r = await api.get<{ connected: boolean }>('/browser/status');
+      setStatus(r);
+    } catch {
+      setStatus({ connected: false });
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  useEffect(() => { checkConnection(); }, []);
+
+  const serverUrl = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.hostname}:${location.port || (location.protocol === 'https:' ? '443' : '8787')}/ws/browser`;
+
+  return (
+    <div className="space-y-8">
+      <Section title="Browser Extension" sub="The Synapse Browser Control extension lets workflow agents navigate, read, click, type and screenshot browser tabs. Compatible with Chrome and Firefox.">
+        <div className="flex items-center gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] px-4 py-3">
+          <span className={`size-2.5 rounded-full ${status?.connected ? 'bg-ok' : 'bg-ink-500'}`} />
+          <span className="text-[13px] text-ink-100">
+            {status === null ? 'Checking...' : status.connected ? 'Extension connected' : 'Extension not connected'}
+          </span>
+          <button onClick={checkConnection} disabled={checking} className="ml-auto text-[12px] text-ink-300 hover:text-ink-100 transition disabled:opacity-50">
+            {checking ? 'Checking...' : 'Refresh'}
+          </button>
+        </div>
+      </Section>
+
+      <div className="border-t border-white/[0.06]" />
+
+      <Section title="Installation">
+        <div className="space-y-4">
+          <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-4 space-y-3">
+            <div className="flex items-center gap-2.5">
+              <div className="size-8 rounded-lg bg-gradient-to-br from-blue-400 to-blue-600 grid place-items-center">
+                <Monitor className="size-4 text-white" />
+              </div>
+              <div>
+                <div className="text-[13.5px] font-medium text-ink-50">Chrome / Edge / Brave</div>
+                <div className="text-[11.5px] text-ink-400">Manifest V3</div>
+              </div>
+            </div>
+            <ol className="space-y-1.5 text-[12.5px] text-ink-200 list-decimal list-inside">
+              <li>Open <span className="font-mono text-lav-200 select-all">chrome://extensions</span></li>
+              <li>Enable <span className="font-medium text-ink-100">Developer mode</span> (top right)</li>
+              <li>Click <span className="font-medium text-ink-100">Load unpacked</span></li>
+              <li>Select the <span className="font-mono text-lav-200">extension/</span> folder inside your Synapse installation</li>
+              <li>Click the extension icon and connect to: <span className="font-mono text-lav-200 select-all text-[11.5px]">{serverUrl}</span></li>
+            </ol>
+          </div>
+
+          <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-4 space-y-3">
+            <div className="flex items-center gap-2.5">
+              <div className="size-8 rounded-lg bg-gradient-to-br from-orange-400 to-orange-600 grid place-items-center">
+                <Globe className="size-4 text-white" />
+              </div>
+              <div>
+                <div className="text-[13.5px] font-medium text-ink-50">Firefox</div>
+                <div className="text-[11.5px] text-ink-400">Manifest V3</div>
+              </div>
+            </div>
+            <ol className="space-y-1.5 text-[12.5px] text-ink-200 list-decimal list-inside">
+              <li>Open <span className="font-mono text-lav-200 select-all">about:debugging#/runtime/this-firefox</span></li>
+              <li>Click <span className="font-medium text-ink-100">Load Temporary Add-on</span></li>
+              <li>Select <span className="font-mono text-lav-200">extension/manifest.json</span> from your Synapse installation</li>
+              <li>Click the extension icon and connect</li>
+            </ol>
+          </div>
+        </div>
+      </Section>
+
+      <div className="border-t border-white/[0.06]" />
+
+      <Section title="Usage in Workflows" sub="Once connected, any workflow agent with the browser_control tool can drive browser tabs.">
+        <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-4">
+          <div className="text-[11.5px] font-mono text-ink-300 space-y-1">
+            <div className="text-ink-500">// Available commands:</div>
+            <div><span className="text-lav-300">navigate</span> <span className="text-ink-500">{'--'} open a URL in a tab</span></div>
+            <div><span className="text-lav-300">read_page</span> <span className="text-ink-500">{'--'} read page content (text + HTML)</span></div>
+            <div><span className="text-lav-300">click</span> <span className="text-ink-500">{'--'} click an element by CSS selector</span></div>
+            <div><span className="text-lav-300">type</span> <span className="text-ink-500">{'--'} type text into an input</span></div>
+            <div><span className="text-lav-300">screenshot</span> <span className="text-ink-500">{'--'} capture the visible tab</span></div>
+            <div><span className="text-lav-300">execute_js</span> <span className="text-ink-500">{'--'} run JavaScript on the page</span></div>
+            <div><span className="text-lav-300">find</span> <span className="text-ink-500">{'--'} search for text on the page</span></div>
+          </div>
+        </div>
+        <div className="text-[11.5px] text-ink-500">Also works as a tab-control backend for Claude Code and OpenCode when configured to connect to this server.</div>
+      </Section>
+    </div>
   );
 }

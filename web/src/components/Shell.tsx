@@ -4,6 +4,7 @@ import type { ReactNode } from 'react';
 import { NavLink, useNavigate } from 'react-router-dom';
 import { useApp } from '@/lib/store';
 import { Logo } from './ui';
+import { UpdateChecker } from './UpdateChecker';
 
 const NAV = [
   { to: '/chat', label: 'Chat', icon: MessageSquarePlus },
@@ -83,6 +84,7 @@ export function Shell({ children }: { children: ReactNode }) {
         )}
         <div className="flex-1 min-h-0">{children}</div>
       </main>
+      <UpdateChecker />
     </div>
   );
 }
