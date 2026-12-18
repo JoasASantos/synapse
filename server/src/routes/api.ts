@@ -18,7 +18,7 @@ import { applyReplacements, bumpSkillUse, invokedSkills, library, uploadsFor } f
 import { attachmentsBlock } from '../uploads.ts';
 import { bundleHtml, runFiles } from '../engine/reducer.ts';
 import { allCliStatus, cliLogin, cliStatus, isCliKind } from '../providers/cli.ts';
-import { getProvider, listProviders, userSettings, mergeModelStatus, markModel, MODEL_UNAVAILABLE } from '../providers/registry.ts';
+import { getProvider, listProviders, userSettings, mergeModelStatus, markModel, MODEL_UNAVAILABLE, resolveModel } from '../providers/registry.ts';
 import { encrypt, hashPassword, requireAuth, signToken, userIdOf, verifyPassword } from '../security.ts';
 import { toolCatalog } from '../tools/index.ts';
 import { userToolset } from '../tools/registry.ts';
@@ -1239,24 +1239,43 @@ api.get('/browser/extension.zip', async (_req, res) => {
   res.send(buf);
 });
 
-// ---------------------------------------------------------------- /btw — quick system status
-api.get('/btw', (req, res) => {
-  const uid = userIdOf(req);
+// ---------------------------------------------------------------- /btw — quick conversational status
+
+function gatherBtwContext(uid: string) {
   const runs = all('SELECT id, workflow_name, status, started_at FROM runs WHERE user_id=? ORDER BY started_at DESC LIMIT 10', uid);
   const active = runs.filter((r: any) => r.status === 'running' || r.status === 'waiting');
   const completed = runs.filter((r: any) => r.status === 'completed');
   const failed = runs.filter((r: any) => r.status === 'failed');
-  const skills = all('SELECT COUNT(*) as count FROM skills WHERE user_id=?', uid)[0]?.count ?? 0;
-  const sessions = all('SELECT COUNT(*) as count FROM sessions WHERE user_id=?', uid)[0]?.count ?? 0;
+  const skillCount = all('SELECT COUNT(*) as count FROM skills WHERE user_id=?', uid)[0]?.count ?? 0;
+  const sessionCount = all('SELECT COUNT(*) as count FROM sessions WHERE user_id=?', uid)[0]?.count ?? 0;
   const extensionConnected = browserConnected();
   const uptime = process.uptime();
   const h = Math.floor(uptime / 3600);
   const m = Math.floor((uptime % 3600) / 60);
-  res.json({
-    server: { uptime: h ? `${h}h ${m}m` : `${m}m`, version: CURRENT_VERSION, memory: `${Math.round(process.memoryUsage.rss() / 1024 / 1024)} MB` },
-    runs: { active: active.map((r: any) => ({ id: r.id, name: r.workflow_name, status: r.status })), recentCompleted: completed.length, recentFailed: failed.length, total: runs.length },
-    skills,
-    sessions,
-    extension: extensionConnected,
-  });
-});
+  return [
+    `Synapse v${CURRENT_VERSION}`,
+    `Server uptime: ${h ? `${h}h ${m}m` : `${m}m`}, memory: ${Math.round(process.memoryUsage.rss() / 1024 / 1024)} MB`,
+    `Active runs (${active.length}): ${active.length ? active.map((r: any) => `"${r.workflow_name}" (${r.status})`).join(', ') : 'none'}`,
+    `Recent completed: ${completed.length}, failed: ${failed.length} (last 10 runs)`,
+    `All recent runs: ${runs.map((r: any) => `"${r.workflow_name}" — ${r.status}`).join('; ') || 'none'}`,
+    `Skills: ${skillCount}, Sessions: ${sessionCount}`,
+    `Browser extension: ${extensionConnected ? 'connected' : 'not connected'}`,
+  ].join('\n');
+}
+
+api.post('/btw', wrap(async (req, res) => {
+  const uid = userIdOf(req);
+  const question = String(req.body?.question || '').trim();
+  const context = gatherBtwContext(uid);
+
+  const { provider, model } = resolveModel(uid);
+  const system = `You are Synapse's assistant. Answer the user's question about their Synapse instance concisely and helpfully, in the same language they use. Here is the current system state:\n\n${context}`;
+  const messages = [{ role: 'user' as const, content: question || 'Como esta o status do sistema?' }];
+
+  try {
+    const result = await streamChat(provider, { model, system, messages, maxTokens: 500, temperature: 0.3 });
+    res.json({ answer: result.text, context });
+  } catch {
+    res.json({ answer: null, context });
+  }
+}));

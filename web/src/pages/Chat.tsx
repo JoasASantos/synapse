@@ -252,19 +252,13 @@ export function ChatPage() {
     setInput('');
 
     if (/^\/btw\b/i.test(content)) {
+      const question = content.replace(/^\/btw\s*/i, '').trim();
       const userMsg: ChatMessage = { id: `btw_q_${Date.now()}`, role: 'user', content, meta: {}, createdAt: Date.now() };
       setMessages((m) => [...m, userMsg]);
       try {
-        const status = await api.get<any>('/btw');
-        const lines = [
-          `**Synapse Status** (v${status.server.version})`,
-          `- Server uptime: ${status.server.uptime} \u00b7 Memory: ${status.server.memory}`,
-          `- Active runs: ${status.runs.active.length}${status.runs.active.length ? ' \u2014 ' + status.runs.active.map((r: any) => `*${r.name}* (${r.status})`).join(', ') : ''}`,
-          `- Completed: ${status.runs.recentCompleted} \u00b7 Failed: ${status.runs.recentFailed} (last 10)`,
-          `- Skills: ${status.skills} \u00b7 Sessions: ${status.sessions}`,
-          `- Browser extension: ${status.extension ? 'connected' : 'not connected'}`,
-        ].join('\n');
-        const reply: ChatMessage = { id: `btw_a_${Date.now()}`, role: 'assistant', content: lines, meta: {}, createdAt: Date.now() };
+        const r = await api.post<{ answer: string | null; context: string }>('/btw', { question });
+        const text = r.answer || r.context;
+        const reply: ChatMessage = { id: `btw_a_${Date.now()}`, role: 'assistant', content: text, meta: {}, createdAt: Date.now() };
         setMessages((m) => [...m, reply]);
       } catch (e: any) {
         const reply: ChatMessage = { id: `btw_e_${Date.now()}`, role: 'assistant', content: `Could not fetch status: ${e.message}`, meta: {}, createdAt: Date.now() };
