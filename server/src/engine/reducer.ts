@@ -370,3 +370,28 @@ export function bundleHtml(files: { path: string; content: string }[]): string |
       return f ? `<script${isModule ? ' type="module"' : ''} data-file="${f.path}">\n${f.content.replace(/<\/script>/gi, '<\\/script>')}\n</script>` : tag;
     });
 }
+
+/** Summarise declared packages and configuration keys. Never display .env values. */
+export function setupChanges(files: { path: string; content: string; base?: string }[]) {
+  const packages = new Set<string>();
+  const variables = new Set<string>();
+  function dependencies(text?: string): Record<string, unknown> {
+    try {
+      const pkg = JSON.parse(text || '{}');
+      return { ...pkg.dependencies, ...pkg.devDependencies };
+    } catch { return {}; }
+  }
+  const keys = (s = '') => new Set([...s.matchAll(/^\s*(?:export\s+)?([A-Za-z_]\w*)\s*=/gm)].map(m => m[1]));
+  for (const f of files) {
+    if (f.content === f.base) continue;
+    if (/(^|\/)package\.json$/.test(f.path)) {
+      const prev = dependencies(f.base);
+      for (const name of Object.keys(dependencies(f.content))) if (!Object.hasOwn(prev, name)) packages.add(name);
+    }
+    if (/(^|\/)\.env\.(example|sample|template)$/.test(f.path)) {
+      const prev = keys(f.base);
+      for (const key of keys(f.content)) if (!prev.has(key)) variables.add(key);
+    }
+  }
+  return { packages: [...packages], variables: [...variables] };
+}

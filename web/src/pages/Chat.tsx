@@ -201,13 +201,22 @@ export function ChatPage() {
   }, [finished]);
 
   const currentProjectId = session ? session.projectId : newProjectId;
+  const [paths, setPaths] = useState<string[]>([]);
+  useEffect(() => {
+    setPaths([]);
+    const url = currentProjectId ? `/projects/${currentProjectId}/paths` : session?.id ? `/sessions/${session.id}/paths` : null;
+    if (!url || live.state?.status === 'running') return;
+    const ctrl = new AbortController();
+    api.get<string[]>(url, ctrl.signal).then(p => { if (!ctrl.signal.aborted) setPaths(p); }).catch(() => {});
+    return () => ctrl.abort();
+  }, [currentProjectId, session?.id, live.state?.status, activeRunId]);
   const mentionable = useMemo(() => {
     const others = sessions.filter((x) => x.id !== session?.id && x.runs > 0);
     const inProject = currentProjectId ? others.filter((x) => x.projectId === currentProjectId) : [];
     const rest = others.filter((x) => !inProject.includes(x)).slice(0, 20);
     const pname = projects.find((p) => p.id === currentProjectId)?.name;
-    return [...inProject.map((x) => ({ id: x.id, title: x.title, sub: pname ? `in ${pname}` : undefined })), ...rest.map((x) => ({ id: x.id, title: x.title, sub: timeAgo(x.updatedAt) }))];
-  }, [sessions, session?.id, currentProjectId, projects]);
+    return [...paths.map(title => ({ id: `file:${title}`, title, file: true, sub: 'File' })), ...inProject.map((x) => ({ id: x.id, title: x.title, sub: pname ? `in ${pname}` : undefined })), ...rest.map((x) => ({ id: x.id, title: x.title, sub: timeAgo(x.updatedAt) }))];
+  }, [paths, sessions, session?.id, currentProjectId, projects]);
 
   /** Events of a planning job, from the POST that started it or from re-attaching after coming back. */
   const onPlannerLine = useCallback((o: any) => {
@@ -433,7 +442,7 @@ export function ChatPage() {
             busy={false}
             onSend={(text, ids, refs) => send(text, ids, refs)}
             mentions={mentionable}
-            placeholder={latestWorkflow ? 'Ask for changes, or describe a new workflow…  (/ skills · @ other chats)' : 'Describe what your agents should do…  (/ skills · @ other chats · drop files)'}
+            placeholder={latestWorkflow ? 'Ask for changes, or describe a new workflow…  (/ skills · @ files or chats)' : 'Describe what your agents should do…  (/ skills · @ files or chats · drop files)'}
             left={
               <>
                 <div className="max-w-[220px]">

@@ -53,7 +53,7 @@ test('a circular graph fails without starting agents', async () => {
 test('explicit checks fail closed when a project has no checks', async () => {
   const graph: any = { nodes: [{ id: 't', type: 'trigger', position: { x: 0, y: 0 }, data: {} }], edges: [] };
   const state = await waitDone(startRun({ userId: 'u_test', graph, workflowName: 'verify', input: '', trigger: 'manual', verify: true,
-    base: { runId: 'workspace', files: [{ path: 'index.html', content: 'Hello' }] } }));
+    base: { runId: 'workspace', files: [{ path: 'notes.txt', content: 'Hello' }] } }));
   assert.equal(state.status, 'failed');
   assert.match(Object.values(state.nodes).at(-1)?.error || '', /No supported checks/);
 });

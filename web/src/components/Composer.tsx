@@ -79,8 +79,8 @@ export function Composer({
   value: string;
   onChange: (v: string) => void;
   onSend: (text: string, attachmentIds: string[], refs: string[]) => void;
-  /** Earlier chats that can be referenced with @. */
-  mentions?: { id: string; title: string; sub?: string }[];
+  /** File mentions stay in the text. Only chat IDs go into refs. */
+  mentions?: { id: string; title: string; sub?: string; file?: boolean }[];
   busy?: boolean;
   placeholder?: string;
   left?: ReactNode;
@@ -150,21 +150,22 @@ export function Composer({
       setSlash({ q: m[1], start: caret - m[1].length - 1 });
       setHi(0);
     } else setSlash(null);
-    const a = mentions.length ? before.match(/(?:^|\s)@([^\s@]{0,40})$/) : null;
+    const a = mentions.length ? before.match(/(?:^|\s)@([^\s@]{0,300})$/) : null;
     if (a) {
       setMention({ q: a[1], start: caret - a[1].length - 1 });
       setHi(0);
     } else setMention(null);
   };
-  const pickMention = (m: { id: string; title: string }) => {
+  const pickMention = (m: { id: string; title: string; file?: boolean }) => {
     if (!mention) return;
     const caret = ta.current?.selectionStart ?? value.length;
-    const next = `${value.slice(0, mention.start)}@${m.title} ${value.slice(caret)}`;
+    const title = m.file && /\s/.test(m.title) ? '`' + m.title + '`' : m.title;
+    const next = `${value.slice(0, mention.start)}@${title} ${value.slice(caret)}`;
     onChange(next);
-    setPicked((p) => (p.some((x) => x.id === m.id) ? p : [...p, { id: m.id, title: m.title }]));
+    if (!m.file) setPicked((p) => (p.some((x) => x.id === m.id) ? p : [...p, { id: m.id, title: m.title }]));
     setMention(null);
     requestAnimationFrame(() => {
-      const pos = mention.start + m.title.length + 2;
+      const pos = mention.start + title.length + 2;
       ta.current?.focus();
       ta.current?.setSelectionRange(pos, pos);
     });
@@ -283,8 +284,8 @@ export function Composer({
             className="absolute left-2 right-2 bottom-full mb-2 z-30 rounded-xl border border-white/[0.08] bg-ink-850/95 backdrop-blur-xl shadow-2xl overflow-hidden"
           >
             <div className="px-3 py-2 text-[10.5px] uppercase tracking-[0.12em] text-ink-400 border-b border-white/[0.05] flex items-center gap-1.5">
-              <AtSign className="size-3" /> Reference another chat
-              <span className="ml-auto normal-case tracking-normal">its memory and latest result go to the planner and agents</span>
+              <AtSign className="size-3" /> Reference a file or chat
+              <span className="ml-auto normal-case tracking-normal">Up to 4 files</span>
             </div>
             <div className="max-h-[260px] overflow-auto p-1">
               {mentionMatches.map((m, i) => (
@@ -298,13 +299,13 @@ export function Composer({
                   className={clsx('w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-left', i === hi ? 'bg-white/[0.07]' : '')}
                 >
                   <span className="size-6 rounded-md grid place-items-center shrink-0 bg-lav-400/15">
-                    <MessageSquare className="size-3 text-lav-300" />
+                    {m.file ? <File className="size-3 text-lav-300" /> : <MessageSquare className="size-3 text-lav-300" />}
                   </span>
                   <span className="text-[12.5px] text-ink-50 truncate">{m.title}</span>
                   {m.sub && <span className="ml-auto pl-2 text-[11px] text-ink-400 shrink-0">{m.sub}</span>}
                 </button>
               ))}
-              {!mentionMatches.length && <div className="px-3 py-4 text-[12px] text-ink-400 text-center">No chat matches “{mention.q}”.</div>}
+              {!mentionMatches.length && <div className="px-3 py-4 text-[12px] text-ink-400 text-center">No file or chat matches “{mention.q}”.</div>}
             </div>
           </motion.div>
         )}
@@ -356,7 +357,7 @@ export function Composer({
           if (mention && mentionMatches.length) {
             if (e.key === 'ArrowDown') return e.preventDefault(), setHi((h) => (h + 1) % mentionMatches.length);
             if (e.key === 'ArrowUp') return e.preventDefault(), setHi((h) => (h - 1 + mentionMatches.length) % mentionMatches.length);
-            if (e.key === 'Enter' || e.key === 'Tab') return e.preventDefault(), pickMention(mentionMatches[hi]);
+            if (e.key === 'Enter' || e.key === 'Tab') return e.preventDefault(), pickMention(mentionMatches[hi] || mentionMatches[0]);
           }
           if (e.key === 'Escape' && mention) return setMention(null);
           if (slash && matches.length) {

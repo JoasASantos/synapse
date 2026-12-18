@@ -50,7 +50,7 @@ export function projectChecks(files: Map<string, string>) {
   if (files.has('package.json')) {
     const pkg = JSON.parse(files.get('package.json')!);
     const checks = ['typecheck', 'lint', 'test', 'build'].filter(k => typeof pkg.scripts?.[k] === 'string');
-    if (!checks.length) return [];
+    if (!checks.length) return files.has('index.html') ? [staticPageCheck] : [];
     return [files.has('package-lock.json') ? 'npm ci' : 'npm install', ...checks.map(k => 'npm run ' + k)];
   }
   if (files.has('go.mod')) return ['go test ./...', 'go build ./...'];
@@ -62,5 +62,29 @@ export function projectChecks(files: Map<string, string>) {
     }
     return commands;
   }
-  return [];
+  return files.has('index.html') ? [staticPageCheck] : [];
 }
+
+// Static HTML projects have no build script. Check local includes and JS syntax
+// without evaluating any page code. This constant is executed inside Docker.
+export const staticPageCheck = String.raw`node -e '
+const fs = require("node:fs"), path = require("node:path");
+const html = fs.readFileSync("index.html", "utf8").replace(/<!--[\s\S]*?-->/g, "");
+if (!/<[a-z][^>]*>/i.test(html)) throw Error("No markup in index.html");
+function local(url) {
+  if (!url || /^(?:[a-z]+:|\/\/|#)/i.test(url)) return;
+  const file = path.resolve("/work", url.replace(/^\//, "").split(/[?#]/)[0]);
+  if (!file.startsWith("/work/") || !fs.existsSync(file)) throw Error("Missing local asset: " + url);
+  return fs.readFileSync(file, "utf8");
+}
+const attr = (tag, name) => tag.match(new RegExp("\\s"+name+"\\s*=\\s*[\\x22\\x27]([^\\x22\\x27]*)", "i"))?.[1];
+for (const [tag] of html.matchAll(/<link\b[^>]*>/gi)) if (attr(tag,"rel") === "stylesheet") local(attr(tag,"href"));
+for (const [,attrs,body] of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)) {
+  const type = attr(attrs,"type") || "text/javascript";
+  if (!/^(?:module|(?:text|application)\/javascript)$/i.test(type)) continue;
+  const src = attr(attrs,"src");
+  const code = src ? local(src) : body;
+  if (code !== undefined) require("node:child_process").execFileSync(process.execPath, ["--check","--input-type="+(type === "module" ? "module" : "commonjs")], {input:code});
+}
+console.log("HTML includes and script syntax passed");
+'`;

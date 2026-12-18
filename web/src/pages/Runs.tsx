@@ -114,7 +114,7 @@ export function RunDetailPage() {
   const { id } = useParams();
   const nav = useNavigate();
   const live = useRunStream(id);
-  const [tab, setTab] = useState<RunTab>('output');
+  const [tab, setTab] = useState<RunTab>(() => new URLSearchParams(window.location.search).get('tab') === 'code' ? 'code' : 'output');
   const [meta, setMeta] = useState<RunSummary | null>(null);
   useEffect(() => {
     api.get<RunSummary>(`/runs/${id}`).then(setMeta).catch(() => nav('/runs'));

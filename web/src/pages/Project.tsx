@@ -257,7 +257,7 @@ function ProjectCode({ projectId, onChanged }: { projectId: string; onChanged: (
     onChanged();
   };
   if (!files) return <div className="p-8 text-[13px] text-ink-400">Loading…</div>;
-  const rf = { files: merged, write, revert: async () => {}, hasEdits: false, hasBase: false, changedCount: 0, extracted: [] } as any;
+  const rf = { files: merged, write, revert: async () => {}, hasEdits: false, hasBase: false, changedCount: 0, deletedPaths: [], extracted: [] };
   return (
     <div className="h-full">
       <CodeTab runId={`project-${projectId}`} run={{ status: 'completed' } as RunState} graph={{ nodes: [], edges: [] } as Graph} rf={rf} />
@@ -268,10 +268,12 @@ function ProjectCode({ projectId, onChanged }: { projectId: string; onChanged: (
 // ---------------------------------------------------------------- timeline
 
 function Timeline({ projectId, changes, onChanged }: { projectId: string; changes: Change[]; onChanged: () => void }) {
+  const [preview, setPreview] = useState(false);
   const [confirm, setConfirm] = useState(false);
   const revert = async (id: string, path?: string) => {
     try {
-      const r = await api.post<{ reverted: number }>(`/projects/${projectId}/changes/${id}/revert`, { path });
+      const r = await api.post<{ reverted: number }>(`/projects/${projectId}/changes/${id}/${preview ? 'restore' : 'revert'}`, preview ? { head: detail?.head } : { path });
+      setPreview(false);
       toast(r.reverted ? `Reverted ${r.reverted} file${r.reverted === 1 ? '' : 's'}` : 'Nothing to revert — the files already match', 'ok');
       setConfirm(false);
       onChanged();
@@ -280,23 +282,27 @@ function Timeline({ projectId, changes, onChanged }: { projectId: string; change
     }
   };
   const [open, setOpen] = useState<string | null>(changes[0]?.id ?? null);
-  const [detail, setDetail] = useState<{ id: string; files: { path: string; kind: string; before: string | null; after: string | null }[] } | null>(null);
+  const [detail, setDetail] = useState<{ id: string; head?: string; files: { path: string; kind: string; before: string | null; after: string | null }[] } | null>(null);
   const [file, setFile] = useState<string | null>(null);
   useEffect(() => {
     if (!open) return;
+    setConfirm(false);
     setDetail(null);
-    api.get<any>(`/projects/${projectId}/changes/${open}`).then((d) => {
+    const ctrl = new AbortController();
+    api.get<any>(`/projects/${projectId}/changes/${open}${preview ? '?restore=1' : ''}`, ctrl.signal).then((d) => {
+      if (ctrl.signal.aborted) return;
       setDetail(d);
       setFile(d.files[0]?.path ?? null);
-    });
-  }, [open, projectId]);
+    }).catch(e => { if (!ctrl.signal.aborted) toast(e.message, 'error'); });
+    return () => ctrl.abort();
+  }, [open, projectId, preview]);
   const cur = detail?.files.find((f) => f.path === file);
   if (!changes.length) return <div className="p-8"><Empty text="Nothing has changed the project's code yet." /></div>;
   return (
     <div className="h-full grid grid-cols-[380px_1fr] min-h-0">
       <div className="overflow-auto border-r border-white/[0.06] p-3 space-y-1.5">
         {changes.map((c) => (
-          <ChangeRow key={c.id} c={c} open={open === c.id} onClick={() => setOpen(c.id)} />
+          <ChangeRow key={c.id} c={c} open={open === c.id} onClick={() => { setPreview(false); setOpen(c.id); }} />
         ))}
       </div>
       <div className="flex flex-col min-h-0">
@@ -305,21 +311,27 @@ function Timeline({ projectId, changes, onChanged }: { projectId: string; change
             <div className="shrink-0 flex flex-wrap items-center gap-1 p-2 border-b border-white/[0.06] bg-ink-900">
               <div className="w-full flex items-center gap-2 px-1 pb-1">
                 <span className="text-[12px] text-ink-300 truncate">{changes.find((c) => c.id === detail.id)?.summary}</span>
-                {cur && detail.files.length > 1 && (
+                {detail.id !== changes[0]?.id && (
+                  <button className="ml-auto shrink-0 text-xs text-lav-300" onClick={() => setPreview(!preview)}>
+                    {preview ? 'Back to change' : 'Compare with current'}
+                  </button>
+                )}
+                {!preview && cur && detail.files.length > 1 && (
                   <button className="ml-auto shrink-0 text-xs text-ink-300 hover:text-white" onClick={() => {
                     if (window.confirm(`Restore ${cur.path} to the version before this change?`)) revert(detail.id, cur.path);
                   }}>Revert file</button>
                 )}
-                {confirm ? (
+                {!detail.files.length ? <span className="text-xs text-ink-300">Already current</span> : confirm ? (
                   <button onClick={() => revert(detail.id)} onMouseLeave={() => setConfirm(false)} className="ml-auto h-7 px-2.5 rounded-md text-[11.5px] text-bad bg-bad/10 shrink-0">
-                    Put these {detail.files.length} file{detail.files.length === 1 ? '' : 's'} back as they were?
+                    {preview ? 'Restore this version?' : 'Revert this change?'} ({detail.files.length} files)
                   </button>
                 ) : (
                   <button onClick={() => setConfirm(true)} className="ml-auto h-7 px-2.5 rounded-md text-[11.5px] text-ink-300 hover:text-ink-50 hover:bg-white/[0.06] inline-flex items-center gap-1.5 shrink-0">
-                    <Undo2 className="size-3.5" /> Revert this change
+                    <Undo2 className="size-3.5" /> {preview ? 'Restore version' : 'Revert this change'}
                   </button>
                 )}
               </div>
+              {preview && <div className="w-full text-xs text-ink-300">Current → selected version. Restoring records a new change.</div>}
               {detail.files.map((f) => (
                 <button key={f.path} onClick={() => setFile(f.path)} className={clsx('inline-flex items-center gap-1.5 rounded-md px-2 h-7 text-[11.5px] font-mono', file === f.path ? 'bg-white/[0.08] text-ink-50' : 'text-ink-300 hover:bg-white/[0.04]')}>
                   <span className={clsx('font-semibold', KIND[f.kind as 'A'])}>{f.kind}</span> {f.path}

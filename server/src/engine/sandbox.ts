@@ -103,12 +103,12 @@ export function runInSandbox(o: {
 export const RUN_TOOL_DEF: ToolDef = {
   name: 'run_command',
   description:
-    'Run a shell command on the project in an isolated container (Linux, the project mounted at /work; Node, Python or Go picked from the project, or set runtime). Use it to install dependencies, run the tests, a build, a linter or a script, and read the output to find and fix problems. Dependencies you install stay for later commands in this run. Nothing you create here changes the project — make changes with your file tools.',
+    'Run a shell command on the project in an isolated container (Linux, the project mounted at /work; Node, Python, Rust or Go picked from the project, or set runtime). Use it to install dependencies, run the tests, a build, a linter or a script, and read the output to find and fix problems. Dependencies you install stay for later commands in this run. Nothing you create here changes the project — make changes with your file tools.',
   parameters: {
     type: 'object',
     properties: {
       command: { type: 'string', description: 'e.g. "npm install && npm test"' },
-      runtime: { type: 'string', enum: ['node', 'python', 'go'] },
+      runtime: { type: 'string', enum: ['node', 'python', 'go', 'rust'] },
       timeout_seconds: { type: 'number', description: 'default 180, max 900' },
     },
     required: ['command'],

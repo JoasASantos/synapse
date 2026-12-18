@@ -1,4 +1,4 @@
-import { dependencies, checkWrites, projectChecks } from './validation.ts';
+import { dependencies, checkWrites, projectChecks, staticPageCheck } from './validation.ts';
 import { applyReplacements, skillsByName } from '../routes/library.ts';
 import { all, get, id as newId, now, parse, run as sqlRun } from '../db.ts';
 import { estimateTokens, streamChat } from '../providers/llm.ts';
@@ -88,6 +88,7 @@ export function cancelRun(runId: string): boolean {
 
 export interface StartRunOptions {
   verify?: boolean;
+  manualCheck?: { repair: boolean; projectId?: string };
   checkId?: string;
   userId: string;
   graph: Graph;
@@ -109,7 +110,7 @@ export function startRun(o: StartRunOptions): string {
     const checkId = newId('check_');
     const { nodes, edges } = o.graph;
     const leaves = nodes.filter(n => !edges.some(e => e.source === n.id));
-    const check: GraphNode = { id: checkId, type: 'agent', data: { label: 'Project checks', agentName: 'Project checks' },
+    const check: GraphNode = { id: checkId, type: 'agent', data: { label: 'Project checks', agentName: 'Project checks', manualRepair: o.manualCheck?.repair },
       position: { x: Math.max(...nodes.map(n => n.position.x)) + 340, y: 0 } };
     o = { ...o, checkId, graph: { nodes: [...nodes, check], edges: [...edges, ...leaves.map(n => ({ id: newId('e_'), source: n.id, target: checkId }))] } };
   }
@@ -121,7 +122,7 @@ export function startRun(o: StartRunOptions): string {
     runId, o.userId, o.workflowId ?? null, o.sessionId ?? null, o.workflowName, o.trigger, 'running', o.input, JSON.stringify(o.graph), now(),
   );
   // What's needed to pick the run up again after a restart (graph, input and base files are stored too).
-  sqlRun('UPDATE runs SET options_json=? WHERE id=?', JSON.stringify({ defaultModel: o.defaultModel, memory: o.memory, checkId: o.checkId }), runId);
+  sqlRun('UPDATE runs SET options_json=? WHERE id=?', JSON.stringify({ defaultModel: o.defaultModel, memory: o.memory, checkId: o.checkId, manualCheck: o.manualCheck }), runId);
   if (o.base) {
     sqlRun('UPDATE runs SET base_run_id=? WHERE id=?', o.base.runId, runId);
     saveBaseFiles(runId, o.base.files);
@@ -363,8 +364,17 @@ async function execute(runId: string, lr: LiveRun, o: StartRunOptions, resumed =
       if (settled.has(n.id)) continue;
       if (n.type === 'tool' && !n.data?.continueOnError && !ctx.toolset.byName.has(n.data?.tool))
         throw new Error(`Unavailable tool at ${label(n)}: ${n.data?.tool}`);
-      if (n.type === 'agent' && n.data?.providerId && resolveModel(o.userId, n.data, o.defaultModel).provider.id !== n.data.providerId)
-        log(`${label(n)}: configured provider unavailable, using a fallback`, 'warn', n.id);
+      if (n.type === 'agent' && n.id !== o.checkId) {
+        const { provider, model } = resolveModel(o.userId, n.data, o.defaultModel);
+        if (n.data?.providerId && provider.id !== n.data.providerId) log(`${label(n)}: configured provider unavailable, using a fallback`, 'warn', n.id);
+        if (provider.models.some(m => m.id === model && m.status === 'unavailable'))
+          log(`${label(n)}: ${model} was unavailable at last check`, 'warn', n.id);
+        if (!n.data?.instruction && !n.data?.systemPrompt) log(`${label(n)} has no instructions`, 'warn', n.id);
+        for (const tool of Array.isArray(n.data?.tools) ? n.data.tools : []) {
+          if (!ctx.toolset.expand([tool]).length && !isEditTool(tool) && !isProjectTool(tool) && tool !== RUN_TOOL_DEF.name)
+            log(`${label(n)}: unavailable tool ${tool}`, 'warn', n.id);
+        }
+      }
     }
     while (settled.size < graph.nodes.length) {
       if (signal.aborted) throw new Error('Run cancelled');
@@ -714,10 +724,11 @@ async function agentLoop(
           let out: string;
           if (runTool) {
             // Its own copy of the project (dependencies installed there persist for the run; nothing flows back).
-            const dir = syncWorkingCopy(ctx.runId, currentProject(ctx), 'exec');
+            const dir = syncWorkingCopy(ctx.runId, currentProject(ctx), 'exec-' + (opts.workerId || n.id));
             const r = await runInSandbox({ dir, command: String(call.args.command || ''), runtime: call.args.runtime, timeoutMs: (Number(call.args.timeout_seconds) || 180) * 1000, signal: ctx.signal });
             ctx.log(`${label(n)} ran \`${String(call.args.command).slice(0, 80)}\` → ${r.timedOut ? 'timed out' : `exit ${r.exitCode}`}`, r.exitCode === 0 ? 'info' : 'warn', n.id);
             out = formatSandboxResult(r);
+            if (r.timedOut || r.exitCode !== 0) throw new Error(out);
           } else if (editTool) {
             const r = applyEditTool(currentProject(ctx), call.name, call.args);
             ctx.emit({ type: 'node:file', nodeId: n.id, path: r.path, content: r.content });
@@ -840,16 +851,20 @@ async function verifyProject(ctx: ExecCtx, n: GraphNode, ancestors: ReturnType<t
   const commands = projectChecks(initial);
   if (!commands.length) throw new Error('No supported checks found. Disable Checks to run without validation.');
   if (!(await dockerStatus()).ok) throw new Error('Docker unavailable. Checks could not run.');
-  const runtime = commands[0].startsWith('python') ? 'python' : commands[0].split(' ')[0] === 'cargo' ? 'rust' : undefined;
-  const writer = ctx.graph.nodes.find(a => a.type === 'agent' && a.id !== nodeId && state.nodes[a.id]?.status === 'done');
+  const runtime = commands[0].startsWith('python') ? 'python' : commands[0].startsWith('cargo') ? 'rust' : commands[0].startsWith('go ') ? 'go' : 'node';
+  const writer = n.data.manualRepair ? n : ctx.graph.nodes.find(a => a.type === 'agent' && a.id !== nodeId && state.nodes[a.id]?.status === 'done');
   for (let attempt = 0; attempt <= 2; attempt++) {
     ctx.signal.throwIfAborted();
     const files = snapshot();
+    if (files.get('package.json') !== initial.get('package.json') && initial.has('package.json')) {
+      const scripts = (json?: string) => JSON.stringify(JSON.parse(json || '{}').scripts || {});
+      if (scripts(files.get('package.json')) !== scripts(initial.get('package.json'))) throw new Error('Automatic repair changed check scripts. Review the patch manually.');
+    }
     const dir = syncWorkingCopy(ctx.runId, files, newId('verify_'));
-    const command = commands.join(' && ');
+    const command = commands[0] === staticPageCheck ? 'HTML includes and JavaScript syntax' : commands.join(' && ');
     const call = { id: newId('check_'), name: 'project_checks', args: { command } };
     ctx.emit({ type: 'node:tool', nodeId, call });
-    const result = await runInSandbox({ dir, command, runtime, signal: ctx.signal });
+    const result = await runInSandbox({ dir, command: commands.join(' && '), runtime, signal: ctx.signal, network: commands[0] !== staticPageCheck });
     ctx.signal.throwIfAborted();
     const report = formatSandboxResult(result);
     const failed = result.exitCode !== 0 || result.timedOut;

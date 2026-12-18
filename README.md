@@ -79,9 +79,13 @@ Synapse drives the official CLIs headlessly — `claude -p`, `codex exec`, `open
 
 ## Developing an existing project
 
+[Manual test checklist in Portuguese](docs/testes-0.2.0.md)
+
+In **Code**, use **Run checks** on saved files. If the check fails, **Fix errors** creates a separate run using the default model. Open **Review snapshot** to inspect the diff. In a linked project, **Apply file** publishes one reviewed file if the original has not changed. In **Timeline**, select an older entry and choose **Compare with current** to preview a complete version restore. The restore creates a new history entry.
+
 Choose **Ask** to discuss a change without launching a workflow, **Plan** to review and edit a workflow before running it, or **Build** to start automatically. Schedules created in Plan stay paused. Mention a project file with `@src/app.ts`. Up to four exact paths are included, capped at 6,000 characters each.
 
-**Checks** is optional for chat runs. Enable it only for trusted projects. It installs dependencies and runs project scripts in a temporary Docker container with network access. Synapse looks for npm scripts at the project root (typecheck, lint, test, build), Python files and pytest tests, a Go module or a Cargo manifest. A failing check can trigger up to two additional AI repair attempts. The Code explorer shows command output. Missing Docker, unsupported projects and unresolved failures block automatic publication to the shared workspace. Checks do not roll back external effects of workflow tools.
+**Checks** is optional for chat runs. Enable it only for trusted projects. It installs dependencies and runs project scripts in a temporary Docker container with network access. Synapse looks for npm scripts at the project root (typecheck, lint, test, build), Python files and pytest tests, a Go module a Cargo manifest or a static index.html with local scripts and stylesheets. A failing check can trigger up to two additional AI repair attempts. The Code explorer shows command output. Missing Docker, unsupported projects and unresolved failures block automatic publication to the shared workspace. Checks do not roll back external effects of workflow tools.
 
 Failed runs keep their files for inspection. To retry, use **Redo from a step** and optionally add instructions for the selected agent. Parallel agents should own different files. If another chat edited a file in the meantime, start a fresh patch from the latest project. In **Project → Timeline**, revert a change or an individual file. A conflicting later edit blocks the restore.
 

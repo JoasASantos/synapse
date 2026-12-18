@@ -5,9 +5,10 @@ import { z } from 'zod';
 import { all, get, id as newId, now, parse, run as sqlRun } from '../db.ts';
 import { cancelRun, decideApproval, getLiveRun, resumeRunById, rerunSteps, setRunNodeModel, startRun, subscribe } from '../engine/executor.ts';
 import { layoutGraph, planWorkflow } from '../engine/planner.ts';
-import { applyWorkspaceChange, fileReferences, baseFilesOf, commitEdit, commitRun, consolidateMemory, rememberRun, ensureWorkspace, latestProject, memoryBlock, projectFiles, projectNotes, projectTree, sessionDigest, workspaceFiles, type FileChange } from '../engine/project.ts';
+import { applyWorkspaceChange, restorePreview, fileReferences, baseFilesOf, commitEdit, commitRun, consolidateMemory, rememberRun, ensureWorkspace, latestProject, memoryBlock, projectFiles, projectNotes, projectTree, sessionDigest, workspaceFiles, type FileChange } from '../engine/project.ts';
 import type { RunEvent } from '../engine/reducer.ts';
 import { fireWorkflow, nextRunOf, scheduleTrigger } from '../engine/scheduler.ts';
+import { projectChecks } from '../engine/validation.ts';
 import { dockerStatus } from '../engine/sandbox.ts';
 import { addChannel, notifyUser, publicChannels, removeChannel, updateChannel } from '../engine/notify.ts';
 import { ensureProjectRepo, projectLog, publicGitSettings, pushProject, readRemoteRepo, updateGitSettings } from '../engine/gitsync.ts';
@@ -711,6 +712,55 @@ api.delete('/runs/:id', wrap((req, res) => {
 const savedFiles = (runId: string) => all('SELECT path, content, deleted, updated_at FROM run_files WHERE run_id=?', runId).map((f) => ({ path: f.path, content: f.content, deleted: !!f.deleted, updatedAt: f.updated_at }));
 const FilePath = z.string().trim().min(1).max(300).refine((p) => !p.split('/').some((seg) => seg === '..' || seg === ''), 'Invalid path');
 
+// Manual checks use the same queue, limits, sandbox and stream as chat checks.
+// A detached run cannot publish changes without an explicit file-level review.
+api.post('/checks', wrap(async (req, res) => {
+  const uid = userIdOf(req);
+  const b = z.object({ source: z.enum(['run', 'project']), id: z.string(), repair: z.boolean().default(false) }).parse(req.body);
+  const source = b.source === 'run'
+    ? get('SELECT r.id, r.status, s.project_id FROM runs r LEFT JOIN sessions s ON s.id=r.session_id WHERE r.id=? AND r.user_id=?', b.id, uid)
+    : get('SELECT id, id AS project_id FROM projects WHERE id=? AND user_id=?', b.id, uid);
+  if (!source) return res.status(404).json({ error: 'Not found' });
+  if (['running', 'waiting'].includes(source.status)) return res.status(409).json({ error: 'Wait for this run to finish.' });
+  const files = b.source === 'project' ? workspaceFiles(b.id) : projectFiles(b.id);
+  if (!projectChecks(new Map(files.map(f => [f.path, f.content]))).length)
+    return res.status(400).json({ error: 'No supported checks found in this snapshot.' });
+  if (!(await dockerStatus()).ok) return res.status(409).json({ error: 'Docker is unavailable.' });
+  const runId = startRun({
+    userId: uid, trigger: 'manual', workflowName: b.repair ? 'Check and repair' : 'Project checks',
+    graph: { nodes: [{ id: 'start', type: 'trigger', position: { x: 0, y: 0 }, data: { label: 'Saved files' } }], edges: [] },
+    base: { runId: b.id, files }, input: 'Validate the saved files. Keep existing behaviour and tests.',
+    verify: true, manualCheck: { repair: b.repair, projectId: source.project_id },
+  });
+  res.json({ runId });
+}));
+
+function reviewSource(id: string, uid: string) {
+  const r = get('SELECT r.status, r.options_json, s.project_id FROM runs r LEFT JOIN sessions s ON s.id=r.session_id WHERE r.id=? AND r.user_id=?', id, uid);
+  if (!r || ['running', 'waiting'].includes(r.status)) return;
+  const manual = parse<any>(r.options_json, {}).manualCheck;
+  const projectId = manual?.repair ? manual.projectId : r.status !== 'completed' ? r.project_id : null;
+  return projectId && get('SELECT id, name FROM projects WHERE id=? AND user_id=?', projectId, uid);
+}
+
+api.get('/runs/:id/review', (req, res) => {
+  res.json(reviewSource(String(req.params.id), userIdOf(req)) || null);
+});
+
+api.post('/runs/:id/recover', wrap((req, res) => {
+  const id = String(req.params.id);
+  const p = reviewSource(id, userIdOf(req));
+  if (!p) return res.status(404).json({ error: 'No project for this snapshot' });
+  const b = z.object({ path: FilePath, content: z.string().max(2_000_000), projectId: z.string() }).parse(req.body);
+  const before = baseFilesOf(id).find(f => f.path === b.path)?.content ?? null;
+  const current = get('SELECT content FROM project_files WHERE project_id=? AND path=?', p.id, b.path)?.content ?? null;
+  const after = projectFiles(id).find(f => f.path === b.path)?.content;
+  if (p.id !== b.projectId || current !== before || after !== b.content || after === before)
+    return res.status(409).json({ error: 'File or project changed. Review the current versions first.' });
+  applyWorkspaceChange(p.id, { source: 'edit', summary: 'Recovered ' + b.path, runId: id, files: [{ path: b.path, after }] });
+  res.json({ ok: true });
+}));
+
 api.get('/runs/:id/files', (req, res) => {
   if (!get('SELECT 1 AS ok FROM runs WHERE id=? AND user_id=?', req.params.id, userIdOf(req))) return res.status(404).json({ error: 'Not found' });
   const id = String(req.params.id);
@@ -792,7 +842,7 @@ api.get('/projects/:id/overview', (req, res) => {
   if (!p) return res.status(404).json({ error: 'Not found' });
   ensureWorkspace(p.id);
   const sessions = all('SELECT * FROM sessions WHERE project_id=? ORDER BY updated_at DESC', p.id).map(sessionOut);
-  const changes = all('SELECT c.*, s.title AS session_title FROM project_changes c LEFT JOIN sessions s ON s.id=c.session_id WHERE c.project_id=? ORDER BY c.created_at DESC LIMIT 200', p.id).map((c) => ({
+  const changes = all('SELECT c.*, s.title AS session_title FROM project_changes c LEFT JOIN sessions s ON s.id=c.session_id WHERE c.project_id=? ORDER BY c.rowid DESC LIMIT 200', p.id).map((c) => ({
     id: c.id, source: c.source, summary: c.summary, sessionId: c.session_id, sessionTitle: c.session_title, runId: c.run_id, createdAt: c.created_at,
     files: parse<FileChange[]>(c.files_json, []).map((f) => ({ path: f.path, kind: f.kind })),
   }));
@@ -802,6 +852,17 @@ api.get('/projects/:id/overview', (req, res) => {
     project: projectOut(p), sessions, changes, notes: projectNotes(p.id),
     stats: { files: files.length, bytes: files.reduce((n, f) => n + f.size, 0), runs: runs.n, tokensIn: runs.ti, tokensOut: runs.tout },
   });
+});
+api.get('/projects/:id/paths', (req, res) => {
+  const p = ownedProject(req);
+  if (!p) return res.status(404).json({ error: 'Not found' });
+  ensureWorkspace(p.id);
+  res.json(all('SELECT path FROM project_files WHERE project_id=? ORDER BY path', p.id).map(f => f.path));
+});
+api.get('/sessions/:id/paths', (req, res) => {
+  const s = get('SELECT id FROM sessions WHERE id=? AND user_id=?', req.params.id, userIdOf(req));
+  if (!s) return res.status(404).json({ error: 'Not found' });
+  res.json(latestProject(s.id)?.files.map(f => f.path) || []);
 });
 api.get('/projects/:id/files', (req, res) => {
   const p = ownedProject(req);
@@ -816,10 +877,19 @@ api.put('/projects/:id/files', wrap((req, res) => {
   applyWorkspaceChange(p.id, { source: 'edit', summary: b.deleted ? `Deleted ${b.path}` : `Edited ${b.path}`, files: [{ path: b.path, after: b.deleted ? null : b.content }] });
   res.json(workspaceFiles(p.id));
 }));
+api.post('/projects/:id/changes/:cid/restore', wrap((req, res) => {
+  const p = ownedProject(req);
+  const preview = p && restorePreview(p.id, String(req.params.cid));
+  if (!preview) return res.status(404).json({ error: 'Not found' });
+  if (preview.head !== req.body?.head) return res.status(409).json({ error: 'Project changed. Preview the differences again.' });
+  const applied = applyWorkspaceChange(p.id, { source: 'edit', summary: 'Restored version after ' + preview.summary, files: preview.files });
+  res.json({ reverted: applied.length });
+}));
 api.get('/projects/:id/changes/:cid', (req, res) => {
   const p = ownedProject(req);
   const c = p && get('SELECT * FROM project_changes WHERE id=? AND project_id=?', req.params.cid, p.id);
   if (!c) return res.status(404).json({ error: 'Not found' });
+  if (req.query.restore === '1') return res.json(restorePreview(c.project_id, c.id));
   res.json({ id: c.id, summary: c.summary, createdAt: c.created_at, files: parse<FileChange[]>(c.files_json, []) });
 });
 /** Undo one change: put back each file as it was before it unless a later edit would be lost. */

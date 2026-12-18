@@ -235,12 +235,13 @@ function ChangeModel({ node, runId }: { node: GraphNode; runId: string }) {
 
 /** Redo this step and every step after it (the others are kept): for a step that finished but went wrong. */
 function RedoStep({ node, runId }: { node: GraphNode; runId: string }) {
+  const [guidance, setGuidance] = useState('');
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const go = async () => {
     setBusy(true);
     try {
-      const r = await api.post<{ nodes: string[] }>(`/runs/${runId}/rerun`, { nodeIds: [node.id] });
+      const r = await api.post<{ nodes: string[] }>(`/runs/${runId}/rerun`, { nodeIds: [node.id], guidance });
       toast(`Redoing ${r.nodes.length} step(s) — the others are kept`, 'ok');
       announceRunRestarted(runId);
     } catch (e: any) {
@@ -254,7 +255,9 @@ function RedoStep({ node, runId }: { node: GraphNode; runId: string }) {
     <div className="mx-4 mt-3 flex items-center gap-2 shrink-0">
       {confirm ? (
         <>
-          <span className="text-[11.5px] text-ink-300 flex-1">Redo this step and every step after it?</span>
+          <div className="min-w-0 flex-1 text-[11.5px] text-ink-300">Redo this step and its dependents?
+            {node.type === 'agent' && <input className="mt-1 w-full rounded bg-ink-800 px-2 py-1" maxLength={2000} value={guidance} onChange={e => setGuidance(e.target.value)} placeholder="Optional instructions" />}
+          </div>
           <button disabled={busy} onClick={go} className="h-7 px-2.5 rounded-md text-[12px] bg-lav-400/20 text-lav-100 hover:bg-lav-400/30">Redo</button>
           <button onClick={() => setConfirm(false)} className="h-7 px-2.5 rounded-md text-[12px] text-ink-300 hover:bg-white/[0.06]">Cancel</button>
         </>

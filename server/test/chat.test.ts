@@ -60,3 +60,41 @@ test('timeline blocks a stale revert but permits restoring an untouched file', a
   assert.equal((await revert('b')).status, 200);
   assert.deepEqual(workspaceFiles('p').map(f => [f.path, f.content]), [['a', '3']]);
 });
+
+test('project version restore requires the reviewed head and recovery checks ownership and file contents', async t => {
+  const { applyWorkspaceChange, workspaceFiles } = await import('../src/engine/project.ts');
+  run("INSERT INTO users(id,email,name,password_hash,created_at) VALUES('v','v','v','x',0)");
+  run("INSERT INTO users(id,email,name,password_hash,created_at) VALUES('other','other','other','x',0)");
+  run("INSERT INTO projects(id,user_id,name,created_at,updated_at) VALUES('versioned','v','project',0,0)");
+  const edit = (path: string, after: string | null) => applyWorkspaceChange('versioned', { source: 'edit', summary: path, files: [{ path, after }] });
+  edit('x', 'one');
+  const target = get("SELECT id FROM project_changes WHERE project_id='versioned'")!;
+  edit('x', 'two');
+  edit('y', 'new');
+  const server = express().use(express.json()).use(api).listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const request = (path: string, body?: unknown, user = 'v') => fetch(`http://127.0.0.1:${address.port}${path}`, {
+    method: body ? 'POST' : 'GET', body: JSON.stringify(body),
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + signToken(user) },
+  });
+  const url = '/projects/versioned/changes/' + target.id;
+  const preview = async () => (await request(url + '?restore=1')).json() as any;
+  const old = await preview();
+  assert.equal(old.files.length, 2);
+  edit('x', null);
+  assert.equal((await request(url + '/restore', { head: old.head })).status, 409);
+  assert.equal((await request(url + '/restore', { head: (await preview()).head })).status, 200);
+  assert.deepEqual(workspaceFiles('versioned').map(f => f.content), ['one']);
+  assert.deepEqual(await (await request('/projects/versioned/paths')).json(), ['x']);
+  assert.equal((await request('/checks', { source: 'project', id: 'versioned' }, 'other')).status, 404);
+  run("INSERT INTO sessions(id,user_id,title,created_at,updated_at,project_id) VALUES('sv','v','s',0,0,'versioned')");
+  run("INSERT INTO runs(id,user_id,session_id,workflow_name,trigger,status,graph_json,state_json,started_at) VALUES('rv','v','sv','test','manual','failed',?,?,0)", JSON.stringify({nodes:[{id:'a'}]}), JSON.stringify({nodes:{a:{files:{y:'recovered'}}}}));
+  const recover = { projectId: 'versioned', path: 'y', content: 'recovered' };
+  assert.equal((await request('/runs/rv/recover', recover, 'other')).status, 404);
+  assert.equal((await request('/runs/rv/recover', recover)).status, 200);
+  edit('y', 'newer');
+  assert.equal((await request('/runs/rv/recover', recover)).status, 409);
+});

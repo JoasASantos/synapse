@@ -76,7 +76,16 @@ export function latestProject(sessionId: string): { runId: string; files: Projec
 const lineCount = (s: string) => s.split('\n').length;
 
 export function projectTree(files: ProjectFile[], max = 300): string {
-  const rows = files.slice(0, max).map((f) => `${f.path}  (${lineCount(f.content)} lines)`);
+  const manifests = files.filter(f => /(^|\/)(AGENTS\.md|package\.json|tsconfig\.json|Cargo\.toml|go\.mod|requirements\.txt|pyproject\.toml)$/.test(f.path));
+  const ordered = [...new Set([...manifests, ...files])];
+  const rows = ordered.slice(0, max).map((f) => `${f.path}  (${lineCount(f.content)} lines)`);
+  for (const f of manifests.filter(f => /(^|\/)package\.json$/.test(f.path)).slice(0, 4)) {
+    const pkg = parse<any>(f.content, null);
+    if (!pkg) continue;
+    const deps = Object.entries({ ...pkg.dependencies, ...pkg.devDependencies }).slice(0, 24)
+      .map(([name, version]) => /^([~^]?\d[\d.]*|latest)$/.test(String(version)) ? name + '@' + version : name);
+    rows.push(`${f.path} (metadata only): scripts [${Object.keys(pkg.scripts || {}).join(', ')}], packages [${deps.join(', ')}]`.slice(0, 800));
+  }
   if (files.length > max) rows.push(`… and ${files.length - max} more files`);
   return rows.join('\n');
 }
@@ -258,6 +267,24 @@ export interface FileChange {
   kind: 'A' | 'C' | 'D';
   before: string | null;
   after: string | null;
+}
+
+/** Reverse all later changes in memory, leaving history intact. */
+export function restorePreview(projectId: string, changeId: string) {
+  const target = get('SELECT rowid AS seq, summary FROM project_changes WHERE project_id=? AND id=?', projectId, changeId);
+  if (!target) return null;
+  const later = all('SELECT id, files_json FROM project_changes WHERE project_id=? AND rowid>? ORDER BY rowid DESC', projectId, target.seq);
+  const current = new Map(workspaceFiles(projectId).map(f => [f.path, f.content]));
+  const desired = new Map<string, string | null>();
+  for (const row of later) {
+    for (const f of parse<FileChange[]>(row.files_json, []).reverse()) desired.set(f.path, f.before);
+  }
+  const files: FileChange[] = [];
+  for (const [path, after] of desired) {
+    const before = current.get(path) ?? null;
+    if (before !== after) files.push({ path, before, after, kind: before === null ? 'A' : after === null ? 'D' : 'C' });
+  }
+  return { id: changeId, summary: target.summary, head: later[0]?.id || changeId, files };
 }
 
 export const workspaceFiles = (projectId: string): ProjectFile[] =>

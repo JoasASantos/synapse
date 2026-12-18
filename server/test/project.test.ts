@@ -55,8 +55,18 @@ test('check discovery uses fixed commands, ordered from typecheck to build', asy
   const { projectChecks } = await import('../src/engine/validation.ts');
   const pkg = JSON.stringify({ scripts: { build: 'vite', test: 'node --test', typecheck: 'tsc', unknown: 'ignored' } });
   assert.deepEqual(projectChecks(new Map([['package.json',pkg],['package-lock.json','']])), ['npm ci','npm run typecheck','npm run test','npm run build']);
-  assert.deepEqual(projectChecks(new Map([['index.html','']])), []);
+  assert.equal(projectChecks(new Map([['index.html','']])).length, 1);
+  assert.deepEqual(projectChecks(new Map([['notes.txt','']])), []);
   assert.deepEqual(projectChecks(new Map([['go.mod','']])), ['go test ./...', 'go build ./...']);
   assert.deepEqual(projectChecks(new Map([['Cargo.toml','']])), ['cargo check','cargo test']);
   assert.ok(projectChecks(new Map([['tests/test_api.py','']])).includes('python -m pytest'));
+});
+
+test('delivery summary reports added packages and example keys without exposing values', async () => {
+  const { setupChanges } = await import('../src/engine/reducer.ts');
+  assert.deepEqual(setupChanges([
+    { path: 'web/package.json', content: '{"dependencies":{"a":"1","b":"2"}}', base: '{"dependencies":{"a":"1"}}' },
+    { path: '.env.example', content: 'KEEP=1\nexport NEW=hidden', base: 'KEEP=0' },
+    { path: '.env', content: 'PRIVATE=hidden' },
+  ]), { packages: ['b'], variables: ['NEW'] });
 });

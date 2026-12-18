@@ -3,7 +3,9 @@ import {
   ChevronDown, ChevronRight, Copy, Download, File, FileCode2, GitCompare, ListFilter, FileJson, FileText, FileType, Folder, FolderOpen, Loader2, Palette, Plus, RotateCcw, Save, Search, Trash2, X, Braces, Terminal, Image,
 } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { languageOf, runFiles, type SourceFile } from '@shared/reducer.ts';
+import { languageOf, runFiles, setupChanges, type SourceFile } from '@shared/reducer.ts';
+import { Link } from 'react-router-dom';
+import { useRunStream } from '@/lib/useRunStream';
 import { api } from '@/lib/api';
 import type { Graph, RunState } from '@/lib/types';
 import { Button, toast } from '../ui';
@@ -80,8 +82,10 @@ export function useRunFiles(runId: string | null, run: RunState | null, graph: G
     },
     [runId],
   );
-  const changedCount = files.filter((f) => f.added || f.changed).length;
-  return { files, hasEdits: edits.length > 0, hasBase: baseFiles.length > 0, changedCount, write, revert, extracted };
+  const byPath = new Set(files.map(f => f.path));
+  const deletedPaths = baseFiles.filter(b => !byPath.has(b.path)).map(b => b.path);
+  const changedCount = files.filter(f => f.added || f.created || (f.base !== undefined && f.content !== f.base)).length + deletedPaths.length;
+  return { files, hasEdits: edits.length > 0, hasBase: baseFiles.length > 0, changedCount, deletedPaths, write, revert, extracted };
 }
 
 // ---------------------------------------------------------------- tree
@@ -179,13 +183,56 @@ function Tree({ nodes, depth, active, open, toggle, onOpen }: { nodes: TreeNode[
 
 // ---------------------------------------------------------------- tab
 
+function Checks({ id, run, dirty }: { id: string; run: RunState; dirty: boolean }) {
+  const [manual, setManual] = useState<string | null>(null);
+  const [starting, setStarting] = useState(false);
+  const live = useRunStream(manual);
+  const state = manual ? live.state : run;
+  const checks = Object.values(state?.nodes || {}).flatMap(n => n.tools.filter(t => t.name === 'project_checks'));
+  const last = checks.at(-1);
+  const busy = starting || (manual && !state && !live.error) || state?.status === 'running' || state?.status === 'waiting';
+  const status = last?.status === 'running' ? 'Running' : last?.status === 'done' ? 'Passed on snapshot' : last?.status === 'error' ? 'Failed' : 'Not run';
+  const start = async (repair: boolean) => {
+    if (!window.confirm('Run scripts from this saved snapshot in Docker with network access?' + (repair ? ' The model may try two repairs in a separate copy.' : ''))) return;
+    setStarting(true);
+    const project = id.startsWith('project-');
+    try {
+      const result = await api.post<{ runId: string }>('/checks', { source: project ? 'project' : 'run', id: project ? id.slice(8) : id, repair });
+      setManual(result.runId);
+    } catch (e: any) { toast(e.message, 'error'); }
+    finally { setStarting(false); }
+  };
+  return <div className="mb-2">
+    <details className="mb-1 max-h-40 overflow-auto">
+      <summary className="cursor-pointer">Checks · {busy && manual ? 'Running' : status}</summary>
+      {checks.map(c => <pre key={c.id} className="whitespace-pre-wrap break-all py-1">{c.args.command}{'\n'}{c.error || c.result}</pre>)}
+      {!checks.length && <div>{state?.error || 'Uses saved files. Requires Docker.'}</div>}
+    </details>
+    <div className="flex items-center gap-3 text-lav-300">
+      <button disabled={!!busy || dirty} className="disabled:opacity-40" onClick={() => start(false)}>Run checks</button>
+      {last?.status === 'error' && <button disabled={!!busy || dirty} className="disabled:opacity-40" onClick={() => start(true)}>Fix errors</button>}
+    </div>
+    {dirty && <div>Save edits before checking.</div>}
+    {manual && <Link className="text-lav-300 underline" to={`/runs/${manual}?tab=code`}>Review snapshot ↗</Link>}
+    {live.error && <div>{live.error}</div>}
+  </div>;
+}
+
 export function CodeTab({ runId, run, graph, rf }: { runId: string | null; run: RunState; graph: Graph; rf: ReturnType<typeof useRunFiles> }) {
   const { files, write, revert } = rf;
-  const checks = Object.values(run.nodes || {}).flatMap(n => n.tools.filter(t => t.name === 'project_checks'));
-  const lastCheck = checks.at(-1);
-  const removed = rf.extracted.filter(f => f.deleted);
+  const [review, setReview] = useState<{ id: string; name: string } | null>(null);
+  useEffect(() => {
+    setReview(null);
+    if (!runId || !run.nodes || ['running', 'waiting'].includes(run.status)) return;
+    const ctrl = new AbortController();
+    api.get<{ id: string; name: string } | null>(`/runs/${runId}/review`, ctrl.signal)
+      .then(p => { if (!ctrl.signal.aborted) setReview(p); }).catch(() => {});
+    return () => ctrl.abort();
+  }, [runId, run.status]);
+  const removed = rf.deletedPaths || [];
+  const setup = useMemo(() => setupChanges(files), [files]);
   const added = files.filter(f => !rf.hasBase || f.added || f.created).length;
-  const modified = files.filter(f => f.changed || (f.base !== undefined && f.content !== f.base)).length;
+  const modified = files.filter(f => f.base !== undefined && f.content !== f.base).length;
   const [tabs, setTabs] = useState<string[]>([]);
   const [active, setActive] = useState<string | undefined>();
   const [drafts, setDrafts] = useState<Record<string, string>>({});
@@ -366,11 +413,15 @@ export function CodeTab({ runId, run, graph, rf }: { runId: string | null; run: 
         </div>
         <div className="border-t border-white/[0.05] px-3 py-2 text-[11px] text-ink-400 shrink-0">
           {run.nodes && <div className="mb-1">{added} added · {modified} modified · {removed.length} deleted</div>}
-          {run.nodes && <details className="mb-1 max-h-40 overflow-auto">
-            <summary className="cursor-pointer">Checks · {lastCheck?.status === 'done' ? 'Passed at run time' : lastCheck?.status === 'error' ? 'Failed' : lastCheck ? 'Running' : 'Not run'}</summary>
-            {checks.map(c => <pre key={c.id} className="whitespace-pre-wrap break-all py-1">{c.args.command}{'\n'}{c.error || c.result}</pre>)}
-            {removed.map(f => <div key={f.path}>Deleted {f.path}</div>)}
-          </details>}
+          {run.nodes && !!(removed.length || setup.packages.length || setup.variables.length) && (
+            <details className="mb-1 max-h-32 overflow-auto break-words">
+              <summary className="cursor-pointer">Change details</summary>
+              {removed.map(path => <div key={path}>Deleted {path}</div>)}
+              {!!setup.packages.length && <div>New packages · {setup.packages.join(', ')}</div>}
+              {!!setup.variables.length && <div>New config keys · {setup.variables.join(', ')}</div>}
+            </details>
+          )}
+          {runId && <Checks key={runId} id={runId} run={run} dirty={Object.keys(drafts).some(path => drafts[path] !== byPath.get(path)?.content)} />}
           {files.length} file{files.length === 1 ? '' : 's'} · {(files.reduce((s, f) => s + f.content.length, 0) / 1024).toFixed(1)} KB
         </div>
       </div>
@@ -420,6 +471,15 @@ export function CodeTab({ runId, run, graph, rf }: { runId: string | null; run: 
                 >
                   <GitCompare className="size-3.5" /> Diff
                 </button>
+              )}
+              {review && !dirty && !cur.partial && cur.base !== value && (
+                <button className="px-2 text-lav-300" onClick={async () => {
+                  if (!window.confirm(`Apply ${cur.path} to ${review.name}? Only this file will be published.`)) return;
+                  try {
+                    await api.post(`/runs/${runId}/recover`, { path: cur.path, content: value, projectId: review.id });
+                    toast('File applied to project', 'ok');
+                  } catch (e: any) { toast(e.message, 'error'); }
+                }}>Apply file</button>
               )}
               {cur.edited && (
                 <IconBtn title="Revert to the agent's version" onClick={() => revert(cur.path).then(() => setDrafts(({ [cur.path]: _, ...r }) => r))}>
