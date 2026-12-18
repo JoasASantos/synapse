@@ -315,9 +315,9 @@ export function TeamPicker({ value, onChange }: { value: { providerId: string; m
       width={340}
       align="right"
       trigger={() => (
-        <button className="inline-flex items-center gap-1.5 text-[12px] text-ink-200 hover:text-ink-50 transition min-w-0" title={labels.length ? labels.map((l, i) => `${l.name} · ${l.via}${i === 0 ? ' (plans)' : ''}`).join('\n') : 'Default model'}>
+        <button className="inline-flex items-center gap-1.5 text-[12px] text-ink-200 hover:text-ink-50 transition min-w-0 max-w-full" title={labels.length ? labels.map((l, i) => `${l.name} · ${l.via}${i === 0 ? ' (plans)' : ''}`).join('\n') : 'Default model'}>
           {labels.length > 1 ? (
-            <span className="flex -space-x-1">
+            <span className="flex shrink-0 -space-x-1 @[375px]:@max-[455px]:[&>span:not(:first-child)]:hidden">
               {labels.slice(0, 4).map((l) => (
                 <span key={l.key} className="size-[18px] rounded-full bg-ink-900 ring-1 ring-white/10 grid place-items-center">
                   <ProviderGlyph color={l.color} logo={l.logo} className="!size-3" />
@@ -329,7 +329,8 @@ export function TeamPicker({ value, onChange }: { value: { providerId: string; m
           ) : (
             <ProviderGlyph color="#8e8e98" />
           )}
-          <span className="truncate">{labels.length > 1 ? `${labels[0].name} +${labels.length - 1}` : labels.length ? labels[0].name : 'Default model'}</span>
+          <span className="truncate">{labels[0]?.name || 'Default model'}</span>
+          {labels.length > 1 && <span className="shrink-0">+{labels.length - 1}</span>}
           <ChevronDown className="size-3 shrink-0 text-ink-400" />
         </button>
       )}

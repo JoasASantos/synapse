@@ -445,17 +445,17 @@ export function ChatPage() {
             placeholder={latestWorkflow ? 'Ask for changes, or describe a new workflow…  (/ skills · @ files or chats)' : 'Describe what your agents should do…  (/ skills · @ files or chats · drop files)'}
             left={
               <>
-                <div className="max-w-[220px]">
+                <div className="min-w-0 flex-1 flex items-center @max-[375px]:order-first @max-[375px]:flex-none @max-[375px]:w-full [&>div]:max-w-full">
                   <TeamPicker value={team} onChange={setTeam} />
                 </div>
-                <label className="flex items-center gap-1.5 text-[11.5px] text-ink-300 ml-1 cursor-pointer">
+                <label className="flex shrink-0 items-center text-[11.5px] text-ink-300 cursor-pointer">
                   <select aria-label="Chat mode" className="rounded-md bg-ink-800 px-1.5 py-1 text-ink-100" value={mode} onChange={e => setMode(e.target.value)}>
                     <option value="ask">Ask</option>
                     <option value="plan">Plan</option>
                     <option value="build">Build</option>
                   </select>
                 </label>
-                {mode !== 'ask' && <label title="Run project scripts in Docker with network access. Up to two AI repairs. Requires Docker." className="flex items-center gap-1 text-[11px] text-ink-300">
+                {mode !== 'ask' && <label title="Run project scripts in Docker with network access. Up to two AI repairs. Requires Docker." className="flex shrink-0 items-center gap-1 text-[11px] text-ink-300">
                   <Toggle checked={verify} onChange={setVerify} /> Checks
                 </label>}
               </>

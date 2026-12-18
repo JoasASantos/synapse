@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { bundleHtml, extractHtml } from '@shared/reducer.ts';
 import { CodeTab, useRunFiles } from './code/CodeTab';
 import { api } from '@/lib/api';
-import { fmtDuration, fmtTokens } from '@/lib/format';
+import { stepError, fmtDuration, fmtTokens } from '@/lib/format';
 import type { Graph, GraphNode, NodeRunState, RunState } from '@/lib/types';
 import { NODE_META, TOOL_ICONS } from '@/canvas/meta';
 import { BrowserPreview } from './BrowserPreview';
@@ -289,7 +289,7 @@ function StepRow({ node, st, open, onToggle }: { node: GraphNode; st?: NodeRunSt
               })}
             </div>
           )}
-          {st.error && <div className="text-[12.5px] text-bad">{st.error}</div>}
+          {st.error && <div className="text-[12.5px] text-bad">{stepError(st)}</div>}
           {(st.output || st.text) && (
             <div>
               <div className="label mb-1.5">Output</div>

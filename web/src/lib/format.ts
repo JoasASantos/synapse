@@ -28,3 +28,12 @@ export const fmtDate = (ts: number | undefined | null) =>
   ts ? new Date(ts).toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—';
 
 export const uid = (p = '') => p + Math.random().toString(36).slice(2, 10);
+
+/** OAuth consent cannot be completed from a headless workflow. */
+export function stepError(step: { error?: string; model?: string; provider?: string }) {
+  const message = step.error || '';
+  if (/gemini/i.test(`${step.provider} ${step.model}`) && /authentication cancelled by user/i.test(message)) {
+    return 'Gemini CLI sign-in was cancelled. Run `gemini` in a terminal on the Synapse server and complete Google sign-in, or select another model for this step. Then resume the run.';
+  }
+  return message;
+}

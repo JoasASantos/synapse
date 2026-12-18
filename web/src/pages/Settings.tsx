@@ -523,6 +523,7 @@ function ImageGeneration({ value, onSave }: { value: { providerId?: string; mode
 // ---------------------------------------------------------------- browser extension
 
 function BrowserExtensionSettings() {
+  const [downloading, setDownloading] = useState(false);
   const [status, setStatus] = useState<{ connected: boolean } | null>(null);
   const [checking, setChecking] = useState(false);
 
@@ -540,7 +541,7 @@ function BrowserExtensionSettings() {
 
   useEffect(() => { checkConnection(); }, []);
 
-  const serverUrl = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.hostname}:${location.port || (location.protocol === 'https:' ? '443' : '8787')}/ws/browser`;
+  const serverUrl = import.meta.env.DEV ? 'ws://127.0.0.1:8787/ws/browser' : `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/browser`;
 
   return (
     <div className="space-y-8">
@@ -560,27 +561,37 @@ function BrowserExtensionSettings() {
 
       <Section title="Download">
         <button
+          disabled={downloading}
           onClick={async () => {
+            setDownloading(true);
             try {
               const res = await fetch('/api/browser/extension.zip', {
                 headers: auth.token ? { authorization: `Bearer ${auth.token}` } : {},
               });
-              if (!res.ok) throw new Error(res.statusText);
+              if (!res.ok) {
+                const body = await res.json().catch(() => null);
+                throw new Error(body?.error || `Download failed (HTTP ${res.status})`);
+              }
               const blob = await res.blob();
-              const url = URL.createObjectURL(blob);
+              if (!blob.size || !blob.type.startsWith('application/zip')) throw new Error('The server did not return a ZIP file.');
               const a = document.createElement('a');
-              a.href = url;
+              a.href = URL.createObjectURL(blob);
               a.download = 'synapse-browser-extension.zip';
+              document.body.appendChild(a);
               a.click();
-              URL.revokeObjectURL(url);
+              a.remove();
+              setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+              toast('Extension download started', 'ok');
             } catch (e: any) {
               toast(e.message, 'error');
+            } finally {
+              setDownloading(false);
             }
           }}
           className="inline-flex items-center gap-2 h-10 px-5 rounded-xl bg-lav-500 hover:bg-lav-400 text-white text-[13.5px] font-semibold shadow-lg shadow-lav-500/25 transition cursor-pointer"
         >
           <Download className="size-4" />
-          Download Extension (.zip)
+          {downloading ? 'Preparing download…' : 'Download Extension (.zip)'}
         </button>
         <div className="text-[11.5px] text-ink-400">Download the extension as a .zip, extract it, and load it in your browser following the steps below.</div>
       </Section>
@@ -603,7 +614,7 @@ function BrowserExtensionSettings() {
               <li>Open <span className="font-mono text-lav-200 select-all">chrome://extensions</span></li>
               <li>Enable <span className="font-medium text-ink-100">Developer mode</span> (top right)</li>
               <li>Click <span className="font-medium text-ink-100">Load unpacked</span></li>
-              <li>Select the <span className="font-mono text-lav-200">extension/</span> folder inside your Synapse installation</li>
+              <li>Select the extracted folder containing <span className="font-mono text-lav-200">manifest.json</span></li>
               <li>Click the extension icon and connect to: <span className="font-mono text-lav-200 select-all text-[11.5px]">{serverUrl}</span></li>
             </ol>
           </div>
@@ -621,7 +632,7 @@ function BrowserExtensionSettings() {
             <ol className="space-y-1.5 text-[12.5px] text-ink-200 list-decimal list-inside">
               <li>Open <span className="font-mono text-lav-200 select-all">about:debugging#/runtime/this-firefox</span></li>
               <li>Click <span className="font-medium text-ink-100">Load Temporary Add-on</span></li>
-              <li>Select <span className="font-mono text-lav-200">extension/manifest.json</span> from your Synapse installation</li>
+              <li>Select <span className="font-mono text-lav-200">manifest.json</span> from the extracted folder</li>
               <li>Click the extension icon and connect</li>
             </ol>
           </div>

@@ -3,7 +3,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import { AlertTriangle, Check, ChevronDown, ChevronRight, Copy, Globe, Users, Wrench, X } from 'lucide-react';
 import { useState } from 'react';
 import type { GraphNode, NodeRunState, RunState } from '@/lib/types';
-import { fmtDuration, fmtTokens } from '@/lib/format';
+import { stepError, fmtDuration, fmtTokens } from '@/lib/format';
 import { Markdown, ModelPicker, StatusBadge, toast } from '@/components/ui';
 import { api } from '@/lib/api';
 import { announceRunRestarted } from '@/lib/useRunStream';
@@ -73,7 +73,7 @@ function Body({ node, st, onClose, onPreview, focusWorkerId }: { node: GraphNode
       <div className="flex-1 min-h-0 overflow-auto px-4 py-3 space-y-4">
         {st?.error && (
           <div className="rounded-xl border border-bad/25 bg-bad/[0.06] px-3 py-2.5 text-[12.5px] text-bad flex gap-2">
-            <AlertTriangle className="size-4 shrink-0 mt-px" /> <span className="break-words min-w-0">{st.error}</span>
+            <AlertTriangle className="size-4 shrink-0 mt-px" /> <span className="break-words min-w-0">{stepError(st)}</span>
           </div>
         )}
 

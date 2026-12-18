@@ -37,6 +37,7 @@ COPY server/package.json server/
 COPY web/package.json web/
 RUN npm ci --omit=dev --no-audit --no-fund --workspace server && npm cache clean --force
 COPY server/ server/
+COPY extension/ extension/
 COPY --from=build /app/web/dist web/dist
 VOLUME ["/data"]
 EXPOSE 8787

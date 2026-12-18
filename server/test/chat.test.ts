@@ -98,3 +98,25 @@ test('project version restore requires the reviewed head and recovery checks own
   edit('y', 'newer');
   assert.equal((await request('/runs/rv/recover', recover)).status, 409);
 });
+
+test('authenticated Settings download contains a complete browser extension', async t => {
+  const { default: JSZip } = await import('jszip');
+  run("INSERT INTO users(id,email,name,password_hash,created_at) VALUES('browser','browser','test','x',0)");
+  const server = express().use(api).listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const url = `http://127.0.0.1:${address.port}/browser/extension.zip`;
+  assert.equal((await fetch(url)).status, 401);
+  const response = await fetch(url, { headers: { Authorization: 'Bearer ' + signToken('browser') } });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('content-type'), 'application/zip');
+  assert.match(response.headers.get('content-disposition')!, /attachment.*synapse-browser-extension\.zip/);
+  const zip = await JSZip.loadAsync(await response.arrayBuffer(), { checkCRC32: true });
+  const manifest = JSON.parse(await zip.file('manifest.json')!.async('string'));
+  for (const path of [manifest.background.service_worker, manifest.action.default_popup, 'popup.js',
+    ...manifest.content_scripts.flatMap((item: any) => item.js), ...Object.values(manifest.icons)]) {
+    assert.ok(zip.file(path), `Missing ${path}`);
+  }
+});

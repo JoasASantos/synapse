@@ -1,6 +1,7 @@
 import { Router, type Request, type Response } from 'express';
 import crypto from 'node:crypto';
 import path from 'node:path';
+import fs from 'node:fs';
 import { z } from 'zod';
 import { all, get, id as newId, now, parse, run as sqlRun } from '../db.ts';
 import { cancelRun, decideApproval, getLiveRun, resumeRunById, rerunSteps, setRunNodeModel, startRun, subscribe } from '../engine/executor.ts';
@@ -1262,7 +1263,7 @@ api.post('/sessions/:id/run', wrap((req, res) => {
 const GITHUB_REPO = 'JoasASantos/synapse';
 const CURRENT_VERSION: string = (() => {
   try {
-    const pkg = JSON.parse(require('node:fs').readFileSync(require('node:path').resolve(import.meta.dirname, '../../../package.json'), 'utf8'));
+    const pkg = JSON.parse(fs.readFileSync(path.resolve(import.meta.dirname, '../../../package.json'), 'utf8'));
     return pkg.version || '0.0.0';
   } catch { return '0.0.0'; }
 })();
@@ -1322,26 +1323,21 @@ api.get('/browser/status', (_req, res) => {
   res.json({ connected: browserConnected() });
 });
 
-api.get('/browser/extension.zip', async (_req, res) => {
+api.get('/browser/extension.zip', wrap(async (_req, res) => {
   const { default: JSZip } = await import('jszip');
-  const extDir = require('node:path').resolve(import.meta.dirname, '../../../extension');
-  const extFs = require('node:fs');
-  if (!extFs.existsSync(extDir)) return res.status(404).json({ error: 'Extension folder not found' });
+  const extDir = path.resolve(import.meta.dirname, '../../../extension');
   const zip = new JSZip();
-  const walk = (dir: string, prefix: string) => {
-    for (const f of extFs.readdirSync(dir)) {
-      const full = require('node:path').join(dir, f);
-      const rel = prefix ? `${prefix}/${f}` : f;
-      if (extFs.statSync(full).isDirectory()) walk(full, rel);
-      else zip.file(rel, extFs.readFileSync(full));
-    }
-  };
-  walk(extDir, '');
+  // Restrict the archive to shipped assets. Fail instead of serving an incomplete extension.
+  const files = ['manifest.json', 'background.js', 'content.js', 'popup.html', 'popup.js',
+    'icons/icon-16.png', 'icons/icon-48.png', 'icons/icon-128.png', 'icons/icon.svg'];
+  for (const file of files) {
+    const full = path.join(extDir, file);
+    if (!fs.existsSync(full)) return res.status(404).json({ error: `Extension file missing: ${file}` });
+    zip.file(file, await fs.promises.readFile(full));
+  }
   const buf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
-  res.setHeader('Content-Type', 'application/zip');
-  res.setHeader('Content-Disposition', 'attachment; filename="synapse-browser-extension.zip"');
-  res.send(buf);
-});
+  res.attachment('synapse-browser-extension.zip').type('application/zip').send(buf);
+}));
 
 // ---------------------------------------------------------------- /btw — quick conversational status
 

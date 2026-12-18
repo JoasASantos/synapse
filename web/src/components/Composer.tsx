@@ -208,7 +208,7 @@ export function Composer({
   return (
     <div
       className={clsx(
-        'relative rounded-2xl border bg-ink-800 transition',
+        '@container relative rounded-2xl border bg-ink-800 transition',
         drag ? 'border-lav-400/60 ring-4 ring-lav-400/10' : 'border-white/[0.08] focus-within:border-lav-400/40 focus-within:ring-4 focus-within:ring-lav-400/[0.06]',
       )}
       onDragOver={(e) => {
@@ -389,15 +389,15 @@ export function Composer({
           ))}
         </div>
       )}
-      <div className="flex items-center gap-2 px-3 pb-2.5">
-        <button title="Attach files (or drop / paste them)" onClick={() => fileInput.current?.click()} className="size-7 grid place-items-center rounded-lg text-ink-300 hover:text-ink-50 hover:bg-white/[0.06]">
+      <div className="flex items-center gap-1.5 px-3 pb-2.5 @max-[375px]:flex-wrap @max-[375px]:gap-y-2 @max-[300px]:gap-x-1 @max-[300px]:px-2">
+        <button title="Attach files (or drop / paste them)" onClick={() => fileInput.current?.click()} className="size-7 shrink-0 grid place-items-center rounded-lg text-ink-300 hover:text-ink-50 hover:bg-white/[0.06]">
           <Paperclip className="size-4" />
         </button>
         {speech.supported && (
           <button
             title={speech.listening ? 'Stop listening' : 'Voice input'}
             onClick={speech.toggle}
-            className={clsx('size-7 grid place-items-center rounded-lg transition', speech.listening ? 'bg-bad/20 text-bad animate-pulse' : 'text-ink-300 hover:text-ink-50 hover:bg-white/[0.06]')}
+            className={clsx('size-7 shrink-0 grid place-items-center rounded-lg transition', speech.listening ? 'bg-bad/20 text-bad animate-pulse' : 'text-ink-300 hover:text-ink-50 hover:bg-white/[0.06]')}
           >
             {speech.listening ? <MicOff className="size-4" /> : <Mic className="size-4" />}
           </button>
@@ -413,7 +413,7 @@ export function Composer({
           }}
         />
         {left}
-        <button onClick={send} disabled={!canSend} className="ml-auto size-8 rounded-xl bg-ink-50 text-ink-950 grid place-items-center hover:bg-white disabled:opacity-30 transition">
+        <button aria-label="Send message" onClick={send} disabled={!canSend} className="ml-auto size-8 shrink-0 rounded-xl bg-ink-50 text-ink-950 grid place-items-center hover:bg-white disabled:opacity-30 transition">
           {busy || uploading ? <Loader2 className="size-4 animate-spin" /> : <ArrowUp className="size-4" />}
         </button>
       </div>
