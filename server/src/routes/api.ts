@@ -1191,7 +1191,7 @@ api.get('/update/check', wrap(async (req, res) => {
       headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'SynapseUpdater/1.0' },
       signal: AbortSignal.timeout(10000),
     });
-    if (!r.ok) return res.json({ current: CURRENT_VERSION, latest: null, error: `GitHub ${r.status}` });
+    if (!r.ok) return res.json({ current: CURRENT_VERSION, latest: null, error: r.status === 404 ? 'No releases published yet' : `GitHub ${r.status}` });
     const data: any = await r.json();
     const tag = String(data.tag_name || '').replace(/^v/, '');
     cachedRelease = {
