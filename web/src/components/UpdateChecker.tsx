@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Download, X, Clock, Sparkles, ExternalLink } from 'lucide-react';
+import { Download, X, Clock, Sparkles, ExternalLink, Loader2, Check, AlertTriangle } from 'lucide-react';
 import { api } from '@/lib/api';
 
 interface ReleaseInfo {
@@ -50,6 +50,8 @@ export function UpdateChecker() {
   const [update, setUpdate] = useState<UpdateState | null>(null);
   const [showPopup, setShowPopup] = useState(false);
   const [dismissed, setDismissed] = useState(false);
+  const [applying, setApplying] = useState(false);
+  const [applyResult, setApplyResult] = useState<{ ok: boolean; status?: string; message?: string; error?: string } | null>(null);
 
   const checkForUpdate = useCallback(async (force = false) => {
     try {
@@ -90,11 +92,26 @@ export function UpdateChecker() {
     }
   }, [update]);
 
-  const handleUpdate = () => {
-    if (update?.latest?.url) {
-      window.open(update.latest.url, '_blank');
+  const handleUpdate = async () => {
+    setApplying(true);
+    setApplyResult(null);
+    try {
+      const r = await api.post<{ ok: boolean; status?: string; message?: string; error?: string }>('/update/apply', {});
+      setApplyResult(r);
+      if (r.ok && r.status === 'updated') {
+        setTimeout(() => {
+          const poll = setInterval(() => {
+            fetch('/api/update/version').then((res) => {
+              if (res.ok) { clearInterval(poll); window.location.reload(); }
+            }).catch(() => {});
+          }, 2000);
+        }, 1000);
+      }
+    } catch (e: any) {
+      setApplyResult({ ok: false, error: e.message || 'Update failed' });
+    } finally {
+      setApplying(false);
     }
-    setShowPopup(false);
   };
 
   const handleSnooze = () => {
@@ -186,28 +203,46 @@ export function UpdateChecker() {
           </div>
         )}
 
+        {/* apply result */}
+        {applyResult && (
+          <div className={`mx-7 mb-3 rounded-lg px-3 py-2 text-[12.5px] flex items-center gap-2 ${applyResult.ok ? 'bg-ok/10 text-ok border border-ok/20' : 'bg-bad/10 text-bad border border-bad/20'}`}>
+            {applyResult.ok ? <Check className="size-3.5 shrink-0" /> : <AlertTriangle className="size-3.5 shrink-0" />}
+            <span>{applyResult.message || applyResult.error}</span>
+          </div>
+        )}
+
         {/* actions */}
         <div className="border-t border-white/[0.06] px-7 py-4 flex items-center gap-3">
           <button
             onClick={handleUpdate}
-            className="flex-1 flex items-center justify-center gap-2 h-10 rounded-xl bg-lav-500 hover:bg-lav-400 text-white text-[13.5px] font-semibold shadow-lg shadow-lav-500/25 transition"
+            disabled={applying || (applyResult?.ok && applyResult.status === 'updated')}
+            className="flex-1 flex items-center justify-center gap-2 h-10 rounded-xl bg-lav-500 hover:bg-lav-400 text-white text-[13.5px] font-semibold shadow-lg shadow-lav-500/25 transition disabled:opacity-60 disabled:cursor-not-allowed"
           >
-            <Download className="size-4" />
-            Update Now
+            {applying ? (
+              <><Loader2 className="size-4 animate-spin" /> Updating…</>
+            ) : applyResult?.ok && applyResult.status === 'updated' ? (
+              <><Check className="size-4" /> Restarting…</>
+            ) : (
+              <><Download className="size-4" /> Update Now</>
+            )}
           </button>
-          <button
-            onClick={handleSnooze}
-            className="flex items-center justify-center gap-2 h-10 px-5 rounded-xl bg-white/[0.05] hover:bg-white/[0.08] text-ink-200 text-[13px] font-medium transition"
-          >
-            <Clock className="size-3.5" />
-            Later
-          </button>
-          <button
-            onClick={handleDismiss}
-            className="h-10 px-4 rounded-xl text-ink-400 hover:text-ink-200 text-[12.5px] transition"
-          >
-            Skip
-          </button>
+          {!applying && !applyResult?.ok && (
+            <>
+              <button
+                onClick={handleSnooze}
+                className="flex items-center justify-center gap-2 h-10 px-5 rounded-xl bg-white/[0.05] hover:bg-white/[0.08] text-ink-200 text-[13px] font-medium transition"
+              >
+                <Clock className="size-3.5" />
+                Later
+              </button>
+              <button
+                onClick={handleDismiss}
+                className="h-10 px-4 rounded-xl text-ink-400 hover:text-ink-200 text-[12.5px] transition"
+              >
+                Skip
+              </button>
+            </>
+          )}
         </div>
       </div>
     </div>
@@ -218,6 +253,8 @@ export function UpdateChecker() {
 export function UpdateCheckButton() {
   const [checking, setChecking] = useState(false);
   const [result, setResult] = useState<UpdateState | null>(null);
+  const [applying, setApplying] = useState(false);
+  const [applyResult, setApplyResult] = useState<{ ok: boolean; status?: string; message?: string; error?: string } | null>(null);
 
   const check = async () => {
     setChecking(true);
@@ -229,6 +266,28 @@ export function UpdateCheckButton() {
       setResult({ current: '?', latest: null, error: e.message });
     } finally {
       setChecking(false);
+    }
+  };
+
+  const applyUpdate = async () => {
+    setApplying(true);
+    setApplyResult(null);
+    try {
+      const r = await api.post<{ ok: boolean; status?: string; message?: string; error?: string }>('/update/apply', {});
+      setApplyResult(r);
+      if (r.ok && r.status === 'updated') {
+        setTimeout(() => {
+          const poll = setInterval(() => {
+            fetch('/api/update/version').then((res) => {
+              if (res.ok) { clearInterval(poll); window.location.reload(); }
+            }).catch(() => {});
+          }, 2000);
+        }, 1000);
+      }
+    } catch (e: any) {
+      setApplyResult({ ok: false, error: e.message || 'Update failed' });
+    } finally {
+      setApplying(false);
     }
   };
 
@@ -256,6 +315,14 @@ export function UpdateCheckButton() {
           <span className="text-[12.5px] text-warn">{result.error}</span>
         )}
       </div>
+
+      {applyResult && (
+        <div className={`rounded-lg px-3 py-2 text-[12.5px] flex items-center gap-2 ${applyResult.ok ? 'bg-ok/10 text-ok border border-ok/20' : 'bg-bad/10 text-bad border border-bad/20'}`}>
+          {applyResult.ok ? <Check className="size-3.5 shrink-0" /> : <AlertTriangle className="size-3.5 shrink-0" />}
+          <span>{applyResult.message || applyResult.error}</span>
+        </div>
+      )}
+
       {hasUpdate && result?.latest && (
         <div className="rounded-xl border border-lav-400/20 bg-lav-500/[0.06] p-4 space-y-3">
           <div className="flex items-center justify-between">
@@ -269,15 +336,30 @@ export function UpdateCheckButton() {
                 </div>
               )}
             </div>
-            <a
-              href={result.latest.url}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="flex items-center gap-1.5 h-8 px-3 rounded-lg bg-lav-500 hover:bg-lav-400 text-white text-[12.5px] font-semibold transition"
-            >
-              <ExternalLink className="size-3.5" />
-              View Release
-            </a>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={applyUpdate}
+                disabled={applying || (applyResult?.ok && applyResult.status === 'updated')}
+                className="flex items-center gap-1.5 h-8 px-3 rounded-lg bg-lav-500 hover:bg-lav-400 text-white text-[12.5px] font-semibold transition disabled:opacity-60"
+              >
+                {applying ? (
+                  <><Loader2 className="size-3.5 animate-spin" /> Updating…</>
+                ) : applyResult?.ok && applyResult.status === 'updated' ? (
+                  <><Check className="size-3.5" /> Restarting…</>
+                ) : (
+                  <><Download className="size-3.5" /> Update Now</>
+                )}
+              </button>
+              <a
+                href={result.latest.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-center gap-1.5 h-8 px-3 rounded-lg bg-white/[0.06] hover:bg-white/[0.1] text-ink-200 text-[12.5px] font-medium transition"
+              >
+                <ExternalLink className="size-3.5" />
+                Release Notes
+              </a>
+            </div>
           </div>
           {parseChangelog(result.latest.body).length > 0 && (
             <ul className="space-y-1">

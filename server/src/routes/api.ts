@@ -1,5 +1,6 @@
 import { Router, type Request, type Response } from 'express';
 import crypto from 'node:crypto';
+import path from 'node:path';
 import { z } from 'zod';
 import { all, get, id as newId, now, parse, run as sqlRun } from '../db.ts';
 import { cancelRun, decideApproval, getLiveRun, resumeRunById, rerunSteps, setRunNodeModel, startRun, subscribe } from '../engine/executor.ts';
@@ -1211,6 +1212,22 @@ api.get('/update/check', wrap(async (req, res) => {
 api.get('/update/version', (_req, res) => {
   res.json({ version: CURRENT_VERSION });
 });
+
+api.post('/update/apply', wrap(async (_req, res) => {
+  const { execSync } = await import('child_process');
+  const root = path.resolve(import.meta.dirname, '../../..');
+  try {
+    const pull = execSync('git pull origin main', { cwd: root, timeout: 30000 }).toString();
+    if (pull.includes('Already up to date')) {
+      return res.json({ ok: true, status: 'up-to-date', message: 'Already on the latest version.' });
+    }
+    execSync('npm install --omit=dev', { cwd: root, timeout: 120000 });
+    res.json({ ok: true, status: 'updated', message: 'Updated successfully. Restarting…' });
+    setTimeout(() => process.exit(0), 500);
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e.message || String(e) });
+  }
+}));
 
 // ---------------------------------------------------------------- browser extension status
 import { browserConnected } from '../browser-bridge.ts';
