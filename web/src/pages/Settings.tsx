@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import clsx from 'clsx';
 import { User as UserIcon, Cpu, Image, Film, Bell, Gauge, Shield, Bot, Download, Globe, Monitor } from 'lucide-react';
-import { api } from '@/lib/api';
+import { api, auth } from '@/lib/api';
 import { useApp } from '@/lib/store';
 import type { User } from '@/lib/types';
 import { Button, ModelPicker, Select, TeamPicker, Toggle, toast } from '@/components/ui';
@@ -559,14 +559,29 @@ function BrowserExtensionSettings() {
       <div className="border-t border-white/[0.06]" />
 
       <Section title="Download">
-        <a
-          href="/api/browser/extension.zip"
-          download="synapse-browser-extension.zip"
-          className="inline-flex items-center gap-2 h-10 px-5 rounded-xl bg-lav-500 hover:bg-lav-400 text-white text-[13.5px] font-semibold shadow-lg shadow-lav-500/25 transition"
+        <button
+          onClick={async () => {
+            try {
+              const res = await fetch('/api/browser/extension.zip', {
+                headers: auth.token ? { authorization: `Bearer ${auth.token}` } : {},
+              });
+              if (!res.ok) throw new Error(res.statusText);
+              const blob = await res.blob();
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement('a');
+              a.href = url;
+              a.download = 'synapse-browser-extension.zip';
+              a.click();
+              URL.revokeObjectURL(url);
+            } catch (e: any) {
+              toast(e.message, 'error');
+            }
+          }}
+          className="inline-flex items-center gap-2 h-10 px-5 rounded-xl bg-lav-500 hover:bg-lav-400 text-white text-[13.5px] font-semibold shadow-lg shadow-lav-500/25 transition cursor-pointer"
         >
           <Download className="size-4" />
           Download Extension (.zip)
-        </a>
+        </button>
         <div className="text-[11.5px] text-ink-400">Download the extension as a .zip, extract it, and load it in your browser following the steps below.</div>
       </Section>
 
