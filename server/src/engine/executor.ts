@@ -843,7 +843,7 @@ async function runAgentNode(ctx: ExecCtx, n: GraphNode) {
         return report;
       } catch (e: any) {
         if (ctx.signal.aborted) throw e;
-        ctx.emit({ type: 'worker:status', nodeId: n.id, workerId: wid, name: w.name || 'Worker', status: 'error' });
+        ctx.emit({ type: 'worker:status', nodeId: n.id, workerId: wid, name: w.name || 'Worker', status: 'error', error: e?.message || String(e) });
         ctx.log(`Worker ${w.name} failed: ${e?.message || e}`, 'warn', n.id);
         return `### ${w.name || 'Worker'}\n(failed: ${e?.message || e})`;
       }

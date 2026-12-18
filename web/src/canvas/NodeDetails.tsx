@@ -131,7 +131,12 @@ function Body({ node, st, onClose, onPreview }: { node: GraphNode; st?: NodeRunS
                   meta={st?.workers[w.id] ? `${st.workers[w.id].model || ''} ↑${fmtTokens(st.workers[w.id].usage.input)} ↓${fmtTokens(st.workers[w.id].usage.output)}` : 'not run'}
                 >
                   <div className="text-[11.5px] text-ink-400 mb-2 whitespace-pre-wrap">{w.instruction}</div>
-                  {st?.workers[w.id]?.text ? <Markdown className="!text-[12px]">{st.workers[w.id].text}</Markdown> : <div className="text-[12px] text-ink-400">No output.</div>}
+                  {st?.workers[w.id]?.error && (
+                    <div className="rounded-lg border border-bad/25 bg-bad/[0.06] px-2.5 py-2 text-[12px] text-bad mb-2 flex gap-2">
+                      <AlertTriangle className="size-3.5 shrink-0 mt-px" /> <span className="break-words min-w-0">{st.workers[w.id].error}</span>
+                    </div>
+                  )}
+                  {st?.workers[w.id]?.text ? <Markdown className="!text-[12px]">{st.workers[w.id].text}</Markdown> : !st?.workers[w.id]?.error ? <div className="text-[12px] text-ink-400">No output.</div> : null}
                 </Collapsible>
               ))}
             </div>

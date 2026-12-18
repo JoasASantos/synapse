@@ -27,6 +27,7 @@ export interface WorkerState {
   name: string;
   status: NodeStatus;
   text: string;
+  error?: string;
   usage: TokenUsage;
   model?: string;
   provider?: string;
@@ -73,7 +74,7 @@ export type RunEvent =
   | { type: 'node:tool'; nodeId: string; workerId?: string; call: { id: string; name: string; args: Record<string, any> } }
   | { type: 'node:tool_result'; nodeId: string; callId: string; result?: string; error?: string }
   | { type: 'node:file'; nodeId: string; path: string; content: string }
-  | { type: 'worker:status'; nodeId: string; workerId: string; name: string; status: NodeStatus; model?: string; provider?: string }
+  | { type: 'worker:status'; nodeId: string; workerId: string; name: string; status: NodeStatus; error?: string; model?: string; provider?: string }
   | { type: 'node:usage'; nodeId: string; workerId?: string; usage: TokenUsage }
   | { type: 'node:done'; nodeId: string; output: string; branch?: string; html?: string; ts: number }
   | { type: 'node:error'; nodeId: string; error: string; ts: number }
@@ -150,6 +151,7 @@ export function applyEvent(s: RunState, e: RunEvent): RunState {
       const w = (n.workers[e.workerId] ||= { name: e.name, status: 'idle', text: '', usage: { input: 0, output: 0 } });
       w.status = e.status;
       w.name = e.name;
+      if (e.error) w.error = e.error;
       if (e.model) w.model = e.model;
       if (e.provider) w.provider = e.provider;
       break;
