@@ -347,21 +347,6 @@ export function disconnectOAuth(userId: string, id: string) {
   void closeConnection(id);
 }
 
-/** A current access token for handing the server to another MCP client (Claude Code's --mcp-config). */
-async function freshAccessToken(s: McpServer): Promise<string | undefined> {
-  const st = readOAuth(get('SELECT oauth_enc FROM mcp_servers WHERE id=?', s.id)?.oauth_enc);
-  const t = st.tokens;
-  if (!t?.access_token) return undefined;
-  const expiresAt = t.expires_in && st.savedAt ? st.savedAt + Number(t.expires_in) * 1000 : Infinity;
-  if (expiresAt - 120_000 < Date.now() && t.refresh_token) {
-    try {
-      await auth(new StoredOAuth(s.id), { serverUrl: s.config.url! });
-    } catch {}
-    return readOAuth(get('SELECT oauth_enc FROM mcp_servers WHERE id=?', s.id)?.oauth_enc).tokens?.access_token;
-  }
-  return t.access_token;
-}
-
 // ---------------------------------------------------------------- connections
 
 const expandHome = (p: string) => (p === '~' ? os.homedir() : p.startsWith('~/') ? path.join(os.homedir(), p.slice(2)) : p);
@@ -543,7 +528,10 @@ async function callTool(s: McpServer, tool: string, args: Record<string, any>, s
     // A dropped connection (server restarted, stdio process died): reconnect once.
     if (signal?.aborted || !/closed|ECONNRESET|EPIPE|not connected|session/i.test(msg)) throw e;
     await closeConnection(s.id);
-    if (!s.tools.find(t => t.name === tool)?.readOnly) throw new Error('Connection closed with an unknown outcome. Verify the previous operation before retrying.');
+    // "Not connected", a dead pipe or an unknown session mean the request never reached the server, so any
+    // tool can be sent again. A connection that closed mid-call may have run it: only read-only tools retry.
+    const neverSent = /not connected|EPIPE|session/i.test(msg);
+    if (!neverSent && !s.tools.find(t => t.name === tool)?.readOnly) throw new Error('Connection closed with an unknown outcome. Verify the previous operation before retrying.');
     res = await run();
   }
   return convertResult(res, opts, `${s.slug}-${tool}`);
@@ -570,35 +558,4 @@ export function mcpToolImpls(userId: string): ToolImpl[] {
     }
   }
   return out;
-}
-
-/**
- * Claude Code's own MCP client: an --mcp-config document for the servers behind the given tools,
- * plus the --allowedTools entries for them (Claude Code names MCP tools mcp__<server>__<tool>).
- */
-export async function claudeMcpConfig(userId: string, tools: ToolImpl[]): Promise<{ config: any; allowedTools: string[] } | null> {
-  const byServer = new Map<string, Set<string>>();
-  for (const t of tools) if (t.server) (byServer.get(t.server.id) || byServer.set(t.server.id, new Set()).get(t.server.id)!).add(t.server.tool);
-  if (!byServer.size) return null;
-  const mcpServers: Record<string, any> = {};
-  const allowedTools: string[] = [];
-  for (const [id, names] of byServer) {
-    const s = getServer(userId, id);
-    if (!s) continue;
-    if (s.transport === 'stdio') {
-      mcpServers[s.slug] = { type: 'stdio', command: expandHome(s.config.command!), args: (s.config.args || []).map(expandHome), env: stdioEnv(s) };
-    } else {
-      const headers = headersOf(s);
-      if (s.auth === 'oauth') {
-        const token = await freshAccessToken(s);
-        if (!token) throw new Error(`${s.name}: sign-in required — click Connect on the MCP servers page.`);
-        headers.Authorization = `Bearer ${token}`;
-      }
-      mcpServers[s.slug] = { type: s.transport, url: s.config.url, headers };
-    }
-    const enabled = s.tools.filter((t) => !s.disabledTools.includes(t.name));
-    if (names.size >= enabled.length) allowedTools.push(`mcp__${s.slug}`);
-    else for (const n of names) allowedTools.push(`mcp__${s.slug}__${n}`);
-  }
-  return { config: { mcpServers }, allowedTools };
 }

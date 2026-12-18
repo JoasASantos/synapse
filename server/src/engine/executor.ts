@@ -155,6 +155,8 @@ function resumeRun(r: Record<string, any>, retryFailed: boolean) {
     st.kept = st.status === 'done';
     if (!keep.has(st.status)) {
       if (st.text && st.tools.length) st.resumeText = st.text.slice(-2000);
+      // An interrupted step keeps its edits; a failed one being retried starts from the project.
+      if (st.status === 'error') st.files = undefined;
       st.status = 'queued';
       st.text = '';
       st.finishedAt = undefined;
@@ -584,8 +586,9 @@ async function runWithRetry(ctx: ExecCtx, n: GraphNode) {
   const tried = new Set<string>();
   for (let attempt = 0; ; attempt++) {
     try {
+      // Saved calls before the first attempt mean a resume. Automatic retries keep the same counter.
       const prior = ctx.lr.state.nodes[n.id]?.tools;
-      if (prior?.length) {
+      if (attempt === 0 && prior?.length) {
         const completed = completedCalls(prior);
         ctx.emit({ type: 'node:resume', nodeId: n.id, completed });
         ctx.log(`${label(n)} resumed with ${completed} completed tool calls`, 'info', n.id);
@@ -613,7 +616,8 @@ async function runWithRetry(ctx: ExecCtx, n: GraphNode) {
       if (ctx.signal.aborted || attempt >= extra || PERMANENT.test(msg) || LIMIT_HIT.test(msg)) throw err;
       const wait = [5_000, 20_000, 45_000][attempt];
       ctx.log(`${label(n)} failed (${msg.slice(0, 160)}) — retrying in ${wait / 1000}s (attempt ${attempt + 2} of ${extra + 1})`, 'warn', n.id);
-      ctx.emit({ type: 'node:reset_text', keepFiles: true, nodeId: n.id });
+      // A failed attempt's partial edits are not carried into the next one.
+      ctx.emit({ type: 'node:reset_text', nodeId: n.id });
       ctx.emit({ type: 'node:status', nodeId: n.id, status: 'queued', ts: now() });
       await sleep(wait);
       if (ctx.signal.aborted) throw err;

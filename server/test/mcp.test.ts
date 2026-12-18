@@ -56,13 +56,6 @@ test('stdio MCP server: connect, list tools, call, image result becomes an artif
   assert.ok(!userToolset('u_owner').byName.has('mcp__echo_test__echo'));
   mcp.updateServer('u_owner', s.id, { enabled: true });
 
-  // Claude Code gets the server in its own --mcp-config, with tools pre-allowed.
-  const cfg = await mcp.claudeMcpConfig('u_owner', [echo]);
-  assert.equal(cfg!.config.mcpServers.echo_test.type, 'stdio');
-  assert.equal(cfg!.config.mcpServers.echo_test.env.ECHO_SUFFIX, 'ok');
-  assert.deepEqual(cfg!.allowedTools, ['mcp__echo_test__echo']);
-  const all = await mcp.claudeMcpConfig('u_owner', userToolset('u_owner').expand(['mcp__echo_test__*']));
-  assert.deepEqual(all!.allowedTools, ['mcp__echo_test']);
 });
 
 test('stdio servers are for the instance owner only; secrets are masked and kept', () => {

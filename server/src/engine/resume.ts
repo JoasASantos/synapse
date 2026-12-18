@@ -26,7 +26,7 @@ function successful(t: ToolTrace) {
 
 export const completedCalls = (traces: ToolTrace[]) => traces.filter(successful).length;
 
-/** Immutable history from before this attempt. Never cache calls made during normal generation. */
+/** Calls recorded before this attempt (an earlier attempt or an interrupted run). Calls of the current attempt are never served from here. */
 export function recovery(traces: ToolTrace[], workerId?: string) {
   const prior = traces.filter(t => t.workerId === workerId);
   const saved = new Map<string, ToolTrace>();
