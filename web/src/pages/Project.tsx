@@ -269,9 +269,9 @@ function ProjectCode({ projectId, onChanged }: { projectId: string; onChanged: (
 
 function Timeline({ projectId, changes, onChanged }: { projectId: string; changes: Change[]; onChanged: () => void }) {
   const [confirm, setConfirm] = useState(false);
-  const revert = async (id: string) => {
+  const revert = async (id: string, path?: string) => {
     try {
-      const r = await api.post<{ reverted: number }>(`/projects/${projectId}/changes/${id}/revert`);
+      const r = await api.post<{ reverted: number }>(`/projects/${projectId}/changes/${id}/revert`, { path });
       toast(r.reverted ? `Reverted ${r.reverted} file${r.reverted === 1 ? '' : 's'}` : 'Nothing to revert — the files already match', 'ok');
       setConfirm(false);
       onChanged();
@@ -305,6 +305,11 @@ function Timeline({ projectId, changes, onChanged }: { projectId: string; change
             <div className="shrink-0 flex flex-wrap items-center gap-1 p-2 border-b border-white/[0.06] bg-ink-900">
               <div className="w-full flex items-center gap-2 px-1 pb-1">
                 <span className="text-[12px] text-ink-300 truncate">{changes.find((c) => c.id === detail.id)?.summary}</span>
+                {cur && detail.files.length > 1 && (
+                  <button className="ml-auto shrink-0 text-xs text-ink-300 hover:text-white" onClick={() => {
+                    if (window.confirm(`Restore ${cur.path} to the version before this change?`)) revert(detail.id, cur.path);
+                  }}>Revert file</button>
+                )}
                 {confirm ? (
                   <button onClick={() => revert(detail.id)} onMouseLeave={() => setConfirm(false)} className="ml-auto h-7 px-2.5 rounded-md text-[11.5px] text-bad bg-bad/10 shrink-0">
                     Put these {detail.files.length} file{detail.files.length === 1 ? '' : 's'} back as they were?

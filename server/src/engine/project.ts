@@ -5,7 +5,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { all, DATA_DIR, get, id as newId, now, parse, run as sqlRun } from '../db.ts';
+import { db, all, DATA_DIR, get, id as newId, now, parse, run as sqlRun } from '../db.ts';
 import { streamChat } from '../providers/llm.ts';
 import { recordCommit } from './gitsync.ts';
 import { resolveModel } from '../providers/registry.ts';
@@ -34,7 +34,7 @@ export function projectFiles(runId: string): ProjectFile[] {
   const files = new Map<string, string>(baseFilesOf(runId).map((f) => [f.path, f.content]));
   if (state?.nodes) {
     for (const f of runFiles(state, graph.nodes.map((n: any) => ({ id: n.id, outputFormat: n.data?.outputFormat })), { namedOnly: files.size > 0 })) {
-      if (!f.partial) files.set(f.path, f.content);
+      if (!f.partial) f.deleted ? files.delete(f.path) : files.set(f.path, f.content);
     }
   }
   for (const e of all('SELECT path, content, deleted FROM run_files WHERE run_id=?', runId)) {
@@ -46,7 +46,7 @@ export function projectFiles(runId: string): ProjectFile[] {
 
 /** The newest finished run of a session that produced files. */
 function latestSessionProject(sessionId: string): { runId: string; files: ProjectFile[] } | null {
-  const runs = all(`SELECT id FROM runs WHERE session_id=? AND status IN ('completed','failed') ORDER BY started_at DESC LIMIT 12`, sessionId);
+  const runs = all(`SELECT id FROM runs WHERE session_id=? AND status='completed' ORDER BY started_at DESC LIMIT 12`, sessionId);
   for (const r of runs) {
     const files = projectFiles(r.id);
     if (files.length) return { runId: r.id, files };
@@ -68,6 +68,7 @@ export function latestProject(sessionId: string): { runId: string; files: Projec
       const last = get(`SELECT run_id FROM project_changes WHERE project_id=? AND run_id IS NOT NULL ORDER BY created_at DESC LIMIT 1`, s.project_id);
       return { runId: last?.run_id || 'workspace', files, projectId: s.project_id };
     }
+    return null; // An intentionally emptied workspace must stay empty.
   }
   return latestSessionProject(sessionId);
 }
@@ -267,6 +268,18 @@ export function applyWorkspaceChange(
   projectId: string,
   o: { sessionId?: string | null; runId?: string | null; source: 'run' | 'edit' | 'import'; summary: string; files: { path: string; after: string | null }[] },
 ): FileChange[] {
+  db.exec('SAVEPOINT workspace_change');
+  try {
+    const result = writeChange(projectId, o);
+    db.exec('RELEASE workspace_change');
+    return result;
+  } catch (error) {
+    db.exec('ROLLBACK TO workspace_change; RELEASE workspace_change');
+    throw error;
+  }
+}
+
+function writeChange(projectId: string, o: Parameters<typeof applyWorkspaceChange>[1]): FileChange[] {
   const changes: FileChange[] = [];
   for (const f of o.files) {
     const p = f.path.replace(/^\.?\//, '');
@@ -303,19 +316,34 @@ const projectOfRun = (runId: string) => {
 /** `keepExisting`: only add files the workspace doesn't have yet (a chat moved in later must not overwrite newer work). */
 export function commitRun(runId: string, source: 'run' | 'import' = 'run', keepExisting = false): FileChange[] {
   const r = projectOfRun(runId);
-  if (!r) return [];
-  if (get(`SELECT 1 AS ok FROM project_changes WHERE run_id=? AND source IN ('run','import')`, runId)) return [];
-  const finalFiles = projectFiles(runId);
-  if (!finalFiles.length) return [];
-  const base = new Map(baseFilesOf(runId).map((f) => [f.path, f.content]));
-  const final = new Map(finalFiles.map((f) => [f.path, f.content]));
-  const files: { path: string; after: string | null }[] = [];
-  for (const [p, c] of final) {
-    if (base.get(p) === c) continue;
-    if (keepExisting && get('SELECT 1 AS ok FROM project_files WHERE project_id=? AND path=?', r.project_id, p)) continue;
-    files.push({ path: p, after: c });
+  if (!r || r.status !== 'completed') return [];
+  return publishFiles(runId, r, source, keepExisting);
+}
+
+/** Called synchronously after validation, before announcing success to subscribers. */
+export function publishSuccessfulRun(runId: string) {
+  const r = projectOfRun(runId);
+  if (r?.status === 'running' || r?.status === 'waiting') publishFiles(runId, r, 'run', false);
+}
+
+function publishFiles(runId: string, r: Record<string, any>, source: 'run' | 'import', keepExisting: boolean): FileChange[] {
+  const base = new Map(baseFilesOf(runId).map(f => [f.path, f.content]));
+  const expected = new Map<string, string | null>(base);
+  // Reruns share an ID. Compare against the last published version of each file.
+  for (const row of all("SELECT files_json FROM project_changes WHERE project_id=? AND run_id=? AND source IN ('run','import') ORDER BY created_at, rowid", r.project_id, runId)) {
+    for (const f of parse<FileChange[]>(row.files_json, [])) expected.set(f.path, f.after);
   }
-  for (const p of base.keys()) if (!final.has(p)) files.push({ path: p, after: null });
+  const final = new Map(projectFiles(runId).map(f => [f.path, f.content]));
+  const files: { path: string; after: string | null }[] = [];
+  for (const path of new Set([...final.keys(), ...base.keys()])) {
+    const before = expected.get(path) ?? null;
+    const after = final.get(path) ?? null;
+    if (before === after) continue;
+    const current = get('SELECT content FROM project_files WHERE project_id=? AND path=?', r.project_id, path)?.content ?? null;
+    if (current === after || (keepExisting && (current !== null || after === null))) continue;
+    if (source === 'run' && current !== before) throw new Error(`Workspace conflict in ${path}. Start a new patch from the latest project.`);
+    files.push({ path, after });
+  }
   return applyWorkspaceChange(r.project_id, { sessionId: r.session_id, runId, source, summary: r.workflow_name || 'Run', files });
 }
 
@@ -323,7 +351,7 @@ export function commitRun(runId: string, source: 'run' | 'import' = 'run', keepE
 export function ensureWorkspace(projectId: string) {
   if (get('SELECT 1 AS ok FROM project_changes WHERE project_id=? LIMIT 1', projectId)) return;
   const runs = all(
-    `SELECT r.id FROM runs r JOIN sessions s ON s.id=r.session_id WHERE s.project_id=? AND r.status IN ('completed','failed') ORDER BY r.started_at`,
+    `SELECT r.id FROM runs r JOIN sessions s ON s.id=r.session_id WHERE s.project_id=? AND r.status='completed' ORDER BY r.started_at`,
     projectId,
   );
   for (const r of runs) commitRun(r.id, 'import');
@@ -332,7 +360,7 @@ export function ensureWorkspace(projectId: string) {
 /** A Code-tab edit on a run in a project writes through to the workspace. */
 export function commitEdit(runId: string, path: string, after: string | null) {
   const r = projectOfRun(runId);
-  if (!r) return;
+  if (!r || r.status !== 'completed') return;
   ensureWorkspace(r.project_id);
   applyWorkspaceChange(r.project_id, { sessionId: r.session_id, runId, source: 'edit', summary: after === null ? `Deleted ${path}` : `Edited ${path}`, files: [{ path, after }] });
 }
@@ -377,7 +405,7 @@ const clip = (s: string, n: number) => (s.length > n ? s.slice(0, n) + '…' : s
 /** After a run in a project: write a short memory note of what it decided and delivered (best effort). */
 export async function rememberRun(runId: string, userId: string) {
   const r = get('SELECT r.*, s.project_id FROM runs r LEFT JOIN sessions s ON s.id=r.session_id WHERE r.id=?', runId);
-  if (!r?.project_id || get('SELECT 1 AS ok FROM project_notes WHERE run_id=?', runId)) return;
+  if (r?.status !== 'completed' || !r.project_id || get('SELECT 1 AS ok FROM project_notes WHERE run_id=?', runId)) return;
   const st = parse<any>(r.state_json, {});
   const graph = parse<any>(r.graph_json, { nodes: [] });
   const changes = all('SELECT files_json FROM project_changes WHERE run_id=?', runId).flatMap((c) => parse<FileChange[]>(c.files_json, []));
@@ -466,7 +494,7 @@ export function sessionDigest(sessionId: string, budget = 6000): string {
   const notes = all('SELECT title, content FROM project_notes WHERE session_id=? AND archived=0 ORDER BY created_at DESC LIMIT 5', sessionId)
     .map((n) => `- ${n.title}: ${n.content}`)
     .join('\n');
-  const run = get(`SELECT state_json, workflow_name FROM runs WHERE session_id=? AND status IN ('completed','failed') ORDER BY started_at DESC LIMIT 1`, sessionId);
+  const run = get(`SELECT state_json, workflow_name FROM runs WHERE session_id=? AND status='completed' ORDER BY started_at DESC LIMIT 1`, sessionId);
   const out = run ? String(parse<any>(run.state_json, {}).output || '') : '';
   return clip(
     [`## Chat "${s.title}"`, notes ? `Memory:\n${notes}` : '', run ? `Latest result (${run.workflow_name}):\n${out}` : '(no runs yet)'].filter(Boolean).join('\n\n'),

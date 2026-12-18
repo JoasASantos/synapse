@@ -1,3 +1,4 @@
+import { dependencies, checkWrites } from './validation.ts';
 import { applyReplacements, skillsByName } from '../routes/library.ts';
 import { all, get, id as newId, now, parse, run as sqlRun } from '../db.ts';
 import { estimateTokens, streamChat } from '../providers/llm.ts';
@@ -14,7 +15,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { ChatMessage, Graph, GraphEdge, GraphNode, ModelRef, ToolDef } from '../types.ts';
 import { applyEvent, bundleHtml, extractHtml, initialRunState, runFiles, type RunEvent, type RunState } from './reducer.ts';
-import { applyEditTool, baseFilesOf, commitRun, dropWorkingCopy, EDIT_TOOL_DEFS, isEditTool, isProjectTool, NATIVE_PATCH_RULES, scanWorkingCopy, rememberRun, PATCH_RULES, PROJECT_TOOL_DEFS, projectTree, runProjectTool, saveBaseFiles, syncWorkingCopy, type ProjectFile } from './project.ts';
+import { applyEditTool, baseFilesOf, publishSuccessfulRun, dropWorkingCopy, EDIT_TOOL_DEFS, isEditTool, isProjectTool, NATIVE_PATCH_RULES, scanWorkingCopy, rememberRun, PATCH_RULES, PROJECT_TOOL_DEFS, projectTree, runProjectTool, saveBaseFiles, syncWorkingCopy, type ProjectFile } from './project.ts';
 
 // ---------------------------------------------------------------- live run registry
 
@@ -346,6 +347,7 @@ async function execute(runId: string, lr: LiveRun, o: StartRunOptions, resumed =
   if (project) log(`Patching an existing project of ${project.size} files`);
 
   try {
+    const ancestors = dependencies(graph);
     while (settled.size < graph.nodes.length) {
       if (signal.aborted) throw new Error('Run cancelled');
       let progressed = false;
@@ -383,6 +385,11 @@ async function execute(runId: string, lr: LiveRun, o: StartRunOptions, resumed =
     const errors = failedSteps.filter(([id]) => !nodes.get(id)?.data?.continueOnError);
     if (failedSteps.length > errors.length) log(`${failedSteps.length - errors.length} step(s) failed but were set to continue on error`, 'warn');
     const { output, html } = finalOutput(ctx);
+    if (signal.aborted) throw new Error('Run cancelled');
+    if (!errors.length) {
+      checkWrites(graph, lr.state, ancestors, !!project);
+      publishSuccessfulRun(runId);
+    }
     emit({
       type: 'run:done',
       status: errors.length ? 'failed' : 'completed',
@@ -410,7 +417,7 @@ async function execute(runId: string, lr: LiveRun, o: StartRunOptions, resumed =
     }
     try {
       // Runs in a project's chats feed its shared workspace and its memory.
-      if (commitRun(runId).length || o.sessionId) rememberRun(runId, o.userId).catch((e) => console.error('[memory]', e));
+      if (lr.state.status === 'completed' && o.sessionId) rememberRun(runId, o.userId).catch((e) => console.error('[memory]', e));
     } catch (e) {
       console.error('[project commit]', runId, e);
     }
@@ -419,7 +426,7 @@ async function execute(runId: string, lr: LiveRun, o: StartRunOptions, resumed =
         'UPDATE sessions SET tokens_in=tokens_in+?, tokens_out=tokens_out+?, updated_at=? WHERE id=?',
         lr.state.usage.input, lr.state.usage.output, now(), o.sessionId,
       );
-    setTimeout(() => live.delete(runId), 60_000).unref(); // keep finished runs briefly for late subscribers, without holding the process open
+    setTimeout(() => { if (live.get(runId) === lr) live.delete(runId); }, 60_000).unref(); // keep finished runs briefly for late subscribers, without holding the process open
   }
 }
 
@@ -479,7 +486,7 @@ const toolOpts = (ctx: ExecCtx, n: GraphNode) => {
 /** Patch runs: the project as it stands now — the base plus every file this run's agents have written so far. */
 function currentProject(ctx: ExecCtx): Map<string, string> {
   const files = new Map(ctx.project);
-  for (const f of runFiles(ctx.lr.state, ctx.graph.nodes.map((n) => ({ id: n.id, outputFormat: n.data?.outputFormat })), { namedOnly: true })) if (!f.partial) files.set(f.path, f.content);
+  for (const f of runFiles(ctx.lr.state, ctx.graph.nodes.map((n) => ({ id: n.id, outputFormat: n.data?.outputFormat })), { namedOnly: true })) if (!f.partial) f.deleted ? files.delete(f.path) : files.set(f.path, f.content);
   return files;
 }
 
@@ -768,6 +775,15 @@ async function agentLoop(
     if (native && cwd && snapshot) {
       // Collect what the CLI changed in its working copy.
       for (const [p, content] of scanWorkingCopy(cwd)) if (snapshot.get(p) !== content) ctx.emit({ type: 'node:file', nodeId: n.id, path: p, content });
+      for (const p of snapshot.keys()) {
+        const target = path.resolve(cwd, p);
+        if (!target.startsWith(cwd + path.sep)) continue;
+        try {
+          fs.lstatSync(target);
+        } catch (err: any) {
+          if (err.code === 'ENOENT') ctx.emit({ type: 'node:file', nodeId: n.id, path: p, content: null });
+        }
+      }
       // Images/audio/video it made there are binary: keep them as run artifacts (the working copy is temporary).
       for (const [file, mtime] of snapshotMedia(cwd, 6)) {
         if (mediaBefore?.get(file) === mtime) continue;

@@ -822,12 +822,18 @@ api.get('/projects/:id/changes/:cid', (req, res) => {
   if (!c) return res.status(404).json({ error: 'Not found' });
   res.json({ id: c.id, summary: c.summary, createdAt: c.created_at, files: parse<FileChange[]>(c.files_json, []) });
 });
-/** Undo one change: put back each file as it was before it (files changed again since are restored too). */
+/** Undo one change: put back each file as it was before it unless a later edit would be lost. */
 api.post('/projects/:id/changes/:cid/revert', wrap((req, res) => {
   const p = ownedProject(req);
   const c = p && get('SELECT * FROM project_changes WHERE id=? AND project_id=?', req.params.cid, p.id);
   if (!c) return res.status(404).json({ error: 'Not found' });
-  const files = parse<FileChange[]>(c.files_json, []).map((f) => ({ path: f.path, after: f.before }));
+  const changes = parse<FileChange[]>(c.files_json, []);
+  const selected = req.body?.path === undefined ? changes : changes.filter(f => f.path === req.body.path);
+  if (!selected.length) return res.status(404).json({ error: 'No such file in this change' });
+  const current = new Map(workspaceFiles(p.id).map(f => [f.path, f.content]));
+  const conflict = selected.find(f => (current.get(f.path) ?? null) !== f.after && (current.get(f.path) ?? null) !== f.before);
+  if (conflict) return res.status(409).json({ error: `Cannot revert: ${conflict.path} has newer edits.` });
+  const files = selected.map(f => ({ path: f.path, after: f.before }));
   const applied = applyWorkspaceChange(p.id, { source: 'edit', summary: `Reverted: ${c.summary}`, files });
   res.json({ reverted: applied.length });
 }));
@@ -943,7 +949,7 @@ api.patch('/sessions/:id', wrap((req, res) => {
     // A chat moved into a project brings what it built into the project's shared code.
     if (pid) {
       ensureWorkspace(pid);
-      for (const r of all(`SELECT id FROM runs WHERE session_id=? AND status IN ('completed','failed') ORDER BY started_at`, req.params.id)) {
+      for (const r of all(`SELECT id FROM runs WHERE session_id=? AND status='completed' ORDER BY started_at`, req.params.id)) {
         commitRun(r.id, 'import', true);
         rememberRun(r.id, uid).catch(() => {});
       }

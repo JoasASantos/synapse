@@ -49,7 +49,7 @@ export interface NodeRunState {
   html?: string;
   question?: string;
   /** Files this node wrote with the edit_file / write_file tools (patch runs): path → full new content. */
-  files?: Record<string, string>;
+  files?: Record<string, string | null>;
 }
 
 export interface RunState {
@@ -73,7 +73,7 @@ export type RunEvent =
   | { type: 'node:reset_text'; nodeId: string; workerId?: string }
   | { type: 'node:tool'; nodeId: string; workerId?: string; call: { id: string; name: string; args: Record<string, any> } }
   | { type: 'node:tool_result'; nodeId: string; callId: string; result?: string; error?: string }
-  | { type: 'node:file'; nodeId: string; path: string; content: string }
+  | { type: 'node:file'; nodeId: string; path: string; content: string | null }
   | { type: 'worker:status'; nodeId: string; workerId: string; name: string; status: NodeStatus; error?: string; model?: string; provider?: string }
   | { type: 'node:usage'; nodeId: string; workerId?: string; usage: TokenUsage }
   | { type: 'node:done'; nodeId: string; output: string; branch?: string; html?: string; ts: number }
@@ -229,6 +229,7 @@ export function extractHtml(text: string): string | undefined {
 // ---------------------------------------------------------------- source files
 
 export interface SourceFile {
+  deleted?: boolean;
   path: string;
   language: string;
   content: string;
@@ -338,7 +339,7 @@ export function runFiles(state: RunState, order: { id: string; outputFormat?: st
     if (!st?.text && !st?.files) continue;
     const codey = outputFormat === 'html' || outputFormat === 'code';
     for (const f of extractFiles(st.text || '', { nodeId: id, namedOnly: opts.namedOnly || !codey, streaming: st.status === 'running' })) byPath.set(f.path, f);
-    for (const [path, content] of Object.entries(st.files || {})) byPath.set(path, { path, language: languageOf(path), content, nodeId: id });
+    for (const [path, content] of Object.entries(st.files || {})) byPath.set(path, { path, language: languageOf(path), content: content ?? '', ...(content === null ? { deleted: true } : {}), nodeId: id });
     if (codey && !opts.namedOnly && st.html && ![...byPath.values()].some((f) => f.nodeId === id && f.language === 'html')) {
       byPath.set('index.html', { path: 'index.html', language: 'html', content: st.html, nodeId: id });
     }

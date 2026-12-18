@@ -51,6 +51,7 @@ export function useRunFiles(runId: string | null, run: RunState | null, graph: G
   const files = useMemo(() => {
     const map = new Map<string, MergedFile>(baseFiles.map((b) => [b.path, { path: b.path, language: languageOf(b.path), content: b.content, base: b.content }]));
     for (const f of extracted) {
+      if (f.deleted) { map.delete(f.path); continue; }
       const prev = map.get(f.path);
       if (prev) map.set(f.path, { ...f, base: prev.base, changed: prev.base !== f.content });
       else map.set(f.path, { ...f, added: baseFiles.length > 0 });
