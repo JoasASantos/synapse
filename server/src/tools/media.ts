@@ -230,11 +230,19 @@ async function execute(userId: string, a: Record<string, any>, signal?: AbortSig
 function runProgram(userId: string, a: Record<string, any>, signal?: AbortSignal, opts?: ToolRunOpts): Promise<unknown> {
   const c = mediaConfig(userId);
   const p = plan(userId, a);
-  fs.mkdirSync(c.outputDir, { recursive: true });
+  try { fs.mkdirSync(c.outputDir, { recursive: true }); } catch {}
   const logDir = path.join(c.outputDir, '.synapse-logs');
-  fs.mkdirSync(logDir, { recursive: true });
+  try { fs.mkdirSync(logDir, { recursive: true }); } catch {}
   const logFile = path.join(logDir, `${new Date().toISOString().replace(/[:.]/g, '-')}-${p.label.replace(/[^\w.-]+/g, '_')}.log`);
-  const log = fs.createWriteStream(logFile);
+  const noop = { write(_: string) {}, end() {} };
+  let log: fs.WriteStream | typeof noop;
+  try {
+    const ws = fs.createWriteStream(logFile);
+    ws.on('error', () => {});
+    log = ws;
+  } catch {
+    log = noop;
+  }
   const cwd = p.cwd || c.outputDir;
   log.write(`$ ${p.bin} ${p.argv.join(' ')}\n(cwd ${cwd})\n\n`);
   const timeoutMs = Math.min(Number(a.timeout_minutes) || c.timeoutMinutes, MAX_TIMEOUT_MIN) * 60_000;
