@@ -36,6 +36,7 @@ export interface Skill {
   overrides: string;
   /** Text swapped in the skill at run time, e.g. the channel name ("Papo de Cyber" → "Outro Canal"). */
   replacements: { from: string; to: string }[];
+  category: string;
 }
 
 /** The skill's text as agents see it: replacements applied. */
@@ -56,6 +57,7 @@ const skillOut = (r: Record<string, any>): Skill => ({
   tools: parse(r.tools_json, []), color: r.color, uses: r.uses, createdAt: r.created_at, updatedAt: r.updated_at,
   dir: r.dir || null, scripts: skillScripts(r.dir || null),
   overrides: r.overrides || '', replacements: parse(r.replacements_json, []),
+  category: r.category || '',
 });
 
 /** Script folders of the user's skills that have one (added to the media pipeline's allowlist). */
@@ -105,17 +107,17 @@ function checkDir(userId: string, dir: string | null | undefined): string | null
 }
 
 /** Insert or update (same name) a skill; scripts in its folder make it use the media pipeline. */
-function upsertSkill(userId: string, b: { name: string; title: string; description: string; instructions: string; tools?: string[]; color?: string; dir?: string | null }) {
+function upsertSkill(userId: string, b: { name: string; title: string; description: string; instructions: string; tools?: string[]; color?: string; dir?: string | null; category?: string }) {
   const tools = new Set(b.tools || []);
   if (skillScripts(b.dir || null).length) tools.add('run_media_pipeline');
   const cur = get('SELECT * FROM skills WHERE user_id=? AND name=?', userId, b.name);
   if (cur) {
     const keepTools = new Set([...parse<string[]>(cur.tools_json, []), ...tools]);
-    sqlRun('UPDATE skills SET title=?, description=?, instructions=?, tools_json=?, dir=?, updated_at=? WHERE id=?', b.title, b.description, b.instructions, JSON.stringify([...keepTools]), b.dir ?? cur.dir ?? null, now(), cur.id);
+    sqlRun('UPDATE skills SET title=?, description=?, instructions=?, tools_json=?, dir=?, category=?, updated_at=? WHERE id=?', b.title, b.description, b.instructions, JSON.stringify([...keepTools]), b.dir ?? cur.dir ?? null, b.category ?? cur.category ?? '', now(), cur.id);
     return { skill: skillOut(get('SELECT * FROM skills WHERE id=?', cur.id)!), updated: true };
   }
   const sid = newId('skl_');
-  sqlRun('INSERT INTO skills (id,user_id,name,title,description,instructions,tools_json,color,dir,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)', sid, userId, b.name, b.title, b.description, b.instructions, JSON.stringify([...tools]), b.color || '#b79cff', b.dir ?? null, now(), now());
+  sqlRun('INSERT INTO skills (id,user_id,name,title,description,instructions,tools_json,color,dir,category,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)', sid, userId, b.name, b.title, b.description, b.instructions, JSON.stringify([...tools]), b.color || '#b79cff', b.dir ?? null, b.category || '', now(), now());
   return { skill: skillOut(get('SELECT * FROM skills WHERE id=?', sid)!), updated: false };
 }
 
@@ -146,6 +148,38 @@ async function unpackSkillZip(userId: string, buf: Buffer, fallbackName: string)
   return { parsed, dir: dest };
 }
 
+/** Unpack a zip that may contain one or many skills (each subfolder with a SKILL.md). */
+async function unpackSkillZipMulti(userId: string, buf: Buffer, fallbackName: string, category: string) {
+  const { default: JSZip } = await import('jszip');
+  const zip = await JSZip.loadAsync(buf);
+  const entries = Object.values(zip.files).filter((f) => !f.dir && !/(^|\/)(__MACOSX|\.DS_Store)/.test(f.name));
+  if (entries.length > 3000) throw new Error('Too many files in the archive');
+  const mdFiles = entries.filter((f) => /(^|\/)SKILL\.md$/i.test(f.name)).sort((a, b) => a.name.split('/').length - b.name.split('/').length);
+  if (!mdFiles.length) throw new Error('No SKILL.md in the archive');
+  const results: { skill: Skill; updated: boolean }[] = [];
+  for (const md of mdFiles) {
+    const root = md.name.replace(/SKILL\.md$/i, '');
+    const parsed = parseSkillMd(await md.async('string'), fallbackName);
+    const dest = path.join(DATA_DIR, 'skills', userId, parsed.name);
+    fs.rmSync(dest, { recursive: true, force: true });
+    let total = 0;
+    for (const f of entries) {
+      if (!f.name.startsWith(root)) continue;
+      const rel = f.name.slice(root.length);
+      if (!rel || rel.split('/').some((seg) => seg === '..' || seg === '') || path.isAbsolute(rel)) continue;
+      const data = await f.async('nodebuffer');
+      total += data.length;
+      if (total > 200 * 1024 * 1024) throw new Error('Archive too large when unpacked');
+      const out = path.join(dest, rel);
+      fs.mkdirSync(path.dirname(out), { recursive: true });
+      fs.writeFileSync(out, data);
+    }
+    const folderCat = root.split('/').filter(Boolean).length > 1 ? root.split('/').filter(Boolean)[0] : '';
+    results.push(upsertSkill(userId, { ...parsed, dir: dest, category: category || folderCat }));
+  }
+  return results;
+}
+
 export const listSkills = (userId: string) => all('SELECT * FROM skills WHERE user_id=? ORDER BY name', userId).map(skillOut);
 export function skillsByName(userId: string, names: string[]): Skill[] {
   if (!names?.length) return [];
@@ -171,6 +205,7 @@ const SkillBody = z.object({
   dir: z.string().max(500).nullish(),
   overrides: z.string().max(20_000).default(''),
   replacements: z.array(z.object({ from: z.string().max(200), to: z.string().max(200) })).max(50).default([]).transform((l) => l.filter((r) => r.from.trim())),
+  category: z.string().max(60).default(''),
 });
 
 library.get('/skills', (req, res) => res.json(listSkills(userIdOf(req))));
@@ -182,7 +217,7 @@ library.post('/skills', wrap((req, res) => {
   const dir = checkDir(uid, b.dir);
   if (get('SELECT 1 AS ok FROM skills WHERE user_id=? AND name=?', uid, b.name)) return res.status(409).json({ error: `A skill named /${b.name} already exists` });
   const sid = newId('skl_');
-  sqlRun('INSERT INTO skills (id,user_id,name,title,description,instructions,tools_json,color,dir,overrides,replacements_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)', sid, uid, b.name, b.title, b.description, b.instructions, JSON.stringify(b.tools), b.color, dir, b.overrides, JSON.stringify(b.replacements), now(), now());
+  sqlRun('INSERT INTO skills (id,user_id,name,title,description,instructions,tools_json,color,dir,overrides,replacements_json,category,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', sid, uid, b.name, b.title, b.description, b.instructions, JSON.stringify(b.tools), b.color, dir, b.overrides, JSON.stringify(b.replacements), b.category, now(), now());
   res.json(skillOut(get('SELECT * FROM skills WHERE id=?', sid)!));
 }));
 
@@ -194,7 +229,7 @@ library.put('/skills/:id', wrap((req, res) => {
   b.tools = b.tools.filter((x) => isToolName(uid, x));
   const dir = b.dir === undefined ? cur.dir : b.dir === cur.dir ? cur.dir : checkDir(uid, b.dir);
   if (b.name !== cur.name && get('SELECT 1 AS ok FROM skills WHERE user_id=? AND name=?', uid, b.name)) return res.status(409).json({ error: `A skill named /${b.name} already exists` });
-  sqlRun('UPDATE skills SET name=?, title=?, description=?, instructions=?, tools_json=?, color=?, dir=?, overrides=?, replacements_json=?, updated_at=? WHERE id=?', b.name, b.title, b.description, b.instructions, JSON.stringify(b.tools), b.color, dir, b.overrides, JSON.stringify(b.replacements), now(), cur.id);
+  sqlRun('UPDATE skills SET name=?, title=?, description=?, instructions=?, tools_json=?, color=?, dir=?, overrides=?, replacements_json=?, category=?, updated_at=? WHERE id=?', b.name, b.title, b.description, b.instructions, JSON.stringify(b.tools), b.color, dir, b.overrides, JSON.stringify(b.replacements), b.category, now(), cur.id);
   res.json(skillOut(get('SELECT * FROM skills WHERE id=?', cur.id)!));
 }));
 
@@ -211,39 +246,37 @@ library.delete('/skills/:id', wrap((req, res) => {
 library.post('/skills/upload', express.raw({ type: () => true, limit: 50 * 1024 * 1024 }), wrap(async (req, res) => {
   const uid = userIdOf(req);
   const file = String(req.query.name || 'SKILL.md');
+  const category = String(req.query.category || '');
   const buf = req.body as Buffer;
   if (!Buffer.isBuffer(buf) || !buf.length) return res.status(400).json({ error: 'Empty file' });
   const base = path.basename(file).replace(/\.(md|markdown|txt|zip)$/i, '');
   const fallback = /^skill$/i.test(base) ? 'skill' : base;
-  let parsed;
-  let dir: string | null = null;
   if (/\.zip$/i.test(file) || buf.subarray(0, 2).toString('latin1') === 'PK') {
-    const z = await unpackSkillZip(uid, buf, fallback);
-    parsed = z.parsed;
-    dir = z.dir;
-  } else {
-    parsed = parseSkillMd(buf.toString('utf8'), fallback);
-    if (!parsed.instructions) return res.status(400).json({ error: 'The file has no instructions' });
-    dir = checkDir(uid, req.query.dir ? String(req.query.dir) : null);
+    const results = await unpackSkillZipMulti(uid, buf, fallback, category);
+    if (results.length === 1) return res.json(results[0]);
+    return res.json({ imported: results.map((r) => r.skill), skills: listSkills(uid) });
   }
-  const r = upsertSkill(uid, { ...parsed, dir });
+  const parsed = parseSkillMd(buf.toString('utf8'), fallback);
+  if (!parsed.instructions) return res.status(400).json({ error: 'The file has no instructions' });
+  const dir = checkDir(uid, req.query.dir ? String(req.query.dir) : null);
+  const r = upsertSkill(uid, { ...parsed, dir, category });
   res.json(r);
 }));
 
 /** Import a skill straight from its folder on this machine (kept in place: edits to the files show up). */
 library.post('/skills/import-folder', wrap((req, res) => {
   const uid = userIdOf(req);
-  const { path: p } = z.object({ path: z.string().min(1).max(500) }).parse(req.body);
+  const { path: p, category: catParam } = z.object({ path: z.string().min(1).max(500), category: z.string().max(60).default('') }).parse(req.body);
   const dir = checkDir(uid, p)!;
   const mdFile = ['SKILL.md', 'skill.md'].map((f) => path.join(dir, f)).find((f) => fs.existsSync(f));
   if (!mdFile) {
-    // A folder of skills: import every subfolder with a SKILL.md.
     const subs = fs.readdirSync(dir, { withFileTypes: true }).filter((d) => d.isDirectory() && fs.existsSync(path.join(dir, d.name, 'SKILL.md')));
     if (!subs.length) return res.status(400).json({ error: `No SKILL.md in ${dir} or its subfolders` });
-    const results = subs.map((d) => upsertSkill(uid, { ...parseSkillMd(fs.readFileSync(path.join(dir, d.name, 'SKILL.md'), 'utf8'), d.name), dir: fs.realpathSync(path.join(dir, d.name)) }));
+    const folderCat = catParam || path.basename(dir);
+    const results = subs.map((d) => upsertSkill(uid, { ...parseSkillMd(fs.readFileSync(path.join(dir, d.name, 'SKILL.md'), 'utf8'), d.name), dir: fs.realpathSync(path.join(dir, d.name)), category: folderCat }));
     return res.json({ imported: results.map((r) => r.skill), skills: listSkills(uid) });
   }
-  const r = upsertSkill(uid, { ...parseSkillMd(fs.readFileSync(mdFile, 'utf8'), path.basename(dir)), dir });
+  const r = upsertSkill(uid, { ...parseSkillMd(fs.readFileSync(mdFile, 'utf8'), path.basename(dir)), dir, category: catParam });
   res.json({ imported: [r.skill], skills: listSkills(uid) });
 }));
 

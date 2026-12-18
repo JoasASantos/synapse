@@ -558,6 +558,20 @@ function BrowserExtensionSettings() {
 
       <div className="border-t border-white/[0.06]" />
 
+      <Section title="Download">
+        <a
+          href="/api/browser/extension.zip"
+          download="synapse-browser-extension.zip"
+          className="inline-flex items-center gap-2 h-10 px-5 rounded-xl bg-lav-500 hover:bg-lav-400 text-white text-[13.5px] font-semibold shadow-lg shadow-lav-500/25 transition"
+        >
+          <Download className="size-4" />
+          Download Extension (.zip)
+        </a>
+        <div className="text-[11.5px] text-ink-400">Download the extension as a .zip, extract it, and load it in your browser following the steps below.</div>
+      </Section>
+
+      <div className="border-t border-white/[0.06]" />
+
       <Section title="Installation">
         <div className="space-y-4">
           <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-4 space-y-3">

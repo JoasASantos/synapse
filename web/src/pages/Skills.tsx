@@ -1,6 +1,6 @@
 import clsx from 'clsx';
 import { motion } from 'motion/react';
-import { FileUp, FolderOpen, Plus, RefreshCw, Search, Sparkles, Terminal, Trash2, Wand2 } from 'lucide-react';
+import { Archive, ChevronRight, FileUp, FolderOpen, Layers, Plus, RefreshCw, Search, Sparkles, Terminal, Trash2, Wand2 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, auth } from '@/lib/api';
 import { useApp } from '@/lib/store';
@@ -13,9 +13,10 @@ import { ToolPicker } from '@/components/ToolPicker';
 const COLORS = ['#b79cff', '#7cc7ff', '#5fd4a0', '#ffc66d', '#ff8a7a', '#f472b6', '#a1a1aa'];
 const slug = (s: string) => s.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
 
-/** Send a SKILL.md (or a .zip of a skill folder) as the raw body. */
-async function uploadSkill(file: File): Promise<{ skill: Skill; updated: boolean }> {
-  const res = await fetch(`/api/skills/upload?name=${encodeURIComponent(file.name)}`, {
+async function uploadSkill(file: File, category?: string): Promise<{ skill?: Skill; imported?: Skill[]; updated?: boolean }> {
+  const params = new URLSearchParams({ name: file.name });
+  if (category) params.set('category', category);
+  const res = await fetch(`/api/skills/upload?${params}`, {
     method: 'POST',
     headers: { 'content-type': 'application/octet-stream', ...(auth.token ? { authorization: `Bearer ${auth.token}` } : {}) },
     body: file,
@@ -25,31 +26,108 @@ async function uploadSkill(file: File): Promise<{ skill: Skill; updated: boolean
   return data;
 }
 
+function SkillCard({ s, onClick, i }: { s: Skill; onClick: () => void; i: number }) {
+  return (
+    <motion.button
+      key={s.id}
+      initial={{ opacity: 0, y: 8 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ delay: i * 0.03 }}
+      onClick={onClick}
+      className="group relative text-left rounded-2xl border border-white/[0.06] bg-ink-850 hover:bg-ink-800 hover:border-white/[0.12] p-4 transition overflow-hidden flex flex-col"
+    >
+      <div className="pointer-events-none absolute -right-8 -top-8 size-24 rounded-full blur-2xl opacity-20 group-hover:opacity-35 transition" style={{ background: s.color }} />
+      <div className="flex items-center gap-2.5">
+        <span className="size-8 rounded-lg grid place-items-center" style={{ background: s.color + '1f' }}>
+          <Sparkles className="size-4" style={{ color: s.color }} />
+        </span>
+        <div className="min-w-0">
+          <div className="text-[13.5px] font-medium text-ink-50 truncate">{s.title}</div>
+          <div className="font-mono text-[11.5px] truncate" style={{ color: s.color }}>
+            /{s.name}
+          </div>
+        </div>
+      </div>
+      <div className="text-[12px] text-ink-300 mt-3 leading-snug line-clamp-2 min-h-[34px]">{s.description || s.instructions}</div>
+      <div className="mt-3 flex items-center gap-1.5 flex-wrap">
+        {s.tools.map((t) => {
+          const TI = toolIcon(t);
+          return (
+            <span key={t} className="inline-flex items-center gap-1 rounded-md bg-white/[0.04] px-1.5 py-0.5 text-[10.5px] font-mono text-ink-300">
+              <TI className="size-3" /> {toolChipLabel(t)}
+            </span>
+          );
+        })}
+        {s.scripts && s.scripts.length > 0 && (
+          <span title={s.dir || ''} className="inline-flex items-center gap-1 rounded-md bg-warn/[0.08] px-1.5 py-0.5 text-[10.5px] text-warn/90">
+            <Terminal className="size-3" /> {s.scripts.length} scripts
+          </span>
+        )}
+        <span className="ml-auto text-[10.5px] text-ink-400">{s.uses ? `used ${s.uses}\u00d7` : 'not used yet'}</span>
+      </div>
+    </motion.button>
+  );
+}
+
 export function SkillsPage() {
   const { skills, refreshSkills } = useApp();
   const [editing, setEditing] = useState<Skill | 'new' | null>(null);
   const [q, setQ] = useState('');
-  useEffect(() => {
-    refreshSkills();
-  }, []);
-  const shown = skills.filter((s) => !q || `${s.name} ${s.title} ${s.description}`.toLowerCase().includes(q.toLowerCase()));
+  const [activeCategory, setActiveCategory] = useState<string | null>(null);
+  useEffect(() => { refreshSkills(); }, []);
+
+  const categories = useMemo(() => {
+    const cats = new Map<string, Skill[]>();
+    for (const s of skills) {
+      const cat = s.category || '';
+      if (!cats.has(cat)) cats.set(cat, []);
+      cats.get(cat)!.push(s);
+    }
+    const sorted = [...cats.entries()].sort((a, b) => {
+      if (!a[0]) return 1;
+      if (!b[0]) return -1;
+      return a[0].localeCompare(b[0]);
+    });
+    return sorted;
+  }, [skills]);
+
+  const shown = useMemo(() => {
+    let list = skills;
+    if (activeCategory !== null) {
+      list = list.filter((s) => (s.category || '') === activeCategory);
+    }
+    if (q) {
+      const lq = q.toLowerCase();
+      list = list.filter((s) => `${s.name} ${s.title} ${s.description} ${s.category || ''}`.toLowerCase().includes(lq));
+    }
+    return list;
+  }, [skills, q, activeCategory]);
+
   const fileInput = useRef<HTMLInputElement>(null);
   const [folderOpen, setFolderOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
+
   const upload = async (files: FileList | File[] | null) => {
+    let total = 0;
     for (const f of Array.from(files || [])) {
       if (!/\.(md|markdown|txt|zip)$/i.test(f.name)) {
-        toast(`${f.name}: use a SKILL.md (or .md) file, or a .zip of the skill folder`, 'error');
+        toast(`${f.name}: use .md, .txt or .zip files`, 'error');
         continue;
       }
       try {
         const r = await uploadSkill(f);
-        toast(`${r.updated ? 'Updated' : 'Added'} /${r.skill.name}${r.skill.scripts?.length ? ` · ${r.skill.scripts.length} scripts` : ''}`, 'ok');
+        if (r.imported && r.imported.length > 1) {
+          total += r.imported.length;
+          toast(`Imported ${r.imported.length} skills from ${f.name}`, 'ok');
+        } else if (r.skill) {
+          total++;
+          toast(`${r.updated ? 'Updated' : 'Added'} /${r.skill.name}`, 'ok');
+        }
       } catch (e: any) {
         toast(`${f.name}: ${e.message}`, 'error');
       }
     }
-    await refreshSkills();
+    if (total) await refreshSkills();
   };
 
   const starters = async () => {
@@ -58,26 +136,21 @@ export function SkillsPage() {
     toast(r.added ? `Added ${r.added} starter skills` : 'Starter skills are already in your library', 'ok');
   };
 
+  const hasCategories = categories.some(([cat]) => cat);
+
   return (
     <div
       className={clsx('h-full overflow-auto', dragging && 'ring-2 ring-inset ring-lav-400/50 bg-lav-400/[0.03]')}
       onDragOver={(e) => {
-        if (e.dataTransfer.types.includes('Files')) {
-          e.preventDefault();
-          setDragging(true);
-        }
+        if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); setDragging(true); }
       }}
       onDragLeave={(e) => e.currentTarget === e.target && setDragging(false)}
-      onDrop={(e) => {
-        e.preventDefault();
-        setDragging(false);
-        upload(e.dataTransfer.files);
-      }}
+      onDrop={(e) => { e.preventDefault(); setDragging(false); upload(e.dataTransfer.files); }}
     >
       <div className="max-w-[1080px] mx-auto px-8 py-9">
         <PageHeader
           title="Skills"
-          sub="Reusable instructions you can drop into any agent. Type / in the chat to invoke one, or attach skills to agents in the workflow editor. Upload a SKILL.md (or drop it here) to import a Claude skill."
+          sub="Reusable instructions for any agent. Upload .md files, .zip archives (with multiple skills inside), or import a folder. Drag & drop to import."
           actions={
             <>
               <input ref={fileInput} type="file" accept=".md,.markdown,.txt,.zip" multiple hidden onChange={(e) => (upload(e.target.files), (e.target.value = ''))} />
@@ -85,7 +158,7 @@ export function SkillsPage() {
                 From folder
               </Button>
               <Button icon={<FileUp className="size-4" />} onClick={() => fileInput.current?.click()}>
-                Upload SKILL.md
+                Upload
               </Button>
               <Button variant="primary" icon={<Plus className="size-4" />} onClick={() => setEditing('new')}>
                 New skill
@@ -93,10 +166,44 @@ export function SkillsPage() {
             </>
           }
         />
+
         {skills.length > 0 && (
-          <div className="flex items-center gap-2 field !py-0 mb-5 max-w-[360px]">
-            <Search className="size-3.5 text-ink-400" />
-            <input className="bg-transparent outline-none flex-1 py-2" placeholder="Search skills" value={q} onChange={(e) => setQ(e.target.value)} />
+          <div className="flex items-center gap-3 mb-5">
+            <div className="flex items-center gap-2 field !py-0 max-w-[320px] flex-1">
+              <Search className="size-3.5 text-ink-400" />
+              <input className="bg-transparent outline-none flex-1 py-2" placeholder="Search skills" value={q} onChange={(e) => setQ(e.target.value)} />
+            </div>
+
+            {hasCategories && (
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <button
+                  onClick={() => setActiveCategory(null)}
+                  className={clsx(
+                    'h-7 px-3 rounded-lg text-[12px] font-medium transition',
+                    activeCategory === null ? 'bg-lav-500 text-white' : 'bg-white/[0.04] text-ink-300 hover:text-ink-100 hover:bg-white/[0.08]'
+                  )}
+                >
+                  All ({skills.length})
+                </button>
+                {categories.map(([cat, items]) => (
+                  <button
+                    key={cat}
+                    onClick={() => setActiveCategory(cat)}
+                    className={clsx(
+                      'h-7 px-3 rounded-lg text-[12px] font-medium transition inline-flex items-center gap-1.5',
+                      activeCategory === cat ? 'bg-lav-500 text-white' : 'bg-white/[0.04] text-ink-300 hover:text-ink-100 hover:bg-white/[0.08]'
+                    )}
+                  >
+                    {cat ? (
+                      <><Layers className="size-3" /> {cat}</>
+                    ) : (
+                      'Uncategorized'
+                    )}
+                    <span className="text-[10px] opacity-60">({items.length})</span>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
@@ -109,56 +216,65 @@ export function SkillsPage() {
             <div className="text-[13px] text-ink-300 mt-1.5 max-w-[460px] mx-auto">
               A skill is a named set of instructions — a brand voice, an audit checklist, a report format — that any agent can apply. Write it once, reuse it everywhere with <span className="font-mono text-lav-300">/name</span>.
             </div>
-            <div className="mt-5 flex justify-center gap-2">
-              <Button onClick={starters} icon={<Wand2 className="size-3.5" />}>
-                Add 5 starter skills
-              </Button>
-              <Button variant="primary" onClick={() => setEditing('new')} icon={<Plus className="size-3.5" />}>
-                Create a skill
-              </Button>
+            <div className="mt-5 flex justify-center gap-3">
+              <Button onClick={starters} icon={<Wand2 className="size-3.5" />}>Add starter skills</Button>
+              <Button icon={<Archive className="size-3.5" />} onClick={() => fileInput.current?.click()}>Upload .zip / .md</Button>
+              <Button variant="primary" onClick={() => setEditing('new')} icon={<Plus className="size-3.5" />}>Create a skill</Button>
             </div>
+          </div>
+        ) : activeCategory !== null || q ? (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+            {shown.map((s, i) => (
+              <SkillCard key={s.id} s={s} onClick={() => setEditing(s)} i={i} />
+            ))}
+            {!shown.length && (
+              <div className="col-span-full text-center py-10 text-ink-400 text-[13px]">
+                No skills match {q ? `"${q}"` : 'this category'}.
+              </div>
+            )}
+          </div>
+        ) : hasCategories ? (
+          <div className="space-y-6">
+            {categories.map(([cat, items]) => (
+              <div key={cat}>
+                <button
+                  onClick={() => setActiveCategory(cat)}
+                  className="flex items-center gap-2 mb-3 group cursor-pointer"
+                >
+                  <Layers className="size-4 text-lav-400" />
+                  <span className="text-[14px] font-semibold text-ink-100 group-hover:text-ink-50 transition">
+                    {cat || 'Uncategorized'}
+                  </span>
+                  <span className="text-[11px] text-ink-400 bg-white/[0.04] px-1.5 py-0.5 rounded">{items.length}</span>
+                  <ChevronRight className="size-3.5 text-ink-500 group-hover:text-ink-300 transition" />
+                </button>
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                  {items.slice(0, 6).map((s, i) => (
+                    <SkillCard key={s.id} s={s} onClick={() => setEditing(s)} i={i} />
+                  ))}
+                  {items.length > 6 && (
+                    <button
+                      onClick={() => setActiveCategory(cat)}
+                      className="rounded-2xl border border-dashed border-white/[0.08] hover:border-lav-400/40 hover:bg-lav-400/[0.03] p-4 text-[13px] text-ink-300 hover:text-ink-50 grid place-items-center min-h-[150px] transition"
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        +{items.length - 6} more <ChevronRight className="size-4" />
+                      </span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+            <button onClick={() => setEditing('new')} className="rounded-2xl border border-dashed border-white/[0.08] hover:border-lav-400/40 hover:bg-lav-400/[0.03] p-4 text-[13px] text-ink-300 hover:text-ink-50 grid place-items-center min-h-[80px] transition w-full">
+              <span className="inline-flex items-center gap-2">
+                <Plus className="size-4" /> New skill
+              </span>
+            </button>
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
             {shown.map((s, i) => (
-              <motion.button
-                key={s.id}
-                initial={{ opacity: 0, y: 8 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{ delay: i * 0.03 }}
-                onClick={() => setEditing(s)}
-                className="group relative text-left rounded-2xl border border-white/[0.06] bg-ink-850 hover:bg-ink-800 hover:border-white/[0.12] p-4 transition overflow-hidden flex flex-col"
-              >
-                <div className="pointer-events-none absolute -right-8 -top-8 size-24 rounded-full blur-2xl opacity-20 group-hover:opacity-35 transition" style={{ background: s.color }} />
-                <div className="flex items-center gap-2.5">
-                  <span className="size-8 rounded-lg grid place-items-center" style={{ background: s.color + '1f' }}>
-                    <Sparkles className="size-4" style={{ color: s.color }} />
-                  </span>
-                  <div className="min-w-0">
-                    <div className="text-[13.5px] font-medium text-ink-50 truncate">{s.title}</div>
-                    <div className="font-mono text-[11.5px] truncate" style={{ color: s.color }}>
-                      /{s.name}
-                    </div>
-                  </div>
-                </div>
-                <div className="text-[12px] text-ink-300 mt-3 leading-snug line-clamp-2 min-h-[34px]">{s.description || s.instructions}</div>
-                <div className="mt-3 flex items-center gap-1.5 flex-wrap">
-                  {s.tools.map((t) => {
-                    const TI = toolIcon(t);
-                    return (
-                      <span key={t} className="inline-flex items-center gap-1 rounded-md bg-white/[0.04] px-1.5 py-0.5 text-[10.5px] font-mono text-ink-300">
-                        <TI className="size-3" /> {toolChipLabel(t)}
-                      </span>
-                    );
-                  })}
-                  {s.scripts && s.scripts.length > 0 && (
-                    <span title={s.dir || ''} className="inline-flex items-center gap-1 rounded-md bg-warn/[0.08] px-1.5 py-0.5 text-[10.5px] text-warn/90">
-                      <Terminal className="size-3" /> {s.scripts.length} scripts
-                    </span>
-                  )}
-                  <span className="ml-auto text-[10.5px] text-ink-400">{s.uses ? `used ${s.uses}×` : 'not used yet'}</span>
-                </div>
-              </motion.button>
+              <SkillCard key={s.id} s={s} onClick={() => setEditing(s)} i={i} />
             ))}
             <button onClick={() => setEditing('new')} className="rounded-2xl border border-dashed border-white/[0.08] hover:border-lav-400/40 hover:bg-lav-400/[0.03] p-4 text-[13px] text-ink-300 hover:text-ink-50 grid place-items-center min-h-[150px] transition">
               <span className="inline-flex items-center gap-2">
@@ -168,13 +284,13 @@ export function SkillsPage() {
           </div>
         )}
       </div>
-      <SkillEditor value={editing} onClose={() => setEditing(null)} onSaved={refreshSkills} />
+      <SkillEditor value={editing} onClose={() => setEditing(null)} onSaved={refreshSkills} categories={categories.map(([c]) => c).filter(Boolean)} />
       <FolderImport open={folderOpen} onClose={() => setFolderOpen(false)} onDone={refreshSkills} />
     </div>
   );
 }
 
-function SkillEditor({ value, onClose, onSaved }: { value: Skill | 'new' | null; onClose: () => void; onSaved: () => Promise<void> }) {
+function SkillEditor({ value, onClose, onSaved, categories }: { value: Skill | 'new' | null; onClose: () => void; onSaved: () => Promise<void>; categories: string[] }) {
   const isNew = value === 'new';
   const cur = value && value !== 'new' ? value : null;
   const [title, setTitle] = useState('');
@@ -185,6 +301,7 @@ function SkillEditor({ value, onClose, onSaved }: { value: Skill | 'new' | null;
   const [picked, setPicked] = useState<string[]>([]);
   const [color, setColor] = useState(COLORS[0]);
   const [dir, setDir] = useState('');
+  const [category, setCategory] = useState('');
   const [overrides, setOverrides] = useState('');
   const [reps, setReps] = useState<{ from: string; to: string }[]>([]);
   const [busy, setBusy] = useState(false);
@@ -201,6 +318,7 @@ function SkillEditor({ value, onClose, onSaved }: { value: Skill | 'new' | null;
     setPicked(cur?.tools || []);
     setColor(cur?.color || COLORS[Math.floor(Math.random() * COLORS.length)]);
     setDir(cur?.dir || '');
+    setCategory(cur?.category || '');
     setOverrides(cur?.overrides || '');
     setReps(cur?.replacements || []);
     setConfirmDel(false);
@@ -210,7 +328,7 @@ function SkillEditor({ value, onClose, onSaved }: { value: Skill | 'new' | null;
   const save = async () => {
     setBusy(true);
     try {
-      const body = { name: finalName, title, description, instructions, tools: picked, color, dir: dir.trim() || null, overrides, replacements: reps.filter((r) => r.from.trim()) };
+      const body = { name: finalName, title, description, instructions, tools: picked, color, dir: dir.trim() || null, overrides, replacements: reps.filter((r) => r.from.trim()), category };
       if (isNew) await api.post('/skills', body);
       else await api.put(`/skills/${cur!.id}`, body);
       await onSaved();
@@ -246,9 +364,7 @@ function SkillEditor({ value, onClose, onSaved }: { value: Skill | 'new' | null;
                 Delete
               </Button>
             ))}
-          <Button variant="ghost" onClick={onClose}>
-            Cancel
-          </Button>
+          <Button variant="ghost" onClick={onClose}>Cancel</Button>
           <Button variant="primary" onClick={save} loading={busy} disabled={!title.trim() || !finalName}>
             {isNew ? 'Create skill' : 'Save'}
           </Button>
@@ -268,21 +384,35 @@ function SkillEditor({ value, onClose, onSaved }: { value: Skill | 'new' | null;
               <input
                 className="bg-transparent outline-none flex-1 min-w-0"
                 value={nameTouched ? name : finalName}
-                onChange={(e) => {
-                  setNameTouched(true);
-                  setName(e.target.value);
-                }}
+                onChange={(e) => { setNameTouched(true); setName(e.target.value); }}
                 placeholder="brand-voice"
               />
             </div>
           </div>
         </div>
-        <div>
-          <label className="label">Description <span className="normal-case tracking-normal text-ink-400">(shown in the / menu and to the planner)</span></label>
-          <input className="field mt-1.5" value={description} onChange={(e) => setDescription(e.target.value)} placeholder="One line: what this skill makes an agent do" />
+        <div className="grid grid-cols-[1fr_200px] gap-3">
+          <div>
+            <label className="label">Description <span className="normal-case tracking-normal text-ink-400">(shown in the / menu)</span></label>
+            <input className="field mt-1.5" value={description} onChange={(e) => setDescription(e.target.value)} placeholder="One line: what this skill makes an agent do" />
+          </div>
+          <div>
+            <label className="label">Category</label>
+            <input
+              className="field mt-1.5"
+              value={category}
+              onChange={(e) => setCategory(e.target.value)}
+              placeholder="e.g. Content, Security"
+              list="skill-categories"
+            />
+            {categories.length > 0 && (
+              <datalist id="skill-categories">
+                {categories.map((c) => <option key={c} value={c} />)}
+              </datalist>
+            )}
+          </div>
         </div>
         <div>
-          <label className="label">Instructions <span className="normal-case tracking-normal text-ink-400">(added to the system prompt of every agent using this skill — Markdown)</span></label>
+          <label className="label">Instructions <span className="normal-case tracking-normal text-ink-400">(added to the system prompt — Markdown)</span></label>
           <textarea
             className="field mt-1.5 font-mono !text-[12.5px] leading-relaxed"
             rows={10}
@@ -300,7 +430,7 @@ function SkillEditor({ value, onClose, onSaved }: { value: Skill | 'new' | null;
         <div className="rounded-xl border border-lav-400/15 bg-lav-400/[0.03] p-3 space-y-3">
           <div>
             <label className="label">Adapt this skill</label>
-            <div className="text-[11.5px] text-ink-400 mt-1">Your changes win over the skill’s text and survive reloading the SKILL.md. Agents also follow what you ask in the chat when it differs from the skill.</div>
+            <div className="text-[11.5px] text-ink-400 mt-1">Your changes win over the skill's text and survive reloading the SKILL.md.</div>
           </div>
           <div>
             <div className="text-[11.5px] text-ink-300 mb-1.5">Replace text (e.g. the channel name)</div>
@@ -308,7 +438,7 @@ function SkillEditor({ value, onClose, onSaved }: { value: Skill | 'new' | null;
               {reps.map((r, i) => (
                 <div key={i} className="grid grid-cols-[1fr_auto_1fr_auto] gap-1.5 items-center">
                   <input className="field !text-[12px]" value={r.from} placeholder="Papo de Cyber" onChange={(e) => setReps(reps.map((x, j) => (j === i ? { ...x, from: e.target.value } : x)))} />
-                  <span className="text-ink-500 text-[12px]">→</span>
+                  <span className="text-ink-500 text-[12px]">{'\u2192'}</span>
                   <input className="field !text-[12px]" value={r.to} placeholder="Novo nome do canal" onChange={(e) => setReps(reps.map((x, j) => (j === i ? { ...x, to: e.target.value } : x)))} />
                   <button onClick={() => setReps(reps.filter((_, j) => j !== i))} className="size-7 grid place-items-center rounded text-ink-400 hover:text-bad">
                     <Trash2 className="size-3.5" />
@@ -322,7 +452,7 @@ function SkillEditor({ value, onClose, onSaved }: { value: Skill | 'new' | null;
           </div>
           <div>
             <div className="text-[11.5px] text-ink-300 mb-1.5">Adjustments (take precedence over the skill)</div>
-            <textarea className="field !text-[12px]" rows={3} value={overrides} onChange={(e) => setOverrides(e.target.value)} placeholder={'- Episódios de 20 min, não 30\n- Pular o QA de pronúncia\n- Voz com speed 1.05'} />
+            <textarea className="field !text-[12px]" rows={3} value={overrides} onChange={(e) => setOverrides(e.target.value)} placeholder={'- Change duration to 20 min\n- Skip QA step'} />
           </div>
         </div>
         <div>
@@ -365,14 +495,14 @@ function SkillEditor({ value, onClose, onSaved }: { value: Skill | 'new' | null;
   );
 }
 
-/** Import skills from a folder on the Synapse machine: one skill (SKILL.md inside) or a folder of skills. */
 function FolderImport({ open, onClose, onDone }: { open: boolean; onClose: () => void; onDone: () => Promise<void> }) {
   const [p, setP] = useState('');
+  const [cat, setCat] = useState('');
   const [busy, setBusy] = useState(false);
   const go = async () => {
     setBusy(true);
     try {
-      const r = await api.post<{ imported: Skill[] }>('/skills/import-folder', { path: p.trim() });
+      const r = await api.post<{ imported: Skill[] }>('/skills/import-folder', { path: p.trim(), category: cat.trim() });
       await onDone();
       toast(`Imported ${r.imported.map((k) => `/${k.name}`).join(', ')}`, 'ok');
       onClose();
@@ -397,9 +527,13 @@ function FolderImport({ open, onClose, onDone }: { open: boolean; onClose: () =>
     >
       <div className="space-y-3">
         <div className="text-[12.5px] text-ink-300">
-          A skill folder (with a <span className="font-mono">SKILL.md</span>) or a folder of skills, on the machine Synapse runs on. The skill stays linked to it: its <span className="font-mono">scripts/</span> become runnable through the media pipeline, and you can reload the SKILL.md after editing it.
+          A skill folder (with a <span className="font-mono">SKILL.md</span>) or a folder of skills (each subfolder with its own SKILL.md). Skills stay linked to their folders.
         </div>
         <input className="field font-mono" autoFocus value={p} onChange={(e) => setP(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && p.trim() && go()} placeholder="/Users/you/.claude/skills/canal-dark-cyber" />
+        <div>
+          <label className="label">Category (optional)</label>
+          <input className="field mt-1.5" value={cat} onChange={(e) => setCat(e.target.value)} placeholder="e.g. Content, Security — defaults to folder name" />
+        </div>
         <div className="text-[11.5px] text-ink-500">Only the instance owner can link folders on this machine.</div>
       </div>
     </Modal>

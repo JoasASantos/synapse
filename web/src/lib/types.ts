@@ -252,6 +252,7 @@ export interface Skill {
   scripts?: string[];
   overrides?: string;
   replacements?: { from: string; to: string }[];
+  category?: string;
 }
 
 export interface Upload {

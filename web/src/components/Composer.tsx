@@ -1,6 +1,6 @@
 import clsx from 'clsx';
 import { AnimatePresence, motion } from 'motion/react';
-import { ArrowUp, File, FileArchive, FileAudio, FileImage, FileSpreadsheet, FileText, Loader2, Mic, MicOff, Paperclip, Presentation, Sparkles, X, AlertTriangle, Upload as UploadIcon, AtSign, MessageSquare } from 'lucide-react';
+import { ArrowUp, File, FileArchive, FileAudio, FileImage, FileSpreadsheet, FileText, Loader2, Mic, MicOff, Paperclip, Presentation, Radar, Sparkles, X, AlertTriangle, Upload as UploadIcon, AtSign, MessageSquare } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { auth } from '@/lib/api';
@@ -102,11 +102,16 @@ export function Composer({
   }, [mention, mentions]);
   const refsUsed = picked.filter((r) => value.includes(`@${r.title}`));
 
+  const builtinCommands: Skill[] = useMemo(() => [{
+    id: '__btw', name: 'btw', title: 'Quick status', description: 'Check how things are — runs, server health, extension',
+    instructions: '', tools: [], color: '#7cc7ff', uses: 0, createdAt: 0, updatedAt: 0,
+  }], []);
   const matches = useMemo(() => {
     if (!slash) return [];
     const q = slash.q.toLowerCase();
-    return skills.filter((s) => s.name.includes(q) || s.title.toLowerCase().includes(q)).slice(0, 8);
-  }, [slash, skills]);
+    const all = [...builtinCommands, ...skills];
+    return all.filter((s) => s.name.includes(q) || s.title.toLowerCase().includes(q)).slice(0, 8);
+  }, [slash, skills, builtinCommands]);
   const used = useMemo(() => {
     const names = new Set([...value.matchAll(/(?:^|\s)\/([a-z0-9][a-z0-9-]*)/g)].map((m) => m[1]));
     return skills.filter((s) => names.has(s.name));
@@ -247,7 +252,7 @@ export function Composer({
                   className={clsx('w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-left', i === hi ? 'bg-white/[0.07]' : '')}
                 >
                   <span className="size-6 rounded-md grid place-items-center shrink-0" style={{ background: s.color + '22' }}>
-                    <Sparkles className="size-3" style={{ color: s.color }} />
+                    {s.id.startsWith('__') ? <Radar className="size-3" style={{ color: s.color }} /> : <Sparkles className="size-3" style={{ color: s.color }} />}
                   </span>
                   <span className="font-mono text-[12.5px] whitespace-nowrap shrink-0" style={{ color: s.color }}>
                     /{s.name}

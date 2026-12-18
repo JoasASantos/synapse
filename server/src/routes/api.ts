@@ -1217,3 +1217,46 @@ import { browserConnected } from '../browser-bridge.ts';
 api.get('/browser/status', (_req, res) => {
   res.json({ connected: browserConnected() });
 });
+
+api.get('/browser/extension.zip', async (_req, res) => {
+  const { default: JSZip } = await import('jszip');
+  const extDir = require('node:path').resolve(import.meta.dirname, '../../../extension');
+  const extFs = require('node:fs');
+  if (!extFs.existsSync(extDir)) return res.status(404).json({ error: 'Extension folder not found' });
+  const zip = new JSZip();
+  const walk = (dir: string, prefix: string) => {
+    for (const f of extFs.readdirSync(dir)) {
+      const full = require('node:path').join(dir, f);
+      const rel = prefix ? `${prefix}/${f}` : f;
+      if (extFs.statSync(full).isDirectory()) walk(full, rel);
+      else zip.file(rel, extFs.readFileSync(full));
+    }
+  };
+  walk(extDir, '');
+  const buf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  res.setHeader('Content-Type', 'application/zip');
+  res.setHeader('Content-Disposition', 'attachment; filename="synapse-browser-extension.zip"');
+  res.send(buf);
+});
+
+// ---------------------------------------------------------------- /btw — quick system status
+api.get('/btw', (req, res) => {
+  const uid = userIdOf(req);
+  const runs = all('SELECT id, workflow_name, status, started_at FROM runs WHERE user_id=? ORDER BY started_at DESC LIMIT 10', uid);
+  const active = runs.filter((r: any) => r.status === 'running' || r.status === 'waiting');
+  const completed = runs.filter((r: any) => r.status === 'completed');
+  const failed = runs.filter((r: any) => r.status === 'failed');
+  const skills = all('SELECT COUNT(*) as count FROM skills WHERE user_id=?', uid)[0]?.count ?? 0;
+  const sessions = all('SELECT COUNT(*) as count FROM sessions WHERE user_id=?', uid)[0]?.count ?? 0;
+  const extensionConnected = browserConnected();
+  const uptime = process.uptime();
+  const h = Math.floor(uptime / 3600);
+  const m = Math.floor((uptime % 3600) / 60);
+  res.json({
+    server: { uptime: h ? `${h}h ${m}m` : `${m}m`, version: CURRENT_VERSION, memory: `${Math.round(process.memoryUsage.rss() / 1024 / 1024)} MB` },
+    runs: { active: active.map((r: any) => ({ id: r.id, name: r.workflow_name, status: r.status })), recentCompleted: completed.length, recentFailed: failed.length, total: runs.length },
+    skills,
+    sessions,
+    extension: extensionConnected,
+  });
+});
