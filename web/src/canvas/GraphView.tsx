@@ -111,6 +111,7 @@ function Inner({ graph, run, revealKey, onApprove, onOpenNode, onPreview, focusR
   }, [runningIds]);
 
   const [selected, setSelected] = useState<string | null>(null);
+  const [focusWorkerId, setFocusWorkerId] = useState<string | undefined>();
   const selectedNode = graph?.nodes.find((n) => n.id === selected) || null;
 
   const ctx = useMemo(() => ({ run, editable, onApprove, onOpenNode, onUpdate, onRun }), [run, editable, onApprove, onOpenNode, onUpdate, onRun]);
@@ -128,16 +129,18 @@ function Inner({ graph, run, revealKey, onApprove, onOpenNode, onPreview, focusR
         maxZoom={1.6}
         fitView
         onNodeClick={(e, n) => {
-          // Buttons inside a node (Approve, Run…) keep their own behaviour.
           if ((e.target as HTMLElement).closest('button,select,a')) return;
-          setSelected((cur) => (cur === n.id ? null : n.id));
+          const workerEl = (e.target as HTMLElement).closest('[data-worker-id]') as HTMLElement | null;
+          const wid = workerEl?.dataset.workerId;
+          setFocusWorkerId(wid || undefined);
+          setSelected((cur) => (cur === n.id && !wid ? null : n.id));
         }}
         onPaneClick={() => setSelected(null)}
       >
         <Background variant={BackgroundVariant.Dots} gap={20} size={1.2} color="rgba(255,255,255,.08)" />
         <Controls showInteractive={false} position="bottom-left" />
       </ReactFlow>
-      <NodeDetails node={selectedNode} run={run} runId={runId} onClose={() => setSelected(null)} onPreview={onPreview} />
+      <NodeDetails node={selectedNode} run={run} runId={runId} onClose={() => setSelected(null)} onPreview={onPreview} focusWorkerId={focusWorkerId} />
     </CanvasContext.Provider>
   );
 }

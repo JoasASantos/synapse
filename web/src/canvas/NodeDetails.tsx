@@ -10,7 +10,7 @@ import { announceRunRestarted } from '@/lib/useRunStream';
 import { NODE_META, TOOL_ICONS } from './meta';
 
 /** Side panel with everything a node did in a run: its instructions, full answer, workers, tool calls and tokens. */
-export function NodeDetails({ node, run, runId, onClose, onPreview }: { node: GraphNode | null; run: RunState | null; runId?: string | null; onClose: () => void; onPreview?: () => void }) {
+export function NodeDetails({ node, run, runId, onClose, onPreview, focusWorkerId }: { node: GraphNode | null; run: RunState | null; runId?: string | null; onClose: () => void; onPreview?: () => void; focusWorkerId?: string }) {
   return (
     <AnimatePresence>
       {node && (
@@ -29,14 +29,14 @@ export function NodeDetails({ node, run, runId, onClose, onPreview }: { node: Gr
           {node.type !== 'trigger' && runId && run && ['completed', 'failed', 'cancelled'].includes(run.status) && ['done', 'error', 'skipped'].includes(run.nodes[node.id]?.status || '') && (
             <RedoStep key={`redo-${node.id}`} node={node} runId={runId} />
           )}
-          <Body node={node} st={run?.nodes[node.id]} onClose={onClose} onPreview={onPreview} />
+          <Body node={node} st={run?.nodes[node.id]} onClose={onClose} onPreview={onPreview} focusWorkerId={focusWorkerId} />
         </motion.aside>
       )}
     </AnimatePresence>
   );
 }
 
-function Body({ node, st, onClose, onPreview }: { node: GraphNode; st?: NodeRunState; onClose: () => void; onPreview?: () => void }) {
+function Body({ node, st, onClose, onPreview, focusWorkerId }: { node: GraphNode; st?: NodeRunState; onClose: () => void; onPreview?: () => void; focusWorkerId?: string }) {
   const meta = NODE_META[node.type as keyof typeof NODE_META];
   const d = node.data || {};
   const Icon = meta.icon;
@@ -128,6 +128,7 @@ function Body({ node, st, onClose, onPreview }: { node: GraphNode; st?: NodeRunS
                   key={w.id}
                   title={w.name}
                   status={st?.workers[w.id]?.status}
+                  defaultOpen={w.id === focusWorkerId || st?.workers[w.id]?.status === 'error'}
                   meta={st?.workers[w.id] ? `${st.workers[w.id].model || ''} ↑${fmtTokens(st.workers[w.id].usage.input)} ↓${fmtTokens(st.workers[w.id].usage.output)}` : 'not run'}
                 >
                   <div className="text-[11.5px] text-ink-400 mb-2 whitespace-pre-wrap">{w.instruction}</div>
@@ -182,8 +183,8 @@ function Chip({ children }: { children: React.ReactNode }) {
   return <span className="inline-flex items-center gap-1 rounded-md bg-white/[0.05] border border-white/[0.05] px-1.5 py-0.5 text-[10.5px] font-mono text-ink-300">{children}</span>;
 }
 
-function Collapsible({ title, icon, status, meta, children }: { title: string; icon?: React.ReactNode; status?: string; meta?: string; children: React.ReactNode }) {
-  const [open, setOpen] = useState(false);
+function Collapsible({ title, icon, status, meta, defaultOpen, children }: { title: string; icon?: React.ReactNode; status?: string; meta?: string; defaultOpen?: boolean; children: React.ReactNode }) {
+  const [open, setOpen] = useState(defaultOpen ?? false);
   return (
     <div className="rounded-xl border border-white/[0.06] bg-ink-800/50 overflow-hidden">
       <button onClick={() => setOpen(!open)} className="w-full flex items-center gap-2 px-3 py-2 text-left hover:bg-white/[0.02]">

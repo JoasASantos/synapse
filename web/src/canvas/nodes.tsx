@@ -235,9 +235,10 @@ export const AgentNode = memo(function AgentNode({ id, data, selected }: NodePro
             const ws = st?.workers[w.id] ?? (st?.workers ? Object.values(st.workers).find((x) => x.name === w.name) : undefined);
             const wml = modelLabel(providers, w.providerId || d.providerId, w.model || d.model);
             return (
-              <div key={w.id} className="flex items-center gap-2 rounded-lg bg-ink-750 border border-white/[0.04] px-2.5 py-1.5 text-[11.5px]">
+              <div key={w.id} data-worker-id={w.id} className={clsx('flex items-center gap-2 rounded-lg bg-ink-750 border px-2.5 py-1.5 text-[11.5px] cursor-pointer hover:bg-ink-700', ws?.status === 'error' ? 'border-bad/30' : 'border-white/[0.04]')}>
                 <WorkerDot status={ws?.status} />
                 <span className="text-ink-100 truncate">{w.name}</span>
+                {ws?.status === 'error' && ws.error && <span className="text-bad text-[10px] truncate max-w-[120px]">{ws.error.split(':')[0]}</span>}
                 <span className="ml-auto text-ink-400 truncate max-w-[110px] font-mono text-[10px]">{ws?.model || (w.providerId ? wml.text : 'inherits')}</span>
               </div>
             );
