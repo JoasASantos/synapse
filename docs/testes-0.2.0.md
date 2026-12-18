@@ -60,6 +60,7 @@ test('soma dois números', () => assert.equal(soma(2, 3), 5))
 - [ ] **16 · Versão completa**. Selecione uma alteração antiga, use **Compare with current** e confira os diffs. **Restore version** restaura o estado logo após a alteração escolhida e cria um novo registro reversível.
 - [ ] **17 · Edição concorrente**. Abra a comparação em uma aba. Salve uma edição em outra. A prévia antiga deve ser rejeitada ao confirmar. Saia da comparação e abra novamente.
 - [ ] **18 · Planejamento full-stack**. Em Plan, peça uma aplicação com API e frontend. Revise responsabilidades e contrato de rotas. A composição da equipe depende do modelo e da tarefa.
+- [ ] **19 · Resume dentro de uma etapa**. Em um projeto de teste, peça ao agente para executar um script local que acrescente uma linha a um arquivo descartável via `run_media_pipeline`. Interrompa depois do resultado e antes de concluir a etapa. Troque de modelo, use **Resume** e confira que a primeira etapa concluída foi mantida. Se o agente pedir o mesmo script com os mesmos argumentos, confira o contador de repetições evitadas e a linha única no arquivo. Use **Redo from a step** para executar o script novamente.
 
 ## Voltar ao código anterior
 

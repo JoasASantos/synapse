@@ -14,6 +14,7 @@ export interface TokenUsage {
 }
 
 export interface ToolTrace {
+  uncertain?: boolean;
   id: string;
   name: string;
   args: Record<string, any>;
@@ -34,6 +35,9 @@ export interface WorkerState {
 }
 
 export interface NodeRunState {
+  kept?: boolean;
+  resumeText?: string;
+  resumed?: { completed: number; reused: number };
   status: NodeStatus;
   text: string;
   output?: string;
@@ -70,9 +74,11 @@ export type RunEvent =
   | { type: 'run:start'; runId: string; input: string; ts: number; nodeIds: string[] }
   | { type: 'node:status'; nodeId: string; status: NodeStatus; ts: number; model?: string; provider?: string }
   | { type: 'node:delta'; nodeId: string; workerId?: string; text: string }
-  | { type: 'node:reset_text'; nodeId: string; workerId?: string }
+  | { type: 'node:resume'; nodeId: string; completed: number }
+  | { type: 'node:reuse'; nodeId: string }
+  | { type: 'node:reset_text'; keepFiles?: boolean; nodeId: string; workerId?: string }
   | { type: 'node:tool'; nodeId: string; workerId?: string; call: { id: string; name: string; args: Record<string, any> } }
-  | { type: 'node:tool_result'; nodeId: string; callId: string; result?: string; error?: string }
+  | { type: 'node:tool_result'; uncertain?: boolean; nodeId: string; callId: string; result?: string; error?: string }
   | { type: 'node:file'; nodeId: string; path: string; content: string | null }
   | { type: 'worker:status'; nodeId: string; workerId: string; name: string; status: NodeStatus; error?: string; model?: string; provider?: string }
   | { type: 'node:usage'; nodeId: string; workerId?: string; usage: TokenUsage }
@@ -117,6 +123,21 @@ export function applyEvent(s: RunState, e: RunEvent): RunState {
       } else n.text += e.text;
       break;
     }
+    case 'node:resume': {
+      const n = node(e.nodeId);
+      n.resumed = { completed: e.completed, reused: 0 };
+      for (const t of n.tools) if (t.status === 'running') {
+        t.status = 'error';
+        t.uncertain = true;
+        t.error = 'Interrupted before a result was recorded';
+      }
+      break;
+    }
+    case 'node:reuse': {
+      const n = node(e.nodeId);
+      if (n.resumed) n.resumed = { ...n.resumed, reused: n.resumed.reused + 1 };
+      break;
+    }
     case 'node:reset_text': {
       const n = node(e.nodeId);
       if (e.workerId) {
@@ -125,7 +146,7 @@ export function applyEvent(s: RunState, e: RunEvent): RunState {
       } else {
         // A fresh attempt at the whole step: forget what the failed one produced.
         n.text = '';
-        n.files = undefined;
+        if (!e.keepFiles) n.files = undefined;
         n.workers = {};
         n.error = undefined;
       }
@@ -138,11 +159,12 @@ export function applyEvent(s: RunState, e: RunEvent): RunState {
       (node(e.nodeId).files ||= {})[e.path] = e.content;
       break;
     case 'node:tool_result': {
-      const t = node(e.nodeId).tools.find((x) => x.id === e.callId);
+      const t = node(e.nodeId).tools.findLast((x) => x.id === e.callId);
       if (t) {
         t.status = e.error ? 'error' : 'done';
         t.result = e.result;
         t.error = e.error;
+        if (e.uncertain) t.uncertain = true;
       }
       break;
     }
@@ -179,6 +201,7 @@ export function applyEvent(s: RunState, e: RunEvent): RunState {
     case 'node:done': {
       const n = node(e.nodeId);
       n.status = 'done';
+      n.resumeText = undefined;
       n.output = e.output;
       n.finishedAt = e.ts;
       if (e.branch) n.branch = e.branch;

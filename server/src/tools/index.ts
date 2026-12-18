@@ -20,7 +20,7 @@ export interface ToolImpl {
   /** Its output comes from outside (web, third-party servers): labelled as data for the model. */
   untrusted?: boolean;
   /** MCP tools: the server they belong to. */
-  server?: { id: string; slug: string; name: string; tool: string };
+  server?: { readOnly?: boolean; id: string; slug: string; name: string; tool: string };
 }
 
 const MAX_OUT = 12000;

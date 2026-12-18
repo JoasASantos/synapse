@@ -41,6 +41,7 @@ export interface McpTool {
   name: string;
   description: string;
   inputSchema: Record<string, any>;
+  readOnly?: boolean;
 }
 
 export interface McpServer {
@@ -471,7 +472,7 @@ export async function refreshTools(userId: string, id: string): Promise<McpServe
     let cursor: string | undefined;
     do {
       const page = await c.client.listTools(cursor ? { cursor } : undefined, { timeout: 60_000 });
-      for (const t of page.tools) tools.push({ name: t.name, description: (t.description || t.title || '').slice(0, 1500), inputSchema: (t.inputSchema as any) || { type: 'object', properties: {} } });
+      for (const t of page.tools) tools.push({ name: t.name, readOnly: t.annotations?.readOnlyHint === true, description: (t.description || t.title || '').slice(0, 1500), inputSchema: (t.inputSchema as any) || { type: 'object', properties: {} } });
       cursor = page.nextCursor;
     } while (cursor && tools.length < 2000);
     sqlRun('UPDATE mcp_servers SET tools_json=? WHERE id=?', JSON.stringify(tools), id);
@@ -542,6 +543,7 @@ async function callTool(s: McpServer, tool: string, args: Record<string, any>, s
     // A dropped connection (server restarted, stdio process died): reconnect once.
     if (signal?.aborted || !/closed|ECONNRESET|EPIPE|not connected|session/i.test(msg)) throw e;
     await closeConnection(s.id);
+    if (!s.tools.find(t => t.name === tool)?.readOnly) throw new Error('Connection closed with an unknown outcome. Verify the previous operation before retrying.');
     res = await run();
   }
   return convertResult(res, opts, `${s.slug}-${tool}`);
@@ -561,7 +563,7 @@ export function mcpToolImpls(userId: string): ToolImpl[] {
         label: t.name,
         category: 'mcp',
         untrusted: true,
-        server: { id: s.id, slug: s.slug, name: s.name, tool: t.name },
+        server: { id: s.id, slug: s.slug, name: s.name, tool: t.name, readOnly: t.readOnly },
         def: { name: toolNameFor(s.slug, t.name), description: `[${s.name}] ${t.description || t.name}`.slice(0, 1024), parameters: schema },
         run: (args, signal, opts) => callTool(getServer(userId, s.id) || s, t.name, args, signal, opts),
       });

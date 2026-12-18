@@ -86,7 +86,7 @@ function StatusBar({ st, idle, done = 'Done', onIdleClick }: { st?: NodeRunState
     queued: { cls: 'bg-white/[0.03] text-ink-400', icon: <Hourglass className="size-3.5" />, text: 'Queued' },
     running: { cls: 'bg-lav-400/10 text-lav-300', icon: <Loader2 className="size-3.5 animate-spin" />, text: 'Running…' },
     waiting: { cls: 'bg-warn/10 text-warn', icon: <Hourglass className="size-3.5" />, text: 'Waiting for approval' },
-    done: { cls: 'bg-ok/10 text-ok', icon: <Check className="size-3.5" />, text: done },
+    done: { cls: 'bg-ok/10 text-ok', icon: <Check className="size-3.5" />, text: st?.kept ? 'Kept from previous run' : done },
     error: { cls: 'bg-bad/10 text-bad', icon: <AlertTriangle className="size-3.5" />, text: 'Failed' },
     skipped: { cls: 'bg-white/[0.03] text-ink-400', icon: <CircleSlash className="size-3.5" />, text: 'Skipped' },
   };
@@ -272,6 +272,11 @@ export const AgentNode = memo(function AgentNode({ id, data, selected }: NodePro
               })}
             </div>
           )}
+        </div>
+      )}
+      {st?.resumed && !st.kept && (
+        <div className="mt-2 rounded-lg bg-cyan-400/10 px-2.5 py-1.5 text-[11px] text-cyan-200">
+          Resumed · {st.resumed.completed} prior calls done · {st.resumed.reused} repeats skipped
         </div>
       )}
       <ResultBox st={st} placeholder="Waiting for upstream…" />

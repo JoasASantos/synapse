@@ -71,6 +71,12 @@ function Body({ node, st, onClose, onPreview, focusWorkerId }: { node: GraphNode
       </div>
 
       <div className="flex-1 min-h-0 overflow-auto px-4 py-3 space-y-4">
+        {st?.resumed && !st.kept && (
+          <div className="rounded-lg bg-cyan-400/10 p-3 text-xs text-cyan-200">
+            Resumed after {st.resumed.completed} completed calls. Reused {st.resumed.reused} saved results.
+            {st.tools.some(t => t.uncertain) && <p className="mt-1 text-warn">Some calls were interrupted. Verify their output before using Redo.</p>}
+          </div>
+        )}
         {st?.error && (
           <div className="rounded-xl border border-bad/25 bg-bad/[0.06] px-3 py-2.5 text-[12.5px] text-bad flex gap-2">
             <AlertTriangle className="size-4 shrink-0 mt-px" /> <span className="break-words min-w-0">{stepError(st)}</span>

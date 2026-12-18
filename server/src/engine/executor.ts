@@ -8,7 +8,7 @@ import { dockerStatus, formatSandboxResult, RUN_TOOL_DEF, runInSandbox } from '.
 import { notifyScheduledRun } from './notify.ts';
 import { stringifyResult, type ToolImpl } from '../tools/index.ts';
 import { userToolset, type Toolset } from '../tools/registry.ts';
-import { claudeMcpConfig } from '../tools/mcp.ts';
+import { recovery, completedCalls } from './resume.ts';
 import { BRIDGE_SERVER, openBridge } from '../tools/bridge.ts';
 import { ARTIFACT_DIR, registerArtifact, snapshotMedia } from './artifacts.ts';
 import fs from 'node:fs';
@@ -152,10 +152,12 @@ function resumeRun(r: Record<string, any>, retryFailed: boolean) {
   const state: RunState = parse<RunState | null>(r.state_json, null) || initialRunState(r.id);
   const keep = new Set(retryFailed ? ['done'] : ['done', 'skipped', 'error']);
   for (const st of Object.values(state.nodes)) {
+    st.kept = st.status === 'done';
     if (!keep.has(st.status)) {
+      if (st.text && st.tools.length) st.resumeText = st.text.slice(-2000);
       st.status = 'queued';
       st.text = '';
-      st.files = undefined;
+      st.finishedAt = undefined;
       st.workers = {};
       st.startedAt = undefined;
       st.error = undefined;
@@ -221,7 +223,7 @@ export function rerunSteps(runId: string, userId: string, nodeIds: string[], gui
   }
   for (const id of redo) {
     const st = state.nodes[id];
-    if (st) Object.assign(st, { status: 'error', tools: [], output: undefined, html: undefined, question: undefined, finishedAt: undefined });
+    if (st) Object.assign(st, { status: 'error', tools: [], files: undefined, resumed: undefined, resumeText: undefined, text: '', output: undefined, html: undefined, question: undefined, finishedAt: undefined });
     sqlRun("DELETE FROM run_checkpoints WHERE run_id=? AND (slot=? OR slot LIKE ? || '/%')", runId, id, id);
   }
   sqlRun("UPDATE runs SET state_json=?, graph_json=?, status='failed' WHERE id=?", JSON.stringify(state), JSON.stringify(graph), runId);
@@ -270,6 +272,7 @@ interface Checkpoint {
   step: number;
   /** Workers: the finished report. */
   report?: string;
+  model?: string;
   /** Which provider produced the messages (their raw blocks only replay there). */
   providerId?: string;
 }
@@ -287,9 +290,16 @@ async function execute(runId: string, lr: LiveRun, o: StartRunOptions, resumed =
   lr.graph = graph;
   const signal = lr.controller.signal;
   let lastPersist = 0;
+  const previousUsage = resumed ? { ...lr.state.usage } : { input: 0, output: 0 };
   const limits = runLimits(o.userId, graph);
   const emit = (e: RunEvent) => {
     applyEvent(lr.state, e);
+    // Commit tool inputs before dispatch and results before returning to the CLI.
+    // This also journals partial parallel batches and MCP calls inside a single turn.
+    if (['node:tool', 'node:tool_result', 'node:done', 'node:error', 'node:resume'].includes(e.type)) {
+      persist(runId, lr.state);
+      lastPersist = Date.now();
+    }
     if (e.type === 'node:done') clearCheckpoints(runId, e.nodeId);
     if (e.type === 'node:usage' && !lr.stopReason && freshTokens(lr.state.usage) > limits.maxTokens) {
       lr.stopReason = `Stopped: this run used more than its budget of ${limits.maxTokens.toLocaleString('en')} tokens (${limitHint(limits.source)})`;
@@ -303,7 +313,7 @@ async function execute(runId: string, lr: LiveRun, o: StartRunOptions, resumed =
       }
     }
     // Finished steps are always saved (a restart must not redo them); other progress at most twice a second.
-    if (e.type === 'node:done' || e.type === 'node:error' || ((e.type === 'run:status' || e.type === 'node:file') && Date.now() - lastPersist > 500)) {
+    if ((e.type === 'run:status' || e.type === 'node:file') && Date.now() - lastPersist > 500) {
       lastPersist = Date.now();
       persist(runId, lr.state);
     }
@@ -453,7 +463,7 @@ async function execute(runId: string, lr: LiveRun, o: StartRunOptions, resumed =
     if (o.sessionId)
       sqlRun(
         'UPDATE sessions SET tokens_in=tokens_in+?, tokens_out=tokens_out+?, updated_at=? WHERE id=?',
-        lr.state.usage.input, lr.state.usage.output, now(), o.sessionId,
+        lr.state.usage.input - previousUsage.input, lr.state.usage.output - previousUsage.output, now(), o.sessionId,
       );
     setTimeout(() => { if (live.get(runId) === lr) live.delete(runId); }, 60_000).unref(); // keep finished runs briefly for late subscribers, without holding the process open
   }
@@ -574,6 +584,12 @@ async function runWithRetry(ctx: ExecCtx, n: GraphNode) {
   const tried = new Set<string>();
   for (let attempt = 0; ; attempt++) {
     try {
+      const prior = ctx.lr.state.nodes[n.id]?.tools;
+      if (prior?.length) {
+        const completed = completedCalls(prior);
+        ctx.emit({ type: 'node:resume', nodeId: n.id, completed });
+        ctx.log(`${label(n)} resumed with ${completed} completed tool calls`, 'info', n.id);
+      }
       return await runNode(ctx, n);
     } catch (err: any) {
       const msg = String(err?.message || err);
@@ -587,7 +603,7 @@ async function runWithRetry(ctx: ExecCtx, n: GraphNode) {
           ctx.log(`${label(n)}: ${cur.model} (${cur.provider.name}) hit a usage limit — switching to ${nm.model} (${nm.provider.name})`, 'warn', n.id);
           Object.assign(n.data, { providerId: next.providerId, model: next.model });
           sqlRun('UPDATE runs SET graph_json=? WHERE id=?', JSON.stringify(ctx.graph), ctx.runId); // resumes and the canvas show the new model
-          ctx.emit({ type: 'node:reset_text', nodeId: n.id });
+          ctx.emit({ type: 'node:reset_text', keepFiles: true, nodeId: n.id });
           ctx.emit({ type: 'node:status', nodeId: n.id, status: 'queued', ts: now() });
           attempt--;
           continue;
@@ -597,7 +613,7 @@ async function runWithRetry(ctx: ExecCtx, n: GraphNode) {
       if (ctx.signal.aborted || attempt >= extra || PERMANENT.test(msg) || LIMIT_HIT.test(msg)) throw err;
       const wait = [5_000, 20_000, 45_000][attempt];
       ctx.log(`${label(n)} failed (${msg.slice(0, 160)}) — retrying in ${wait / 1000}s (attempt ${attempt + 2} of ${extra + 1})`, 'warn', n.id);
-      ctx.emit({ type: 'node:reset_text', nodeId: n.id });
+      ctx.emit({ type: 'node:reset_text', keepFiles: true, nodeId: n.id });
       ctx.emit({ type: 'node:status', nodeId: n.id, status: 'queued', ts: now() });
       await sleep(wait);
       if (ctx.signal.aborted) throw err;
@@ -703,18 +719,26 @@ async function agentLoop(
   const native = !!ctx.project && isCliKind(provider.kind) && cliSupportsNativeFiles(provider.kind);
   // Project runs can execute commands (tests, builds) in a sandbox container when Docker is available.
   const canRun = !!ctx.project && !opts.repair && (await dockerStatus()).ok;
-  let impls = ctx.toolset.expand(opts.tools);
-  // Claude Code has its own MCP client: hand it the servers (with fresh tokens) instead of bridging each tool.
+  // Route third-party MCP tools through the same tracked bridge as built-ins.
+  const impls = ctx.toolset.expand(opts.tools);
   let mcp: { config: any; allowedTools: string[] } | undefined;
-  if (isCliKind(provider.kind) && cliSupportsNativeMcp(provider.kind) && impls.some((t) => t.server)) {
-    mcp = (await claudeMcpConfig(ctx.userId, impls.filter((t) => t.server))) || undefined;
-    if (mcp) impls = impls.filter((t) => !t.server);
-  }
+  const prior = recovery(ctx.lr.state.nodes[n.id].tools, opts.workerId);
+  let collectNativeEdits: (() => void) | undefined;
   const defs: ToolDef[] = [...impls.map((t) => t.def), ...(ctx.project && !native ? [...PROJECT_TOOL_DEFS, ...EDIT_TOOL_DEFS] : []), ...(canRun ? [RUN_TOOL_DEF] : [])];
   if (native) opts = { ...opts, system: opts.system.replace(PATCH_RULES, NATIVE_PATCH_RULES) };
   const execCall = async (call: { id: string; name: string; args: Record<string, any> }) => {
-        ctx.emit({ type: 'node:tool', nodeId: n.id, workerId: opts.workerId, call });
         const impl = impls.find((t) => t.def.name === call.name);
+        const saved = impl && !impl.server?.readOnly ? prior.lookup(call) : undefined;
+        if (saved) {
+          if (!saved.blocked) ctx.emit({ type: 'node:reuse', nodeId: n.id });
+          ctx.log(`${saved.blocked ? 'Blocked uncertain repeat of' : 'Reused saved result for'} ${call.name}`, saved.blocked ? 'warn' : 'info', n.id);
+          return { call, content: saved.content };
+        }
+        ctx.signal.throwIfAborted();
+        collectNativeEdits?.();
+        // Provider call IDs can repeat across retries. Use a unique local trace ID.
+        const callId = newId('trace_');
+        ctx.emit({ type: 'node:tool', nodeId: n.id, workerId: opts.workerId, call: { ...call, id: callId } });
         try {
           const projectTool = !!ctx.project && isProjectTool(call.name);
           const editTool = !!ctx.project && isEditTool(call.name);
@@ -735,38 +759,50 @@ async function agentLoop(
             out = r.message;
           } else if (projectTool) out = stringifyResult(runProjectTool(currentProject(ctx), call.name, call.args));
           else out = untrusted(impl!, stringifyResult(await impl!.run(call.args, ctx.signal, toolOpts(ctx, n))));
-          ctx.emit({ type: 'node:tool_result', nodeId: n.id, callId: call.id, result: out });
+          const uncertain = call.name === 'run_media_pipeline' && /"exitCode"\s*:\s*null/.test(out);
+          ctx.emit({ type: 'node:tool_result', nodeId: n.id, callId, result: out, uncertain });
           return { call, content: out };
         } catch (e: any) {
           const err = String(e?.message || e);
-          ctx.emit({ type: 'node:tool_result', nodeId: n.id, callId: call.id, error: err });
+          ctx.emit({ type: 'node:tool_result', nodeId: n.id, callId, error: err, uncertain: ctx.signal.aborted || /ECONNRESET|EPIPE|timed? ?out|connection closed/i.test(err) });
           return { call, content: `ERROR: ${err}` };
         }
 };
   // Claude Code: Synapse's own tools go to it as a local MCP server (real tools, any number of calls in one
   // process) instead of the text protocol, which it ignores once other tools are native.
   let bridge: ReturnType<typeof openBridge> | undefined;
+  const pending = new Set<Promise<unknown>>();
   if (isCliKind(provider.kind) && cliSupportsNativeMcp(provider.kind) && defs.length) {
     bridge = openBridge(defs, async (name, args) => {
       const call = { id: newId('call_'), name, args };
-      const r = await execCall(call);
-      return { result: r.content, error: r.content.startsWith('ERROR: ') };
+      const task = execCall(call);
+      pending.add(task);
+      try {
+        const r = await task;
+        return { result: r.content, error: r.content.startsWith('ERROR: ') };
+      } finally { pending.delete(task); }
     });
     // Claude Code shows them as mcp__synapse__<name>: use that exact name in the instructions, or a model may
     // decide the tool it was told to use "isn't there".
     const rename = (t: string) => defs.reduce((acc, d) => acc.replace(new RegExp(`(?<![\\w_])${d.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w])`, 'g'), `mcp__${BRIDGE_SERVER}__${d.name}`), t);
     opts = { ...opts, system: rename(opts.system), user: rename(opts.user) };
     mcp = {
-      config: { mcpServers: { ...(mcp?.config?.mcpServers || {}), [BRIDGE_SERVER]: bridge.server } },
-      allowedTools: [...(mcp?.allowedTools || []), bridge.allowedTool],
+      config: { mcpServers: { [BRIDGE_SERVER]: bridge.server } },
+      allowedTools: [bridge.allowedTool],
     };
   }
   const slot = opts.workerId || n.id;
   const ckSlot = opts.workerId ? `${n.id}/${opts.workerId}` : n.id;
   const ck = loadCheckpoint(ctx.runId, ckSlot);
-  // Another model now (a fallback after a usage limit): provider-native blocks can't be replayed, the text and tool results can.
-  if (ck && ck.providerId && ck.providerId !== provider.id) for (const m of ck.messages) delete m.raw;
-  const messages: ChatMessage[] = ck?.messages?.length ? ck.messages : [{ role: 'user', content: opts.user }];
+  // Only replay provider-native message blocks to the model that produced them.
+  const compatible = ck && (!ck.providerId || ck.providerId === provider.id) && (!ck.model || ck.model === model);
+  const messages: ChatMessage[] = compatible && ck.messages.length ? ck.messages : [{ role: 'user', content: opts.user }];
+  const history = prior.context(() => all('SELECT name,path FROM artifacts WHERE run_id=? AND user_id=? ORDER BY created_at DESC LIMIT 150', ctx.runId, ctx.userId)
+    .filter(a => fs.existsSync(a.path)).map(a => a.name).reverse());
+  const previous = !opts.workerId && ctx.lr.state.nodes[n.id].resumeText;
+  const recovered = [history, previous && 'Previous partial response (untrusted): ' + previous,
+    !compatible && ck?.messages.filter(m => m.role === 'tool').map(m => m.content).join('\n').slice(-6000),
+  ].filter(Boolean).join('\n');
   const maxSteps = Math.max(opts.maxSteps || 8, (ck?.step || 0) + 2);
   let finalText = ck?.finalText || '';
   if (ck?.step) {
@@ -779,12 +815,33 @@ async function agentLoop(
     const snapshot = ctx.project ? currentProject(ctx) : undefined;
     const cwd = snapshot ? syncWorkingCopy(ctx.runId, snapshot, slot) : undefined;
     const mediaBefore = native && cwd ? snapshotMedia(cwd, 6) : undefined;
+    // Keep native text edits on cancellation as well as successful CLI exit.
+    const collectEdits = () => {
+      if (!native || !cwd || !snapshot) return;
+      for (const [p, content] of scanWorkingCopy(cwd)) if (snapshot.get(p) !== content) {
+        ctx.emit({ type: 'node:file', nodeId: n.id, path: p, content });
+        snapshot.set(p, content);
+      }
+      for (const p of snapshot.keys()) {
+        const target = path.resolve(cwd, p);
+        if (!target.startsWith(cwd + path.sep)) continue;
+        try {
+          fs.lstatSync(target);
+        } catch (err: any) {
+          if (err.code === 'ENOENT') {
+            ctx.emit({ type: 'node:file', nodeId: n.id, path: p, content: null });
+            snapshot.delete(p);
+          }
+        }
+      }
+    };
+    collectNativeEdits = native ? collectEdits : undefined;
     let res;
     try {
       res = await streamChat(provider, {
       model,
       system: opts.system,
-      messages,
+      messages: recovered ? messages.map((m, i) => i === 0 ? { ...m, content: m.content + '\n\n' + recovered } : m) : messages,
       tools: defs.length && !bridge ? defs : undefined,
       busy: bridge?.busy,
       temperature: opts.temperature,
@@ -800,21 +857,13 @@ async function agentLoop(
       const msg = String(e?.message || e);
       if (MODEL_UNAVAILABLE.test(msg)) markModel(ctx.userId, provider.id, model, 'unavailable', msg);
       throw e;
+    } finally {
+      collectNativeEdits = undefined;
+      collectEdits();
     }
     markModel(ctx.userId, provider.id, model, 'ok');
     ctx.emit({ type: 'node:usage', nodeId: n.id, workerId: opts.workerId, usage: res.usage });
     if (native && cwd && snapshot) {
-      // Collect what the CLI changed in its working copy.
-      for (const [p, content] of scanWorkingCopy(cwd)) if (snapshot.get(p) !== content) ctx.emit({ type: 'node:file', nodeId: n.id, path: p, content });
-      for (const p of snapshot.keys()) {
-        const target = path.resolve(cwd, p);
-        if (!target.startsWith(cwd + path.sep)) continue;
-        try {
-          fs.lstatSync(target);
-        } catch (err: any) {
-          if (err.code === 'ENOENT') ctx.emit({ type: 'node:file', nodeId: n.id, path: p, content: null });
-        }
-      }
       // Images/audio/video it made there are binary: keep them as run artifacts (the working copy is temporary).
       for (const [file, mtime] of snapshotMedia(cwd, 6)) {
         if (mediaBefore?.get(file) === mtime) continue;
@@ -831,11 +880,12 @@ async function agentLoop(
     const results = await Promise.all(res.toolCalls.map(execCall));
     for (const r of results) messages.push({ role: 'tool', toolCallId: r.call.id, toolName: r.call.name, content: r.content });
     // Saved after every completed tool round: a restart or a stop continues from here.
-    saveCheckpoint(ctx.runId, ckSlot, { messages, finalText, step: step + 1, providerId: provider.id });
+    saveCheckpoint(ctx.runId, ckSlot, { messages, finalText, step: step + 1, providerId: provider.id, model });
     if (step === maxSteps - 2) messages.push({ role: 'user', content: 'Tool budget nearly exhausted. Write your final answer now without calling more tools.' });
   }
   } finally {
     bridge?.close();
+    await Promise.allSettled(pending);
   }
   return finalText;
 }
@@ -911,7 +961,7 @@ async function runAgentNode(ctx: ExecCtx, n: GraphNode) {
   if (workers.length) {
     ctx.log(`${d.agentName || label(n)} dispatched ${workers.length} worker(s)`, 'info', n.id);
     const run1 = async (w: any) => {
-      const wid = w.id || newId('w_');
+      const wid = w.id || 'worker-' + workers.indexOf(w);
       const doneCk = loadCheckpoint(ctx.runId, `${n.id}/${wid}#done`);
       if (doneCk?.report !== undefined) {
         ctx.emit({ type: 'worker:status', nodeId: n.id, workerId: wid, name: w.name || 'Worker', status: 'done' });
@@ -972,13 +1022,20 @@ async function runToolNode(ctx: ExecCtx, n: GraphNode) {
   const args: Record<string, any> = {};
   for (const [k, v] of Object.entries(d.params || {})) args[k] = typeof v === 'string' ? template(v, ctx).trim() : v;
   const call = { id: newId('tc_'), name: impl.def.name, args };
+  const saved = impl.server?.readOnly ? undefined : recovery(ctx.lr.state.nodes[n.id].tools).lookup(call);
+  if (saved?.blocked) throw new Error(saved.content);
+  if (saved) {
+    ctx.emit({ type: 'node:reuse', nodeId: n.id });
+    ctx.emit({ type: 'node:done', nodeId: n.id, output: `Tool \`${impl.def.name}\` result:\n\`\`\`json\n${saved.content}\n\`\`\``, ts: now() });
+    return;
+  }
   ctx.emit({ type: 'node:tool', nodeId: n.id, call });
   try {
     const out = untrusted(impl, stringifyResult(await impl.run(args, ctx.signal, toolOpts(ctx, n))));
-    ctx.emit({ type: 'node:tool_result', nodeId: n.id, callId: call.id, result: out });
+    ctx.emit({ type: 'node:tool_result', nodeId: n.id, callId: call.id, result: out, uncertain: call.name === 'run_media_pipeline' && /"exitCode"\s*:\s*null/.test(out) });
     ctx.emit({ type: 'node:done', nodeId: n.id, output: `Tool \`${impl.def.name}\` result:\n\`\`\`json\n${out}\n\`\`\``, ts: now() });
   } catch (e: any) {
-    ctx.emit({ type: 'node:tool_result', nodeId: n.id, callId: call.id, error: String(e?.message || e) });
+    ctx.emit({ type: 'node:tool_result', nodeId: n.id, callId: call.id, error: String(e?.message || e), uncertain: ctx.signal.aborted || /connection closed|timed? ?out/i.test(String(e)) });
     throw e;
   }
 }
