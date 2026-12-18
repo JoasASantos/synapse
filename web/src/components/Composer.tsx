@@ -1,7 +1,7 @@
 import clsx from 'clsx';
 import { AnimatePresence, motion } from 'motion/react';
-import { ArrowUp, File, FileArchive, FileAudio, FileImage, FileSpreadsheet, FileText, Loader2, Paperclip, Presentation, Sparkles, X, AlertTriangle, Upload as UploadIcon, AtSign, MessageSquare } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { ArrowUp, File, FileArchive, FileAudio, FileImage, FileSpreadsheet, FileText, Loader2, Mic, MicOff, Paperclip, Presentation, Sparkles, X, AlertTriangle, Upload as UploadIcon, AtSign, MessageSquare } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { auth } from '@/lib/api';
 import { useApp } from '@/lib/store';
@@ -32,6 +32,38 @@ async function uploadFile(f: File): Promise<Upload> {
   const j = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(j.error || `Upload failed (${res.status})`);
   return j;
+}
+
+const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+
+function useSpeechInput(onResult: (text: string) => void) {
+  const [listening, setListening] = useState(false);
+  const recRef = useRef<any>(null);
+  const toggle = useCallback(() => {
+    if (!SpeechRecognition) return;
+    if (listening) {
+      recRef.current?.stop();
+      return;
+    }
+    const rec = new SpeechRecognition();
+    rec.continuous = true;
+    rec.interimResults = false;
+    rec.lang = navigator.language || 'pt-BR';
+    rec.onresult = (e: any) => {
+      let text = '';
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        if (e.results[i].isFinal) text += e.results[i][0].transcript;
+      }
+      if (text) onResult(text);
+    };
+    rec.onend = () => setListening(false);
+    rec.onerror = () => { setListening(false); recRef.current = null; };
+    recRef.current = rec;
+    rec.start();
+    setListening(true);
+  }, [listening, onResult]);
+  useEffect(() => () => recRef.current?.stop(), []);
+  return { listening, toggle, supported: !!SpeechRecognition };
 }
 
 /** Chat input with `/skill` autocomplete and file attachments (button, drag & drop, paste). */
@@ -144,6 +176,15 @@ export function Composer({
       ta.current?.setSelectionRange(pos, pos);
     });
   };
+
+  const valRef = useRef(value);
+  valRef.current = value;
+  const appendSpeech = useCallback((text: string) => {
+    const cur = valRef.current;
+    onChange(cur ? cur + ' ' + text : text);
+    ta.current?.focus();
+  }, [onChange]);
+  const speech = useSpeechInput(appendSpeech);
 
   const uploading = files.some((f) => f.status === 'uploading');
   const ready = files.filter((f) => f.status === 'ready');
@@ -346,6 +387,15 @@ export function Composer({
         <button title="Attach files (or drop / paste them)" onClick={() => fileInput.current?.click()} className="size-7 grid place-items-center rounded-lg text-ink-300 hover:text-ink-50 hover:bg-white/[0.06]">
           <Paperclip className="size-4" />
         </button>
+        {speech.supported && (
+          <button
+            title={speech.listening ? 'Stop listening' : 'Voice input'}
+            onClick={speech.toggle}
+            className={clsx('size-7 grid place-items-center rounded-lg transition', speech.listening ? 'bg-bad/20 text-bad animate-pulse' : 'text-ink-300 hover:text-ink-50 hover:bg-white/[0.06]')}
+          >
+            {speech.listening ? <MicOff className="size-4" /> : <Mic className="size-4" />}
+          </button>
+        )}
         <input
           ref={fileInput}
           type="file"

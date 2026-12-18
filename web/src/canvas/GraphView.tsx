@@ -7,8 +7,9 @@ import { nodeTypes } from './nodes';
 import { NodeDetails } from './NodeDetails';
 
 /**
- * Read-only animated canvas for chat + run views.
+ * Animated canvas for chat + run views.
  * `revealKey` changing replays the "build" animation (nodes pop in layer by layer, edges draw).
+ * Pass `editable` + `onUpdate` to let the user change models on agent nodes (e.g. when auto-run is off).
  */
 export function GraphView(props: {
   graph: Graph | null;
@@ -21,6 +22,10 @@ export function GraphView(props: {
   focusRunning?: boolean;
   /** The run shown: lets the details panel change the model of steps that haven't started. */
   runId?: string | null;
+  /** Let the user edit model pickers on agent nodes. */
+  editable?: boolean;
+  onUpdate?: (nodeId: string, patch: Record<string, any>) => void;
+  onRun?: () => void;
 }) {
   return (
     <ReactFlowProvider>
@@ -29,7 +34,7 @@ export function GraphView(props: {
   );
 }
 
-function Inner({ graph, run, revealKey, onApprove, onOpenNode, onPreview, focusRunning = true, runId }: Parameters<typeof GraphView>[0]) {
+function Inner({ graph, run, revealKey, onApprove, onOpenNode, onPreview, focusRunning = true, runId, editable = false, onUpdate, onRun }: Parameters<typeof GraphView>[0]) {
   const rf = useReactFlow();
   const order = useMemo(() => (graph ? [...graph.nodes].sort((a, b) => a.position.x - b.position.x || a.position.y - b.position.y).map((n) => n.id) : []), [graph]);
   const [visible, setVisible] = useState<number>(Infinity);
@@ -108,7 +113,7 @@ function Inner({ graph, run, revealKey, onApprove, onOpenNode, onPreview, focusR
   const [selected, setSelected] = useState<string | null>(null);
   const selectedNode = graph?.nodes.find((n) => n.id === selected) || null;
 
-  const ctx = useMemo(() => ({ run, editable: false, onApprove, onOpenNode }), [run, onApprove, onOpenNode]);
+  const ctx = useMemo(() => ({ run, editable, onApprove, onOpenNode, onUpdate, onRun }), [run, editable, onApprove, onOpenNode, onUpdate, onRun]);
 
   return (
     <CanvasContext.Provider value={ctx}>

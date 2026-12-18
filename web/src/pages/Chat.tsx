@@ -1,7 +1,7 @@
 import clsx from 'clsx';
 import { AnimatePresence, motion } from 'motion/react';
-import { Folder, File as FileIcon, ArrowUp, Bot, ExternalLink, Globe, Layers, MessageSquare, Plus, RotateCw, Shield, Sparkles, Trash2, Workflow, Radar, LayoutDashboard, Check, Loader2, Wrench, X, CalendarClock, Play, Pencil } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Folder, File as FileIcon, ArrowUp, Bot, ExternalLink, Globe, Layers, MessageSquare, Plus, RotateCw, Shield, Sparkles, Trash2, Workflow, Radar, LayoutDashboard, Check, Loader2, Wrench, X, CalendarClock, Play, Pencil, PanelLeftClose, PanelLeftOpen, GripVertical } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as RPointerEvent } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { api, streamNdjson } from '@/lib/api';
 import { fmtDuration, fmtTokens, timeAgo } from '@/lib/format';
@@ -60,6 +60,24 @@ export function ChatPage() {
   });
   const setTeam = (t: { providerId: string; model: string }[]) => { setTeamState(t); localStorage.setItem('synapse.team', JSON.stringify(t)); };
   const [autoRun, setAutoRun] = useState(true);
+  const [chatWidth, setChatWidth] = useState(() => Number(localStorage.getItem('synapse.chatWidth')) || 440);
+  const [chatCollapsed, setChatCollapsed] = useState(false);
+  const onDividerPointerDown = useCallback((e: RPointerEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = chatWidth;
+    const onMove = (ev: globalThis.PointerEvent) => {
+      const w = Math.max(320, Math.min(800, startW + ev.clientX - startX));
+      setChatWidth(w);
+    };
+    const onUp = () => {
+      document.removeEventListener('pointermove', onMove);
+      document.removeEventListener('pointerup', onUp);
+    };
+    document.addEventListener('pointermove', onMove);
+    document.addEventListener('pointerup', onUp);
+  }, [chatWidth]);
+  useEffect(() => { localStorage.setItem('synapse.chatWidth', String(chatWidth)); }, [chatWidth]);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [revealKey, setRevealKey] = useState<string | undefined>();
   const [tab, setTab] = useState<'canvas' | RunTab>('canvas');
@@ -130,7 +148,34 @@ export function ChatPage() {
 
   const live = useRunStream(activeRunId);
   const latestWorkflow = useMemo(() => [...messages].reverse().find((m) => m.meta.workflow)?.meta.workflow || null, [messages]);
-  const graph: Graph | null = live.graph || latestWorkflow?.graph || null;
+  const [editedGraph, setEditedGraph] = useState<Graph | null>(null);
+  // When a new workflow arrives and auto-run is off (no runId), seed the editable copy.
+  const latestWfMsg = useMemo(() => [...messages].reverse().find((m) => m.meta.workflow) || null, [messages]);
+  useEffect(() => {
+    if (latestWfMsg && !latestWfMsg.meta.runId && latestWorkflow?.graph) setEditedGraph(structuredClone(latestWorkflow.graph));
+    else setEditedGraph(null);
+  }, [latestWfMsg?.id]);
+  const graph: Graph | null = live.graph || editedGraph || latestWorkflow?.graph || null;
+  const canvasEditable = !autoRun && !!editedGraph && !activeRunId && !live.state;
+  const updateCanvasNode = useCallback((nodeId: string, patch: Record<string, any>) => {
+    setEditedGraph((g) => {
+      if (!g) return g;
+      return { ...g, nodes: g.nodes.map((n) => (n.id === nodeId ? { ...n, data: { ...n.data, ...patch } } : n)) };
+    });
+  }, []);
+  const runEditedWorkflow = useCallback(async () => {
+    if (!session || !editedGraph || !latestWorkflow) return;
+    // Save the edited graph to the workflow, then start the run.
+    if (session.workflowId) await api.put(`/workflows/${session.workflowId}`, { graph: editedGraph }).catch(() => {});
+    try {
+      const r = await api.post<{ runId: string }>(`/sessions/${session.id}/run`, { input: latestWorkflow.input || '' });
+      setActiveRunId(r.runId);
+      setEditedGraph(null);
+      setTab('canvas');
+    } catch (e: any) {
+      toast(e.message, 'error');
+    }
+  }, [session, editedGraph, latestWorkflow]);
 
   // Auto-open the browser when an agent starts writing HTML.
   const liveHtml = useLiveHtml(graph, live.state);
@@ -324,7 +369,7 @@ export function ChatPage() {
       />
 
       {/* conversation */}
-      <div className="w-[440px] shrink-0 flex flex-col border-r border-white/[0.05]">
+      <div className={clsx('shrink-0 flex flex-col border-r border-white/[0.05] transition-[width] duration-200', chatCollapsed && 'hidden')} style={{ width: chatWidth }}>
         <div className="h-12 shrink-0 flex items-center gap-3 px-4 border-b border-white/[0.05]">
           {(() => {
             const pr = projects.find((x) => x.id === (session ? session.projectId : newProjectId));
@@ -384,9 +429,26 @@ export function ChatPage() {
         </div>
       </div>
 
+      {/* resize divider */}
+      {!chatCollapsed && (
+        <div
+          className="w-1 shrink-0 cursor-col-resize group relative hover:bg-lav-400/20 active:bg-lav-400/30 transition"
+          onPointerDown={onDividerPointerDown}
+        >
+          <div className="absolute inset-y-0 -left-1 -right-1" />
+        </div>
+      )}
+
       {/* workspace */}
       <div className="flex-1 min-w-0 flex flex-col">
         <div className="h-12 shrink-0 flex items-center gap-1 px-3 border-b border-white/[0.05]">
+          <button
+            title={chatCollapsed ? 'Show chat' : 'Hide chat'}
+            onClick={() => setChatCollapsed((c) => !c)}
+            className="size-8 grid place-items-center rounded-lg text-ink-300 hover:text-ink-50 hover:bg-white/[0.06] mr-1"
+          >
+            {chatCollapsed ? <PanelLeftOpen className="size-4" /> : <PanelLeftClose className="size-4" />}
+          </button>
           <WsTab active={tab === 'canvas'} onClick={() => setTab('canvas')} icon={Workflow} label="Canvas" />
           <WsTab active={tab !== 'canvas'} onClick={() => setTab(tab === 'canvas' ? (liveHtml.html || liveHtml.streaming ? 'preview' : 'output') : tab)} icon={Layers} label="Results" dot={liveHtml.streaming} />
           <div className="flex-1 min-w-0 ml-3">{live.state && activeRunId && <RunHeader run={live.state} runId={activeRunId} />}</div>
@@ -400,8 +462,16 @@ export function ChatPage() {
           {tab === 'canvas' ? (
             graph ? (
               <div className="absolute inset-0 dots-bg">
-                <GraphView graph={graph} run={live.state} runId={activeRunId} revealKey={revealKey} onApprove={approve} onOpenNode={() => setTab(liveHtml.html ? 'preview' : 'output')} onPreview={() => setTab('preview')} />
+                <GraphView graph={graph} run={live.state} runId={activeRunId} revealKey={revealKey} onApprove={approve} onOpenNode={() => setTab(liveHtml.html ? 'preview' : 'output')} onPreview={() => setTab('preview')} editable={canvasEditable} onUpdate={updateCanvasNode} onRun={runEditedWorkflow} />
                 {live.state && <ProgressStrip run={live.state} graph={graph} />}
+                {canvasEditable && (
+                  <div className="absolute bottom-6 left-1/2 -translate-x-1/2 z-20 flex items-center gap-3">
+                    <button onClick={runEditedWorkflow} className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-lav-500 hover:bg-lav-400 text-white text-[13.5px] font-semibold shadow-lg shadow-lav-500/25 transition">
+                      <Play className="size-4" /> Run workflow
+                    </button>
+                    <span className="text-[11.5px] text-ink-400">Edit models on the nodes above, then run</span>
+                  </div>
+                )}
               </div>
             ) : planning ? (
               <DesigningCanvas text={planning.text} />
