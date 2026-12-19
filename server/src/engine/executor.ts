@@ -6,6 +6,7 @@ import { markModel, MODEL_UNAVAILABLE, resolveModel, userSettings } from '../pro
 import { cliSupportsNativeFiles, cliSupportsNativeMcp, isCliKind } from '../providers/cli.ts';
 import { dockerStatus, formatSandboxResult, HOST_RUN_TOOL_DEF, RUN_TOOL_DEF, runInSandbox, runOnHost } from './sandbox.ts';
 import { autoApprove, runAccess } from '../security.ts';
+import { closeRemoteApproval, requestRemoteApproval, setApprovalDecider } from './remote-approval.ts';
 import { terminalFolder } from '../terminal/terminal.ts';
 import { notifyScheduledRun } from './notify.ts';
 import { stringifyResult, type ToolImpl } from '../tools/index.ts';
@@ -69,6 +70,7 @@ export function subscribe(runId: string, fn: (e: RunEvent) => void): () => void 
   return () => r.listeners.delete(fn);
 }
 
+setApprovalDecider(decideApproval);
 export function decideApproval(runId: string, nodeId: string, approved: boolean): boolean {
   const r = live.get(runId);
   const fn = r?.approvals.get(nodeId);
@@ -794,7 +796,12 @@ async function runNode(ctx: ExecCtx, n: GraphNode) {
       }
       emit({ type: 'node:approval', nodeId: n.id, question });
       ctx.log(`Waiting for approval: ${question}`, 'info', n.id);
-      const approved = await new Promise<boolean>((resolve) => ctx.lr.approvals.set(n.id, resolve));
+      const decided = new Promise<boolean>((resolve) => ctx.lr.approvals.set(n.id, resolve));
+      // Settings → Notifications → remote approvals: ask on Telegram (buttons) and the other channels (links).
+      requestRemoteApproval({ userId: ctx.userId, runId: ctx.runId, nodeId: n.id, question, workflowName: get('SELECT workflow_name FROM runs WHERE id=?', ctx.runId)?.workflow_name || 'Workflow' })
+        .catch((e) => ctx.log(`Could not send the approval request: ${e.message}`, 'warn', n.id));
+      const approved = await decided;
+      closeRemoteApproval(ctx.runId, n.id, ctx.signal.aborted ? null : approved);
       if (ctx.signal.aborted) throw new Error('Cancelled');
       emit({ type: 'run:status', status: ctx.lr.approvals.size ? 'waiting' : 'running' });
       emit({ type: 'node:done', nodeId: n.id, output: upstreamContext(ctx, n), branch: approved ? 'approved' : 'rejected', ts: now() });

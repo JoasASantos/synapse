@@ -9,6 +9,8 @@ import { resumeInterruptedRuns } from './engine/executor.ts';
 import { attachTerminal } from './terminal/terminal.ts';
 import { startScheduler } from './engine/scheduler.ts';
 import { api } from './routes/api.ts';
+import { getRemotePort, setRemotePort } from './remote.ts';
+import { autoStartTunnel } from './tunnel.ts';
 
 const app = express();
 app.disable('x-powered-by');
@@ -56,3 +58,18 @@ server.listen(port, host, () => {
   startScheduler();
   resumeInterruptedRuns();
 });
+
+// Tunnels (Settings → Remote access) forward here: the same app, but nothing on this port counts as a request
+// from this machine (no terminal, no opening Finder, no browser-extension socket). Loopback only.
+const remote = http.createServer(app);
+let tries = 0;
+remote.on('error', (e: any) => {
+  // Taken by another program (Docker Desktop likes 8788): try the next ports.
+  if (e.code === 'EADDRINUSE' && tries++ < 20) return remote.listen(setRemotePort(getRemotePort() + 1), '127.0.0.1');
+  console.error(`[remote] port ${getRemotePort()}:`, e.message);
+});
+remote.on('listening', () => {
+  console.log(`  remote access port (for tunnels): http://127.0.0.1:${getRemotePort()}`);
+  autoStartTunnel();
+});
+remote.listen(getRemotePort(), '127.0.0.1');

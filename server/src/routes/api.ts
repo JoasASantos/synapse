@@ -1,4 +1,4 @@
-import { Router, type Request, type Response } from 'express';
+import express, { Router, type Request, type Response } from 'express';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -22,7 +22,7 @@ import { attachmentsBlock } from '../uploads.ts';
 import { bundleHtml, runFiles } from '../engine/reducer.ts';
 import { allCliStatus, cliLogin, cliStatus, isCliKind } from '../providers/cli.ts';
 import { getProvider, listProviders, userSettings, mergeModelStatus, markModel, MODEL_UNAVAILABLE, resolveModel } from '../providers/registry.ts';
-import { encrypt, hashPassword, hostExecAllowed, requireAuth, signToken, userIdOf, verifyPassword } from '../security.ts';
+import { encrypt, hashPassword, hostExecAllowed, isOwner, requireAuth, signToken, userIdOf, verifyPassword } from '../security.ts';
 import { toolCatalog } from '../tools/index.ts';
 import { userToolset } from '../tools/registry.ts';
 import { mcpRoutes, mcpPublic } from './mcp.ts';
@@ -86,6 +86,19 @@ api.post('/auth/login', wrap((req, res) => {
   attempts.delete(key);
   res.json({ token: signToken(u.id), user: publicUser(u) });
 }));
+
+// Remote approval links (public; the unguessable token is the permission). GET only shows the question,
+// so link previews and scanners cannot approve; the page's buttons POST the decision.
+api.get('/approve/:token', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.type('html').send(approvalPage(String(req.params.token)));
+});
+api.post('/approve/:token', express.urlencoded({ extended: false }), (req, res) => {
+  const d = String(req.body?.d || '');
+  const result = d === 'approve' || d === 'reject' ? decideByToken(String(req.params.token), d === 'approve', 'from a link') : { ok: false, text: 'Choose Approve or Reject.' };
+  res.setHeader('Cache-Control', 'no-store');
+  res.type('html').send(approvalPage(String(req.params.token), result));
+});
 
 // Webhook trigger (public, token-protected)
 api.post('/hooks/:workflowId/:token', wrap((req, res) => {
@@ -515,6 +528,30 @@ api.get('/schedules', (req, res) => {
   const rows = all('SELECT * FROM workflows WHERE user_id=? ORDER BY updated_at DESC', userIdOf(req)).filter((w) => scheduleTrigger(parse<Graph>(w.graph_json, { nodes: [], edges: [] })));
   res.json(rows.map(scheduleOut).sort((a, b) => (a.nextRun ?? Infinity) - (b.nextRun ?? Infinity)));
 });
+
+/** One schedule with every run it made: the history page (newest first; outputs load per run). */
+api.get('/schedules/:id', (req, res) => {
+  const uid = userIdOf(req);
+  const w = get('SELECT * FROM workflows WHERE id=? AND user_id=?', req.params.id, uid);
+  if (!w || !scheduleTrigger(parse<Graph>(w.graph_json, { nodes: [], edges: [] }))) return res.status(404).json({ error: 'Not found' });
+  const runs = all('SELECT id, status, trigger, started_at, finished_at, tokens_in, tokens_out, error FROM runs WHERE workflow_id=? AND user_id=? ORDER BY started_at DESC LIMIT 1000', w.id, uid).map((r) => ({
+    id: r.id, status: getLiveRun(r.id)?.state.status || r.status, trigger: r.trigger, startedAt: r.started_at, finishedAt: r.finished_at,
+    tokensIn: getLiveRun(r.id)?.state.usage.input ?? r.tokens_in, tokensOut: getLiveRun(r.id)?.state.usage.output ?? r.tokens_out, error: r.error,
+  }));
+  res.json({ ...scheduleOut(w), access: w.access === 'full' ? 'full' : 'project', mode: w.mode === 'auto' ? 'auto' : 'manual', canFull: hostExecAllowed(uid), runs });
+});
+
+/** /mode for a workflow (the schedule page): approval steps of its runs approve themselves. */
+api.put('/workflows/:id/mode', wrap((req, res) => {
+  const uid = userIdOf(req);
+  const mode = z.object({ mode: z.enum(['auto', 'manual']) }).parse(req.body).mode;
+  const w = get('SELECT id FROM workflows WHERE id=? AND user_id=?', req.params.id, uid);
+  if (!w) return res.status(404).json({ error: 'Not found' });
+  sqlRun('UPDATE workflows SET mode=? WHERE id=?', mode, w.id);
+  // Its chat follows (a chat's own setting wins for its runs).
+  sqlRun('UPDATE sessions SET mode=? WHERE workflow_id=? AND user_id=?', mode, w.id, uid);
+  res.json({ mode });
+}));
 
 /** Pause/resume a schedule, change when it runs or what input it starts with. */
 api.patch('/schedules/:id', wrap((req, res) => {
@@ -1020,6 +1057,7 @@ const setAccess = (table: 'sessions' | 'workflows') => wrap((req, res) => {
   sqlRun(`UPDATE ${table} SET access=? WHERE id=?`, access, row.id);
   // A chat's setting follows its workflow, so scheduled and webhook runs of it get the same access.
   if (table === 'sessions' && row.workflow_id) sqlRun('UPDATE workflows SET access=? WHERE id=? AND user_id=?', access, row.workflow_id, uid);
+  if (table === 'workflows') sqlRun('UPDATE sessions SET access=? WHERE workflow_id=? AND user_id=?', access, row.id, uid);
   console.log(`[permissions] ${table.slice(0, -1)} ${row.id} → ${access}`);
   res.json({ access });
 });
@@ -1037,6 +1075,23 @@ api.put('/sessions/:id/mode', wrap((req, res) => {
   res.json({ mode, approved });
 }));
 api.put('/workflows/:id/access', setAccess('workflows'));
+
+// ---- Remote access: tunnels to reach Synapse from outside this network (instance owner, from this machine)
+api.get('/remote', (req, res) => {
+  if (!isOwner(userIdOf(req))) return res.status(403).json({ error: 'Only the instance owner manages remote access.' });
+  res.json({ ...tunnelStatus(), local: isLocalRequest(req) });
+});
+api.post('/remote/start', wrap(async (req, res) => {
+  if (!isOwner(userIdOf(req))) return res.status(403).json({ error: 'Only the instance owner manages remote access.' });
+  if (!isLocalRequest(req)) return res.status(403).json({ error: 'Start a tunnel from the machine Synapse runs on.' });
+  const b = z.object({ kind: z.enum(['tailscale', 'cloudflare', 'ngrok']), secret: z.string().max(4000).optional(), url: z.string().max(300).optional(), autoStart: z.boolean().optional() }).parse(req.body);
+  if (b.url && !/^https:\/\/[\w.-]+(:\d+)?\/?$/.test(b.url.trim())) return res.status(400).json({ error: 'The address must look like https://name.example.com' });
+  res.json(await startTunnel(b.kind, b));
+}));
+api.post('/remote/stop', wrap(async (req, res) => {
+  if (!isOwner(userIdOf(req))) return res.status(403).json({ error: 'Only the instance owner manages remote access.' });
+  res.json(await stopTunnel(true));
+}));
 
 api.get('/sessions/:id', (req, res) => {
   const s = get('SELECT * FROM sessions WHERE id=? AND user_id=?', req.params.id, userIdOf(req));
@@ -1356,6 +1411,9 @@ api.post('/update/apply', wrap(async (_req, res) => {
 // ---------------------------------------------------------------- browser extension status
 import { browserConnected, disconnectBrowser } from '../browser-bridge.ts';
 import { extensionKey, rotateExtensionKey } from '../extension-key.ts';
+import { approvalPage, decideByToken } from '../engine/remote-approval.ts';
+import { startTunnel, stopTunnel, tunnelStatus } from '../tunnel.ts';
+import { isLocalRequest } from '../remote.ts';
 import { fileURLToPath } from 'node:url';
 import { bundledExtensionVersion } from '../extension-tasks.ts';
 api.get('/browser/status', (req, res) => {

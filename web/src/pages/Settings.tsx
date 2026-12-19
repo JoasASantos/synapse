@@ -1,10 +1,11 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import clsx from 'clsx';
-import { User as UserIcon, Cpu, Image, Film, Bell, Gauge, Shield, Bot, Download, Globe, Monitor } from 'lucide-react';
+import { User as UserIcon, Cpu, Image, Film, Bell, Gauge, Shield, Bot, Download, Globe, Monitor, Plus, Radio } from 'lucide-react';
+import { RemoteAccess } from '@/components/RemoteAccess';
 import { api, auth } from '@/lib/api';
 import { useApp } from '@/lib/store';
 import type { User } from '@/lib/types';
-import { Button, ModelPicker, Select, TeamPicker, Toggle, toast } from '@/components/ui';
+import { Button, Modal, ModelPicker, Segmented, Select, TeamPicker, Toggle, toast } from '@/components/ui';
 import { UpdateCheckButton } from '@/components/UpdateChecker';
 import { alertsOn, chime, setAlerts } from '@/lib/alerts';
 
@@ -20,7 +21,7 @@ function Section({ title, sub, children }: { title: string; sub?: string; childr
   );
 }
 
-type SettingsTab = 'profile' | 'execution' | 'models' | 'media' | 'notifications' | 'limits' | 'network' | 'image' | 'browser' | 'updates';
+type SettingsTab = 'profile' | 'execution' | 'models' | 'media' | 'notifications' | 'limits' | 'network' | 'image' | 'browser' | 'remote' | 'updates';
 
 const TABS: { id: SettingsTab; label: string; icon: typeof UserIcon }[] = [
   { id: 'profile', label: 'Profile & Password', icon: UserIcon },
@@ -32,6 +33,7 @@ const TABS: { id: SettingsTab; label: string; icon: typeof UserIcon }[] = [
   { id: 'limits', label: 'Run Limits', icon: Gauge },
   { id: 'network', label: 'Network Access', icon: Shield },
   { id: 'browser', label: 'Browser Extension', icon: Globe },
+  { id: 'remote', label: 'Remote Access', icon: Radio },
   { id: 'updates', label: 'Updates', icon: Download },
 ];
 
@@ -168,7 +170,10 @@ export function SettingsPage({ initialTab }: { initialTab?: SettingsTab } = {}) 
           )}
 
           {tab === 'notifications' && (
+            <>
             <Notifications appUrl={(s as any).appUrl} onAppUrl={(v) => save({ settings: { appUrl: v } }, 'Link address saved')} />
+            <RemoteApprovals on={(s as any).remoteApprovals === true} appUrl={(s as any).appUrl} onChange={(v) => save({ settings: { remoteApprovals: v } }, v ? 'Approval requests go to your channels' : 'Remote approvals off')} />
+            </>
           )}
 
           {tab === 'limits' && (
@@ -214,6 +219,8 @@ export function SettingsPage({ initialTab }: { initialTab?: SettingsTab } = {}) 
             </Section>
           )}
 
+          {tab === 'remote' && <RemoteAccess />}
+
           {tab === 'browser' && (
             <BrowserExtensionSettings />
           )}
@@ -246,6 +253,24 @@ const KINDS = [
   { value: 'webhook', label: 'Webhook (JSON POST)' },
 ];
 
+/** Approve from your phone: Telegram buttons, or links in the other channels. */
+function RemoteApprovals({ on, appUrl, onChange }: { on: boolean; appUrl?: string; onChange: (v: boolean) => void }) {
+  return (
+    <Section title="Remote approvals" sub="When a run stops at an approval step, ask on your notification channels so you can decide away from the screen.">
+      <label className="flex items-center gap-3 rounded-lg border border-white/[0.06] bg-ink-800/50 px-3 py-2.5 cursor-pointer">
+        <div className="min-w-0 flex-1">
+          <div className="text-[13px] text-ink-100">Send approval requests to my channels</div>
+          <div className="text-[11px] text-ink-400">
+            Telegram gets Approve / Reject buttons that work from anywhere, no tunnel needed. Slack, Discord, ntfy and webhooks get a link to a confirmation page
+            {appUrl && !/127\.0\.0\.1|localhost/.test(appUrl) ? <> on <span className="font-mono">{appUrl}</span>.</> : <> — set a link address reachable from outside (Remote access) for it to open away from this machine.</>}
+          </div>
+        </div>
+        <Toggle checked={on} onChange={onChange} />
+      </label>
+    </Section>
+  );
+}
+
 /** Sound + desktop notification in this browser when a run asks for approval or ends. */
 function BrowserAlerts() {
   const [on, setOn] = useState(alertsOn());
@@ -265,6 +290,7 @@ function Notifications({ appUrl, onAppUrl }: { appUrl?: string; onAppUrl: (v: st
   const [list, setList] = useState<ChannelOut[]>([]);
   const [form, setForm] = useState({ kind: 'slack', label: '', url: '', botToken: '', chatId: '' });
   const [busy, setBusy] = useState<string | null>(null);
+  const [adding, setAdding] = useState(false);
   useEffect(() => {
     api.get<ChannelOut[]>('/notifications/channels').then(setList).catch(() => {});
   }, []);
@@ -272,6 +298,7 @@ function Notifications({ appUrl, onAppUrl }: { appUrl?: string; onAppUrl: (v: st
     try {
       setList(await api.post<ChannelOut[]>('/notifications/channels', form));
       setForm({ kind: form.kind, label: '', url: '', botToken: '', chatId: '' });
+      setAdding(false);
       toast('Channel added — send a test to check it', 'ok');
     } catch (e: any) {
       toast(e.message, 'error');
@@ -306,21 +333,46 @@ function Notifications({ appUrl, onAppUrl }: { appUrl?: string; onAppUrl: (v: st
           </button>
         </div>
       ))}
-      <div className="rounded-lg border border-dashed border-white/[0.08] p-3 space-y-2">
-        <div className="grid grid-cols-[200px_1fr] gap-2">
-          <Select value={form.kind} onChange={(v) => setForm({ ...form, kind: v })} options={KINDS} />
-          <input className="field" placeholder="Name (optional)" value={form.label} onChange={(e) => setForm({ ...form, label: e.target.value })} />
-        </div>
-        {form.kind === 'telegram' ? (
-          <div className="grid grid-cols-2 gap-2">
-            <input className="field" type="password" autoComplete="off" placeholder="Bot token (from @BotFather)" value={form.botToken} onChange={(e) => setForm({ ...form, botToken: e.target.value })} />
-            <input className="field" placeholder="Chat id" value={form.chatId} onChange={(e) => setForm({ ...form, chatId: e.target.value })} />
-          </div>
-        ) : (
-          <input className="field" type="password" autoComplete="off" placeholder={form.kind === 'ntfy' ? 'https://ntfy.sh/your-private-topic' : 'https://… webhook URL'} value={form.url} onChange={(e) => setForm({ ...form, url: e.target.value })} />
-        )}
-        <Button onClick={add}>Add channel</Button>
+      {!list.length && <div className="text-[12px] text-ink-400">No channels yet.</div>}
+      <div>
+        <Button icon={<Plus className="size-3.5" />} onClick={() => setAdding(true)}>Add channel</Button>
       </div>
+      <Modal
+        open={adding}
+        onClose={() => setAdding(false)}
+        title="Add a notification channel"
+        width={520}
+        footer={<div className="flex justify-end gap-2"><Button variant="ghost" onClick={() => setAdding(false)}>Cancel</Button><Button variant="primary" onClick={add}>Add channel</Button></div>}
+      >
+        <div className="space-y-3">
+          <div>
+            <label className="label">Where</label>
+            <div className="mt-1.5"><Select value={form.kind} onChange={(v) => setForm({ ...form, kind: v })} options={KINDS} /></div>
+          </div>
+          <div>
+            <label className="label">Name (optional)</label>
+            <input className="field mt-1.5" placeholder="e.g. My phone" value={form.label} onChange={(e) => setForm({ ...form, label: e.target.value })} />
+          </div>
+          {form.kind === 'telegram' ? (
+            <>
+              <div>
+                <label className="label">Bot token</label>
+                <input className="field mt-1.5" type="password" autoComplete="off" placeholder="from @BotFather" value={form.botToken} onChange={(e) => setForm({ ...form, botToken: e.target.value })} />
+              </div>
+              <div>
+                <label className="label">Chat id</label>
+                <input className="field mt-1.5" placeholder="your chat with the bot (send it a message, then ask @userinfobot)" value={form.chatId} onChange={(e) => setForm({ ...form, chatId: e.target.value })} />
+              </div>
+              <div className="text-[11.5px] text-ink-400">With Remote approvals on, approval requests arrive here with Approve / Reject buttons.</div>
+            </>
+          ) : (
+            <div>
+              <label className="label">{form.kind === 'ntfy' ? 'Topic URL' : 'Webhook URL'}</label>
+              <input className="field mt-1.5" type="password" autoComplete="off" placeholder={form.kind === 'ntfy' ? 'https://ntfy.sh/your-private-topic' : 'https://… webhook URL'} value={form.url} onChange={(e) => setForm({ ...form, url: e.target.value })} />
+            </div>
+          )}
+        </div>
+      </Modal>
       <div>
         <label className="label">Link address in notifications</label>
         <input className="field mt-1.5" defaultValue={appUrl || ''} placeholder={location.origin} onBlur={(e) => e.target.value !== (appUrl || '') && onAppUrl(e.target.value.trim())} />
@@ -467,93 +519,102 @@ function HostAccess() {
 // ---------------------------------------------------------------- image generation
 
 function ImageGeneration({ value, onSave }: { value: { off?: boolean; providerId?: string; model?: string; size?: string }; onSave: (v: any, msg: string) => Promise<boolean> }) {
-  type Opts = {
-    providers: { id: string; name: string; kind: string; suggested: string[] }[];
-    current: { providerId: string; model: string; auto: boolean; label: string; subscription: boolean } | null;
-  };
+  type Row = { order: number; providerId: string; name: string; kind: string; model: string; label: string; auto: boolean; status: 'ready' | 'failing' | 'signed-out' | 'not-installed'; detail: string; inUse: boolean };
+  type Doctor = { mode: 'auto' | 'fixed' | 'off'; candidates: Row[]; tips: string[] };
+  type Opts = { providers: { id: string; name: string; kind: string; suggested: string[] }[] };
+  const [doc, setDoc] = useState<Doctor | null>(null);
   const [opts, setOpts] = useState<Opts | null>(null);
-  // '' = automatic, 'off' = switched off, otherwise a provider id.
-  const [choice, setChoice] = useState(value.off ? 'off' : value.providerId || '');
+  const [checking, setChecking] = useState(false);
+  const [testing, setTesting] = useState<string | null>(null);
+  const [preview, setPreview] = useState<{ id: string; src: string } | null>(null);
   const [model, setModel] = useState(value.model || '');
-  const [preview, setPreview] = useState<string | null>(null);
-  const [testing, setTesting] = useState(false);
   const refreshTools = useApp((x) => x.refreshTools);
-  const load = () => api.get<Opts>('/image/options').then(setOpts).catch(() => {});
-  useEffect(() => { load(); }, []);
-  const prov = opts?.providers.find((p) => p.id === choice);
-  const isCodex = prov?.kind === 'cli-codex';
-  const store = async (c: string, m: string) => {
-    const v = c === 'off' ? { off: true } : c && m ? { providerId: c, model: m } : {};
-    const msg = c === 'off' ? 'Image generation off' : c ? `Image model: ${opts?.providers.find((p) => p.id === c)?.name}` : 'Image generation: automatic';
-    if (await onSave(v, msg)) {
-      refreshTools();
-      load();
+  const check = async () => {
+    setChecking(true);
+    try {
+      const [d, o] = await Promise.all([api.get<Doctor>('/image/doctor'), api.get<Opts>('/image/options')]);
+      setDoc(d);
+      setOpts(o);
+    } catch (e: any) {
+      toast(e.message, 'error');
+    } finally {
+      setChecking(false);
     }
   };
-  const cur = opts?.current;
+  useEffect(() => { check(); }, []);
+  const store = async (v: any, msg: string) => {
+    if (await onSave(v, msg)) {
+      refreshTools();
+      check();
+    }
+  };
+  const mode = doc?.mode || (value.off ? 'off' : value.providerId ? 'fixed' : 'auto');
+  const fixed = opts?.providers.find((p) => p.id === value.providerId);
+  const dot: Record<Row['status'], string> = { ready: 'bg-ok', failing: 'bg-warn', 'signed-out': 'bg-warn', 'not-installed': 'bg-bad' };
+  const test = async (providerId: string) => {
+    setTesting(providerId);
+    try {
+      const r = await api.post<{ preview: string }>('/image/test', { providerId });
+      setPreview({ id: providerId, src: r.preview });
+    } catch (e: any) {
+      toast(e.message, 'error');
+    } finally {
+      setTesting(null);
+      check();
+    }
+  };
   return (
     <Section title="Image generation" sub="The generate_image tool: any agent — Claude, Codex and the other CLI models included — creates images. Images are saved with the run (Code tab → Media) and, with the media pipeline on, into its output folder.">
-      {opts && !opts.providers.length ? (
-        <div className="text-[12px] text-ink-400">
-          Connect <b>Codex CLI</b> (uses your ChatGPT plan, no key needed) or add an <b>OpenAI</b>, <b>Google Gemini</b>, <b>xAI</b>, <b>OpenRouter</b> or <b>Together</b> key under Providers.
-        </div>
-      ) : (
-        <>
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="label">Provider</label>
-              <div className="mt-1.5">
-                <Select
-                  value={choice}
-                  onChange={(v) => {
-                    setChoice(v);
-                    const m = opts?.providers.find((p) => p.id === v)?.suggested[0] || '';
-                    setModel(m);
-                    store(v, m);
-                  }}
-                  options={[
-                    { value: '', label: 'Automatic' },
-                    ...(opts?.providers || []).map((p) => ({ value: p.id, label: p.kind === 'cli-codex' ? `${p.name} (ChatGPT plan)` : p.name })),
-                    { value: 'off', label: 'Off' },
-                  ]}
-                />
+      <div className="flex items-center gap-3">
+        <Segmented
+          value={mode}
+          onChange={(m) => {
+            if (m === 'auto') store({}, 'Image generation: automatic');
+            else if (m === 'off') store({ off: true }, 'Image generation off');
+            else {
+              const first = doc?.candidates.find((c) => c.status === 'ready') || doc?.candidates[0];
+              if (first) store({ providerId: first.providerId, model: first.model }, `Image model: ${first.label}`);
+              else toast('Nothing can make images yet — see the tips below', 'error');
+            }
+          }}
+          options={[{ value: 'auto', label: 'Automatic' }, { value: 'fixed', label: 'Always use one' }, { value: 'off', label: 'Off' }]}
+        />
+        <Button size="sm" variant="ghost" loading={checking} onClick={check}>Run doctor</Button>
+      </div>
+      <div className="text-[12px] text-ink-400">
+        {mode === 'auto' ? 'Synapse checks what you have set up and uses the first one that works; if it fails during a run, the next one takes over.' : mode === 'fixed' ? 'Every image uses the provider you picked, with no fallback.' : 'Agents do not get generate_image.'}
+      </div>
+      {mode !== 'off' && (
+        <div className="space-y-2">
+          {doc?.candidates.map((c) => (
+            <div key={c.providerId} className={clsx('flex items-center gap-3 rounded-xl border px-3.5 py-2.5', c.inUse ? 'border-lav-400/50 bg-lav-400/[0.05]' : 'border-white/[0.06] bg-white/[0.02]')}>
+              <span className="text-[11px] font-mono text-ink-500 w-4">{c.order}</span>
+              <span className={clsx('size-2 rounded-full shrink-0', dot[c.status])} title={c.status} />
+              <div className="min-w-0 flex-1">
+                <div className="text-[13px] text-ink-100">{c.label}{c.inUse && <span className="ml-2 text-[11px] text-lav-300">in use</span>}</div>
+                <div className="text-[11.5px] text-ink-400 truncate" title={c.detail}>{c.detail}</div>
               </div>
+              {preview?.id === c.providerId && <img src={preview.src} alt="test" className="size-10 rounded-lg object-cover border border-white/[0.08]" />}
+              <Button size="sm" variant="ghost" loading={testing === c.providerId} disabled={c.status === 'not-installed'} onClick={() => test(c.providerId)}>Test</Button>
+              {!(mode === 'fixed' && c.inUse) && (
+                <Button size="sm" variant="secondary" onClick={() => store({ providerId: c.providerId, model: c.model }, `Image model: ${c.label}`)}>Always use</Button>
+              )}
             </div>
-            {choice && choice !== 'off' && !isCodex && (
-              <div>
-                <label className="label">Model</label>
-                <input className="field mt-1.5 font-mono" list="image-models" value={model} onChange={(e) => setModel(e.target.value)} onBlur={() => model !== (value.model || '') && store(choice, model.trim())} placeholder="gpt-image-1" />
-                <datalist id="image-models">{prov?.suggested.map((m) => <option key={m} value={m} />)}</datalist>
-              </div>
-            )}
-          </div>
-          <div className="text-[12px] text-ink-400">
-            {cur
-              ? <>Agents make images with <b className="text-ink-200">{cur.label}</b>{cur.auto ? ' — picked automatically (an API image model first, else your Codex subscription)' : ''}.{cur.subscription ? ' Each image counts toward your ChatGPT plan and takes about a minute.' : ''}</>
-              : choice === 'off' ? 'Image generation is off: agents do not get generate_image.' : 'No provider can make images yet.'}
-          </div>
-          {cur && (
-            <div className="flex items-center gap-3">
-              <Button
-                size="sm"
-                loading={testing}
-                onClick={async () => {
-                  setTesting(true);
-                  try {
-                    setPreview((await api.post<{ preview: string }>('/image/test')).preview);
-                  } catch (e: any) {
-                    toast(e.message, 'error');
-                  } finally {
-                    setTesting(false);
-                  }
-                }}
-              >
-                Test with a sample prompt
-              </Button>
-              {preview && <img src={preview} alt="test" className="size-16 rounded-lg object-cover border border-white/[0.08]" />}
+          ))}
+          {doc && !doc.candidates.length && <div className="text-[12px] text-ink-400">Nothing can make images yet.</div>}
+          {mode === 'fixed' && fixed && fixed.kind !== 'cli-codex' && (
+            <div className="w-72">
+              <label className="label">Model for {fixed.name}</label>
+              <input className="field mt-1.5 font-mono" list="image-models" value={model} onChange={(e) => setModel(e.target.value)} onBlur={() => model.trim() && model !== value.model && store({ providerId: fixed.id, model: model.trim() }, `Image model: ${model.trim()}`)} placeholder="gpt-image-1" />
+              <datalist id="image-models">{fixed.suggested.map((m) => <option key={m} value={m} />)}</datalist>
             </div>
           )}
-        </>
+        </div>
+      )}
+      {!!doc?.tips.length && (
+        <ul className="text-[12px] text-ink-400 space-y-1 list-disc list-inside">
+          {doc.tips.map((t) => <li key={t}>{t}</li>)}
+        </ul>
       )}
     </Section>
   );

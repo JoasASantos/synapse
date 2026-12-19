@@ -13,6 +13,7 @@ import { ProvidersPage } from './pages/Providers';
 import { UsagePage } from './pages/Usage';
 import { SkillsPage } from './pages/Skills';
 import { SchedulesPage } from '@/pages/Schedules';
+import { ScheduleDetailPage } from '@/pages/ScheduleDetail';
 import { ProjectPage } from '@/pages/Project';
 import { SettingsPage } from './pages/Settings';
 import { McpServersPage } from './pages/McpServers';
@@ -62,6 +63,7 @@ export function App() {
           <Route path="/usage" element={<UsagePage />} />
           <Route path="/skills" element={<SkillsPage />} />
           <Route path="/schedules" element={<SchedulesPage />} />
+          <Route path="/schedules/:id" element={<ScheduleDetailPage />} />
           <Route path="/projects/:projectId" element={<ProjectPage />} />
           <Route path="/settings" element={<SettingsPage />} />
           <Route path="*" element={<Navigate to="/chat" replace />} />

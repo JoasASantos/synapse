@@ -1,6 +1,6 @@
 import clsx from 'clsx';
 import { motion } from 'motion/react';
-import { CalendarClock, ExternalLink, MessageSquare, Pencil, Play, Plus, Trash2 } from 'lucide-react';
+import { CalendarClock, ExternalLink, History, MessageSquare, Pencil, Play, Plus, Trash2 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import type { Schedule } from '@shared/schedule.ts';
@@ -141,7 +141,7 @@ export function SchedulesPage() {
                   </span>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
-                      <span className="text-[14px] font-medium text-ink-50 truncate">{it.name}</span>
+                      <button onClick={() => nav(`/schedules/${it.workflowId}`)} className="text-[14px] font-medium text-ink-50 truncate hover:underline underline-offset-2">{it.name}</button>
                       <span className="text-[11px] text-ink-400 shrink-0">{it.agents} agent{it.agents === 1 ? '' : 's'}</span>
                     </div>
                     <div className="text-[12.5px] text-ink-300 mt-0.5">{it.describe}</div>
@@ -161,7 +161,7 @@ export function SchedulesPage() {
                   <div className="w-[150px] shrink-0 text-right">
                     <div className="text-[10.5px] uppercase tracking-wider text-ink-500">Last run</div>
                     {it.lastRun ? (
-                      <button onClick={() => (it.session ? nav(`/chat/${it.session.id}`) : nav('/runs'))} className="inline-flex items-center gap-1.5 text-[12px] text-ink-300 hover:text-ink-100">
+                      <button onClick={() => nav(`/schedules/${it.workflowId}`)} className="inline-flex items-center gap-1.5 text-[12px] text-ink-300 hover:text-ink-100">
                         <StatusBadge status={it.lastRun.status as any} /> {timeAgo(it.lastRun.startedAt)}
                       </button>
                     ) : (
@@ -174,6 +174,9 @@ export function SchedulesPage() {
                 <div className="flex items-center gap-1 px-4 pb-3 -mt-1">
                   <Button size="sm" variant="secondary" icon={<Play className="size-3" />} onClick={() => runNow(it)}>
                     Run now
+                  </Button>
+                  <Button size="sm" variant="ghost" icon={<History className="size-3" />} onClick={() => nav(`/schedules/${it.workflowId}`)}>
+                    History & outputs{it.scheduledRuns ? ` (${it.scheduledRuns})` : ''}
                   </Button>
                   <Button size="sm" variant="ghost" icon={<Pencil className="size-3" />} onClick={() => setEditing(editing === it.workflowId ? null : it.workflowId)}>
                     Edit schedule

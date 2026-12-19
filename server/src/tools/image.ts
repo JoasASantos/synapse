@@ -45,21 +45,75 @@ const trim = (u: string) => u.replace(/\/+$/, '');
 export const canMakeImages = (p: ProviderRecord) =>
   p.kind === 'cli-codex' ? !!resolveBin(p.baseUrl) : ['openai', 'google'].includes(presetOf(p.kind).protocol);
 
-export function imageConfig(userId: string): { provider: ProviderRecord; model: string; size: string; auto?: boolean } | null {
+export interface ImageCandidate { provider: ProviderRecord; model: string; size: string; auto?: boolean }
+
+/** Recent failures per provider: an automatic pick skips a provider that just failed, for a while. */
+const failing = new Map<string, { detail: string; at: number }>();
+const FAIL_TTL = 30 * 60_000;
+export const markImageFailure = (p: ProviderRecord, detail: string) => failing.set(p.id, { detail: detail.slice(0, 300), at: Date.now() });
+const recentFailure = (p: ProviderRecord) => {
+  const f = failing.get(p.id);
+  return f && Date.now() - f.at < FAIL_TTL ? f : undefined;
+};
+
+/**
+ * Everything that can make images for this account, best first: the provider chosen in Settings (if any),
+ * then API providers with image models, then Codex CLI (its built-in image tool, on the ChatGPT plan).
+ * Same CLI binary twice counts once.
+ */
+export function imageCandidates(userId: string): ImageCandidate[] {
   const s: ImageSettings = (userSettings(userId) as any).imageGen || {};
-  if (s.off) return null;
+  if (s.off) return [];
   const size = s.size || '1536x1024';
+  const out: ImageCandidate[] = [];
+  const seen = new Set<string>();
+  const add = (provider: ProviderRecord, model: string, auto: boolean) => {
+    const key = provider.kind === 'cli-codex' ? `codex:${resolveBin(provider.baseUrl)}` : provider.id;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ provider, model, size, auto });
+  };
   if (s.providerId && s.model) {
-    const provider = getProvider(userId, s.providerId);
-    if (provider && canMakeImages(provider)) return { provider, model: s.model, size };
+    const p = getProvider(userId, s.providerId);
+    if (p && canMakeImages(p)) add(p, s.model, false);
   }
-  // Nothing chosen (or the chosen provider is gone): an API provider with image models first, else the
-  // Codex subscription.
-  const all = listProviders(userId).filter(canMakeImages);
-  const api = all.find((p) => p.kind !== 'cli-codex' && IMAGE_MODELS[p.kind]?.length);
-  if (api) return { provider: api, model: IMAGE_MODELS[api.kind][0], size, auto: true };
-  const codex = all.find((p) => p.kind === 'cli-codex');
-  return codex ? { provider: codex, model: 'default', size, auto: true } : null;
+  const usable = listProviders(userId).filter(canMakeImages);
+  for (const p of usable) if (p.kind !== 'cli-codex' && IMAGE_MODELS[p.kind]?.length && p.apiKey) add(p, IMAGE_MODELS[p.kind][0], true);
+  for (const p of usable) if (p.kind === 'cli-codex') add(p, 'default', true);
+  return out;
+}
+
+/** The image model agents use now: the chosen one, else the first candidate that has not just failed. */
+export function imageConfig(userId: string): ImageCandidate | null {
+  const list = imageCandidates(userId);
+  if (!list.length) return null;
+  if (!list[0].auto) return list[0];
+  return list.find((c) => !recentFailure(c.provider)) || list[0];
+}
+
+/** Settings → Image generation: what is set up, what works, and what is missing. */
+export async function imageDoctor(userId: string, checkCli: (kind: string, bin: string) => Promise<{ installed: boolean; auth: { ok: boolean | null; detail: string } }>) {
+  const s: ImageSettings = (userSettings(userId) as any).imageGen || {};
+  const list = s.off ? [] : imageCandidates(userId);
+  const chosen = imageConfig(userId);
+  const rows = await Promise.all(list.map(async (c, i) => {
+    let status: 'ready' | 'failing' | 'signed-out' | 'not-installed' = 'ready';
+    let detail = c.provider.kind === 'cli-codex' ? 'Uses your ChatGPT plan · about a minute per image' : `API key set · ${c.model}`;
+    if (c.provider.kind === 'cli-codex') {
+      const st = await checkCli('cli-codex', c.provider.baseUrl).catch(() => null);
+      if (!st?.installed) { status = 'not-installed'; detail = 'Codex CLI is not installed'; }
+      else if (st.auth.ok === false) { status = 'signed-out'; detail = `Not signed in — run \`codex login\` (${st.auth.detail})`; }
+    }
+    const f = recentFailure(c.provider);
+    if (status === 'ready' && f) { status = 'failing'; detail = `Failed ${Math.round((Date.now() - f.at) / 60000)} min ago: ${f.detail}`; }
+    return { order: i + 1, providerId: c.provider.id, name: c.provider.name, kind: c.provider.kind, model: c.model, label: imageModelLabel(c.provider, c.model), auto: !!c.auto, status, detail, inUse: chosen?.provider.id === c.provider.id };
+  }));
+  const kinds = new Set(listProviders(userId).map((p) => p.kind));
+  const tips: string[] = [];
+  if (!rows.some((r) => r.kind !== 'cli-codex')) tips.push('Add an OpenAI, Google Gemini, xAI, OpenRouter or Together key under Providers for fast API image models (gpt-image-1, Imagen, FLUX…).');
+  if (!kinds.has('cli-codex')) tips.push('Connect Codex CLI under Providers to make images with your ChatGPT plan, no key needed.');
+  if (kinds.has('cli-claude') || kinds.has('cli-gemini') || kinds.has('cli-opencode')) tips.push('Claude Code, Gemini CLI and OpenCode cannot make images themselves; their agents still get generate_image through the providers above.');
+  return { mode: s.off ? 'off' : s.providerId ? 'fixed' : 'auto', candidates: rows, tips };
 }
 
 /** How the configured image model is named to agents and in Settings. */
@@ -268,9 +322,25 @@ export function imageToolImpl(userId: string): ToolImpl | null {
         if (path.isAbsolute(rel) || rel.split('/').some((s) => s === '..' || s === '') || !/\.(png|jpe?g|webp)$/i.test(rel)) throw new Error('save_as must be a relative .png/.jpg/.webp path inside the media output folder, without ".."');
         target = path.join(media.outputDir, rel);
       }
-      // Codex thinks before it draws: give it longer.
-      const limit = cfg.provider.kind === 'cli-codex' ? 600_000 : 300_000;
-      const imgs = await makeImages(cfg.provider, cfg.model, prompt, size, n, signal ? AbortSignal.any([signal, AbortSignal.timeout(limit)]) : AbortSignal.timeout(limit));
+      // Automatic choice: when one provider fails, try the next one that can make images.
+      const chain = cfg.auto ? [cfg, ...imageCandidates(userId).filter((c) => c.provider.id !== cfg.provider.id)] : [cfg];
+      let imgs: { b64: string; mime: string }[] = [];
+      let used = cfg;
+      for (let i = 0; i < chain.length; i++) {
+        const c = chain[i];
+        const ms = c.provider.kind === 'cli-codex' ? 600_000 : 300_000;
+        try {
+          imgs = await makeImages(c.provider, c.model, prompt, size, n, signal ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms));
+          used = c;
+          failing.delete(c.provider.id);
+          break;
+        } catch (e: any) {
+          if (signal?.aborted) throw e;
+          markImageFailure(c.provider, String(e?.message || e));
+          if (i === chain.length - 1) throw e;
+          opts?.onLog?.(`${imageModelLabel(c.provider, c.model)} failed (${String(e?.message || e).slice(0, 120)}) — trying ${imageModelLabel(chain[i + 1].provider, chain[i + 1].model)}`);
+        }
+      }
       const saved: string[] = [];
       imgs.forEach((im, i) => {
         if (target) {
@@ -285,8 +355,8 @@ export function imageToolImpl(userId: string): ToolImpl | null {
           if (f) saved.push(path.basename(f));
         }
       });
-      opts?.onLog?.(`Generated ${saved.length} image(s) with ${imageModelLabel(cfg.provider, cfg.model)}`);
-      return { model: imageModelLabel(cfg.provider, cfg.model), images: saved, savedIn: target ? media.outputDir : 'run artifacts (Code tab → Media)' };
+      opts?.onLog?.(`Generated ${saved.length} image(s) with ${imageModelLabel(used.provider, used.model)}`);
+      return { model: imageModelLabel(used.provider, used.model), images: saved, savedIn: target ? media.outputDir : 'run artifacts (Code tab → Media)' };
     },
   };
 }

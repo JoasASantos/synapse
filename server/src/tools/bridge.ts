@@ -6,6 +6,7 @@
  * Each CLI call gets a random token; the stdio server reaches back through /api/bridge/:token/...
  * (localhost only, the token is the only credential and dies with the call).
  */
+import { isLocalRequest } from '../remote.ts';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { Router } from 'express';
@@ -57,7 +58,8 @@ function localOnly(ip: string | undefined) {
 export const bridgeRoutes = Router();
 
 bridgeRoutes.use('/bridge/:token', (req, res, next) => {
-  if (!localOnly(req.socket.remoteAddress) || !sessions.has(req.params.token)) return void res.status(404).json({ error: 'Not found' });
+  // Only the CLI process on this machine (never through a tunnel), with the run's secret token.
+  if (!localOnly(req.socket.remoteAddress) || !isLocalRequest(req) || !sessions.has(req.params.token)) return void res.status(404).json({ error: 'Not found' });
   next();
 });
 

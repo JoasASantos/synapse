@@ -2,6 +2,7 @@
  * The Terminal tab: a shell on the machine Synapse runs on, opened in the folder the run works in.
  * Only for a person at that machine (loopback connection) who may run programs on the host.
  */
+import { isLocalRequest } from '../remote.ts';
 import type { Server } from 'node:http';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
@@ -64,7 +65,7 @@ export function attachTerminal(server: Server) {
     const url = new URL(req.url || '/', `http://${req.headers.host}`);
     if (url.pathname !== '/ws/terminal') return;
     const uid = verifyToken(url.searchParams.get('token') || '');
-    const local = /^(::1|127\.|::ffff:127\.)/.test(req.socket.remoteAddress || '');
+    const local = isLocalRequest(req);
     const refuse = (code: number, why: string) => {
       socket.write(`HTTP/1.1 ${code} ${why}\r\nConnection: close\r\n\r\n`);
       socket.destroy();

@@ -1,4 +1,5 @@
 /** MCP servers, the media pipeline's status, and binary artifacts. */
+import { isLocalRequest } from '../remote.ts';
 import express, { Router } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -9,7 +10,8 @@ import { hostExecAllowed, isOwner, userIdOf, verifyUrl } from '../security.ts';
 import { artifactRow, artifactsOfProject, artifactsOfRun, artifactsOfSession, removeArtifact } from '../engine/artifacts.ts';
 import { createServer, deleteServer, disconnectOAuth, finishOAuth, getServer, listServers, MCP_PRESETS, publicServer, refreshTools, startOAuth, updateServer } from '../tools/mcp.ts';
 import { mediaStatus } from '../tools/media.ts';
-import { canMakeImages, IMAGE_MODELS, imageModelLabel, imageConfig, makeImages } from '../tools/image.ts';
+import { canMakeImages, IMAGE_MODELS, imageCandidates, imageDoctor, imageModelLabel, imageConfig, makeImages, markImageFailure } from '../tools/image.ts';
+import { cliStatus } from '../providers/cli.ts';
 import { listProviders } from '../providers/registry.ts';
 import { saveInlineMedia } from '../engine/artifacts.ts';
 
@@ -165,12 +167,24 @@ mcpRoutes.get('/image/options', (req, res) => {
     current: cfg ? { providerId: cfg.provider.id, model: cfg.model, size: cfg.size, auto: !!cfg.auto, label: imageModelLabel(cfg.provider, cfg.model), subscription: cfg.provider.kind === 'cli-codex' } : null,
   });
 });
+/** Image doctor: every way this account can make images, checked now, in the order Automatic tries them. */
+mcpRoutes.get('/image/doctor', wrap(async (req, res) => {
+  res.json(await imageDoctor(userIdOf(req), (kind, bin) => cliStatus(kind, bin)));
+}));
 /** Try the configured image model with a prompt; the image becomes an artifact with no run. */
 mcpRoutes.post('/image/test', wrap(async (req, res) => {
   const uid = userIdOf(req);
   const cfg = imageConfig(uid);
   if (!cfg) return res.status(400).json({ error: 'No image provider: connect Codex CLI or an API provider with image models' });
-  const imgs = await makeImages(cfg.provider, cfg.model, 'A small lighthouse on a cliff at dusk, cinematic, minimal', '1024x1024', 1, AbortSignal.timeout(cfg.provider.kind === 'cli-codex' ? 600_000 : 180_000));
+  const pid = typeof req.body?.providerId === 'string' ? req.body.providerId : null;
+  const target = pid ? imageCandidates(uid).find((c) => c.provider.id === pid) || cfg : cfg;
+  let imgs;
+  try {
+    imgs = await makeImages(target.provider, target.model, 'A small lighthouse on a cliff at dusk, cinematic, minimal', '1024x1024', 1, AbortSignal.timeout(target.provider.kind === 'cli-codex' ? 600_000 : 180_000));
+  } catch (e: any) {
+    markImageFailure(target.provider, String(e?.message || e));
+    throw e;
+  }
   saveInlineMedia({ userId: uid, base64: imgs[0].b64, mime: imgs[0].mime, hint: 'image-test', source: 'image' });
   res.json({ ok: true, preview: `data:${imgs[0].mime};base64,${imgs[0].b64}` });
 }));
@@ -188,7 +202,7 @@ mcpRoutes.post('/artifacts/:id/reveal', wrap(async (req, res) => {
   const uid = userIdOf(req);
   const r = get('SELECT path, name FROM artifacts WHERE id=? AND user_id=?', String(req.params.id), uid);
   if (!r) return res.status(404).json({ error: 'Not found' });
-  const local = /^(::1|127\.|::ffff:127\.)/.test(req.socket.remoteAddress || '');
+  const local = isLocalRequest(req);
   if (!local || !hostExecAllowed(uid)) return res.status(403).json({ error: 'Opening folders works only on the computer Synapse runs on' });
   const root = req.body?.target === 'root';
   // The run's folder: the file's path without its run-relative name (canal-dark/ep/x.mp4 → the output folder).

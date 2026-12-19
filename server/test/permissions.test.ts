@@ -97,3 +97,41 @@ console.log(JSON.stringify({ type: 'result', result: 'ok' }));
   assert.ok(!full.argv.includes('--tools'), 'every built-in tool, Bash included');
   assert.ok(full.logs.some((m: string) => /Full machine access is on/.test(m)));
 });
+
+test('a schedule page lists every run it made, newest first, and its approval mode', async () => {
+  const graph = { nodes: [{ id: 't', type: 'trigger', position: { x: 0, y: 0 }, data: { mode: 'schedule', schedule: { every: 'daily', time: '09:00' }, input: 'Brief me' } }], edges: [] };
+  run("INSERT INTO workflows (id,user_id,name,graph_json,webhook_token,created_at,updated_at) VALUES ('w_sched','u_own','Daily brief',?,'tok2',0,0)", JSON.stringify(graph));
+  run("INSERT INTO runs (id,user_id,workflow_id,workflow_name,trigger,status,graph_json,started_at,finished_at) VALUES ('r1','u_own','w_sched','Daily brief','schedule','completed','{}',1000,2000), ('r2','u_own','w_sched','Daily brief','manual','failed','{}',3000,4000)");
+  const d = (await call('GET', '/schedules/w_sched', 'u_own')).body;
+  assert.deepEqual(d.runs.map((r: any) => [r.id, r.status, r.trigger]), [['r2', 'failed', 'manual'], ['r1', 'completed', 'schedule']]);
+  assert.equal(d.mode, 'manual');
+  assert.equal((await call('GET', '/schedules/w_sched', 'u_oth')).status, 404);
+  assert.deepEqual((await call('PUT', '/workflows/w_sched/mode', 'u_own', { mode: 'auto' })).body, { mode: 'auto' });
+  assert.equal((await call('GET', '/schedules/w_sched', 'u_own')).body.mode, 'auto');
+});
+
+test('requests through a tunnel never count as this machine', async () => {
+  const { isLocalRequest, getRemotePort } = await import('../src/remote.ts');
+  const REMOTE_PORT = getRemotePort();
+  const req = (o: { port?: number; ip?: string; host?: string; headers?: Record<string, string> }) =>
+    ({ socket: { localPort: o.port ?? 8787, remoteAddress: o.ip ?? '127.0.0.1' }, headers: { host: o.host ?? '127.0.0.1:8787', ...o.headers } }) as any;
+  assert.equal(isLocalRequest(req({})), true);
+  assert.equal(isLocalRequest(req({ host: 'localhost:5173' })), true);
+  assert.equal(isLocalRequest(req({ port: REMOTE_PORT })), false, 'the tunnel port');
+  assert.equal(isLocalRequest(req({ ip: '192.168.0.5' })), false);
+  assert.equal(isLocalRequest(req({ headers: { 'x-forwarded-for': '8.8.8.8' } })), false);
+  assert.equal(isLocalRequest(req({ headers: { 'cf-connecting-ip': '8.8.8.8' } })), false);
+  assert.equal(isLocalRequest(req({ host: 'abc.trycloudflare.com' })), false);
+  assert.equal(isLocalRequest(req({ host: 'mac.tail1234.ts.net' })), false);
+  // Starting a tunnel needs the owner, on this machine.
+  assert.equal((await call('POST', '/remote/start', 'u_oth', { kind: 'ngrok' })).status, 403);
+  const server = express().use(express.json()).use(api).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const r = await fetch(`http://127.0.0.1:${(server.address() as any).port}/remote/start`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + signToken('u_own'), 'x-forwarded-for': '8.8.8.8' }, body: JSON.stringify({ kind: 'ngrok' }) });
+    assert.equal(r.status, 403);
+    assert.match((await r.json()).error, /machine Synapse runs on/);
+  } finally {
+    server.close();
+  }
+});

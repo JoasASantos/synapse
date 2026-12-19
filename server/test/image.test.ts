@@ -36,3 +36,28 @@ test('with nothing chosen, images come from the Codex subscription', async () =>
   run("UPDATE users SET settings_json=? WHERE id='u_img'", JSON.stringify({ imageGen: { off: true } }));
   assert.equal(imageConfig('u_img'), null);
 });
+
+test('automatic image generation moves to the next provider when one fails, and the doctor shows it', async () => {
+  const http = await import('node:http');
+  const { encrypt } = await import('../src/security.ts');
+  const { imageToolImpl, imageDoctor } = await import('../src/tools/image.ts');
+  const srv = http.createServer((_q, r) => { r.writeHead(500, { 'content-type': 'application/json' }); r.end('{"error":{"message":"quota exceeded"}}'); }).listen(0, '127.0.0.1');
+  await new Promise((r) => srv.once('listening', r));
+  try {
+    run("UPDATE users SET settings_json='{}' WHERE id='u_img'");
+    run("INSERT INTO providers(id,user_id,name,kind,base_url,api_key_enc,models_json,created_at) VALUES('p_oai','u_img','OpenAI','openai',?,?,'[]',-1)", `http://127.0.0.1:${(srv.address() as any).port}/v1`, encrypt('sk-test'));
+    const before = await imageDoctor('u_img', async () => ({ installed: true, auth: { ok: true, detail: 'ok' } }));
+    assert.deepEqual(before.candidates.map((c: any) => [c.kind, c.inUse]), [['openai', true], ['cli-codex', false]]);
+    const logs: string[] = [];
+    const tool = imageToolImpl('u_img')!;
+    const out: any = await tool.run({ prompt: 'a boat' }, undefined, { userId: 'u_img', onLog: (m: string) => logs.push(m) } as any);
+    assert.match(out.model, /Codex/);
+    assert.ok(logs.some((l) => /failed .*quota exceeded.*trying/i.test(l)));
+    // The failing provider is skipped by the next automatic pick, and the doctor says why.
+    const after = await imageDoctor('u_img', async () => ({ installed: true, auth: { ok: true, detail: 'ok' } }));
+    assert.equal(after.candidates.find((c: any) => c.kind === 'openai').status, 'failing');
+    assert.equal(after.candidates.find((c: any) => c.kind === 'cli-codex').inUse, true);
+  } finally {
+    srv.close();
+  }
+});

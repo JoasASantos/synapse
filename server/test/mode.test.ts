@@ -48,3 +48,21 @@ test('a task from the extension tells the planner which tab it came from', () =>
   assert.match(c, /use_tab/);
   assert.match(c, /https:\/\/news\.example\/a/);
 });
+
+test('remote approval: a link decides the waiting step; GET only shows the question', async () => {
+  const { __openTokens, approvalPage, decideByToken } = await import('../src/engine/remote-approval.ts');
+  sqlRun("UPDATE sessions SET mode='manual' WHERE id='s_m'");
+  sqlRun("UPDATE users SET settings_json=? WHERE id='u_m'", JSON.stringify({ remoteApprovals: true }));
+  const id = startRun({ userId: 'u_m', sessionId: 's_m', graph, workflowName: 'Publish flow', input: '', trigger: 'chat' });
+  await wait(id, (s) => s === 'waiting');
+  for (let i = 0; i < 40 && !__openTokens().length; i++) await new Promise((r) => setTimeout(r, 25));
+  const [token] = __openTokens();
+  assert.ok(token);
+  assert.match(approvalPage(token), /Publish\?/);
+  assert.equal(getLiveRun(id)!.state.status, 'waiting', 'showing the page decides nothing');
+  assert.equal(decideByToken('wrong', true, 'test').ok, false);
+  assert.equal(decideByToken(token, false, 'test').ok, true);
+  const st = await wait(id, (s) => s === 'completed');
+  assert.equal(st.nodes.ok.branch, 'rejected');
+  assert.equal(decideByToken(token, true, 'test').ok, false, 'a link works once');
+});
