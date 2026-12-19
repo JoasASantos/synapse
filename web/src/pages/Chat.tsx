@@ -326,7 +326,7 @@ export function ChatPage() {
     try {
       switch (cmd.name) {
         case 'help':
-          say(['**Commands**', '', ...CHAT_COMMANDS.map((c) => `- \`${c.usage || '/' + c.name}\` — ${c.description}`), '', `Permissions here: **${access === 'full' ? 'whole machine' : 'project'}**. Type \`/\` to see skills too.`].join('\n'), content);
+          say(['**Commands**', '', ...CHAT_COMMANDS.map((c) => `- \`${c.usage || '/' + c.name}\` — ${c.description}`), '', `Permissions here: **${access === 'full' ? 'whole machine' : 'project'}**. Type \`/\` to see skills too.`, '', 'Full guide and tutorials: [Synapse Docs](/docs/commands).'].join('\n'), content);
           return true;
         case 'permissions': {
           const want = cmd.arg ? accessArg(cmd.arg) : null;

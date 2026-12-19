@@ -1,5 +1,5 @@
 import clsx from 'clsx';
-import { BarChart3, Blocks, Boxes, History, LogOut, MessageSquarePlus, Plug, Settings, Workflow, Sparkles, CalendarClock } from 'lucide-react';
+import { BarChart3, Blocks, Boxes, History, LogOut, MessageSquarePlus, Plug, Settings, Workflow, Sparkles, CalendarClock, BookOpen } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { NavLink, useNavigate } from 'react-router-dom';
 import { useApp } from '@/lib/store';
@@ -16,6 +16,7 @@ const NAV = [
   { to: '/providers', label: 'Providers', icon: Plug },
   { to: '/mcp', label: 'MCP servers', icon: Blocks },
   { to: '/settings', label: 'Settings', icon: Settings },
+  { to: '/docs', label: 'Docs', icon: BookOpen },
 ];
 
 export function Shell({ children }: { children: ReactNode }) {

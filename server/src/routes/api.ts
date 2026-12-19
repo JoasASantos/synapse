@@ -1,3 +1,4 @@
+import { askContext } from '../engine/ask-context.ts';
 import { execFileSync } from 'node:child_process';
 import express, { Router, type Request, type Response } from 'express';
 import crypto from 'node:crypto';
@@ -1359,7 +1360,8 @@ async function processMessage(uid: string, sid: string, b: MessageInput, out?: (
       );
     }
     if (refsBlock) parts.push(`The user referenced earlier work with @ — use it:\n${refsBlock}`);
-    const lastReport = lastRunReport(s.id);
+    // Ask mode looks things up (every workflow, full step results, files the question names); plan mode gets the summary.
+    const lastReport = b.mode === 'ask' ? askContext(uid, s.id, b.content) : lastRunReport(s.id);
     if (lastReport) parts.push(lastReport);
     if (files.length) parts.push(`${attachmentsBlock(files, 24_000)}\n\n(The full attachments are passed to the workflow as part of its input; design steps that use them.)`);
     const message = parts.length ? `${parts.join('\n\n---\n\n')}\n\n---\n\n${b.content}` : b.content;

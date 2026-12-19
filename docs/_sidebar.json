@@ -1,0 +1,42 @@
+[
+  {
+    "title": "Get started",
+    "pages": [
+      { "file": "index.md", "title": "Overview" },
+      { "file": "getting-started.md", "title": "Getting started" }
+    ]
+  },
+  {
+    "title": "Using Synapse",
+    "pages": [
+      { "file": "chat.md", "title": "The chat" },
+      { "file": "commands.md", "title": "Chat commands" },
+      { "file": "workflows.md", "title": "Workflows" },
+      { "file": "runs.md", "title": "Runs and results" },
+      { "file": "schedules.md", "title": "Schedules and webhooks" }
+    ]
+  },
+  {
+    "title": "Tools & integrations",
+    "pages": [
+      { "file": "tools.md", "title": "Agent tools" },
+      { "file": "skills.md", "title": "Skills" },
+      { "file": "mcp.md", "title": "MCP servers" },
+      { "file": "browser-extension.md", "title": "Browser extension" },
+      { "file": "remote-and-notifications.md", "title": "Remote access and notifications" }
+    ]
+  },
+  {
+    "title": "Administration",
+    "pages": [
+      { "file": "permissions-and-security.md", "title": "Permissions and security" },
+      { "file": "updates.md", "title": "Updates" }
+    ]
+  },
+  {
+    "title": "Reference",
+    "pages": [
+      { "file": "troubleshooting.md", "title": "Troubleshooting" }
+    ]
+  }
+]

@@ -5,6 +5,7 @@ import { useApp } from './lib/store';
 import { Shell } from './components/Shell';
 import { Toaster, Spinner } from './components/ui';
 import { LoginPage } from './pages/Login';
+import { DocsPage } from './pages/Docs';
 import { ChatPage } from './pages/Chat';
 import { WorkflowsPage } from './pages/Workflows';
 import { EditorPage } from './pages/Editor';
@@ -50,6 +51,8 @@ export function App() {
     <BrowserRouter>
       <Routes>
         <Route path="/login" element={<LoginPage />} />
+        <Route path="/docs" element={<DocsPage />} />
+        <Route path="/docs/:page" element={<DocsPage />} />
         <Route element={<Protected />}>
           <Route path="/" element={<Navigate to="/chat" replace />} />
           <Route path="/chat" element={<ChatPage />} />

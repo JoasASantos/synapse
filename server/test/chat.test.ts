@@ -120,3 +120,27 @@ test('authenticated Settings download contains a complete browser extension', as
     assert.ok(zip.file(path), `Missing ${path}`);
   }
 });
+
+test('ask mode lookup: finds workflows the question names and reads files it names', async () => {
+  const { askContext, namesWorkflow } = await import('../src/engine/ask-context.ts');
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { run: q } = await import('../src/db.ts');
+  assert.equal(namesWorkflow('como foi o top 10 malwares?', 'Papo de Cyber – Top 10 Malwares Mais Mortais (Parte 1)'), true);
+  assert.equal(namesWorkflow('pesquisa do notpetya maersk deu certo?', 'Pesquisa NotPetya × Maersk'), true);
+  assert.equal(namesWorkflow('quais workflows eu tenho?', 'Pesquisa NotPetya × Maersk'), false);
+  q("INSERT INTO users (id,email,name,password_hash,created_at) VALUES ('u_ask','ask@t','A','x',0)");
+  q("INSERT INTO sessions (id,user_id,title,created_at,updated_at) VALUES ('s_ask','u_ask','t',0,0)");
+  const g = { nodes: [{ id: 't', type: 'trigger', position: { x: 0, y: 0 }, data: {} }, { id: 'w', type: 'agent', position: { x: 0, y: 0 }, data: { label: 'Writer' } }], edges: [] };
+  q("INSERT INTO workflows (id,user_id,name,graph_json,webhook_token,created_at,updated_at) VALUES ('wf_ask','u_ask','Relatório Semanal de Vendas',?,'tok',0,0)", JSON.stringify(g));
+  q("INSERT INTO runs (id,user_id,workflow_id,workflow_name,status,graph_json,state_json,started_at,trigger,input) VALUES ('r_ask','u_ask','wf_ask','Relatório Semanal de Vendas','completed',?,?,1,'manual','')", JSON.stringify(g), JSON.stringify({ nodes: { w: { status: 'done', output: 'Vendas subiram 12%.' } } }));
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ask-')), 'resumo.md');
+  fs.writeFileSync(file, 'Resumo completo: região Sul liderou.');
+  q("INSERT INTO artifacts (id,user_id,run_id,name,path,mime,size,created_at) VALUES ('a_ask','u_ask','r_ask','resumo.md',?,'text/markdown',40,0)", file);
+  const ctx = askContext('u_ask', 's_ask', 'o que diz o resumo do relatório semanal de vendas?');
+  assert.match(ctx, /Relatório Semanal de Vendas — 1 steps/);
+  assert.match(ctx, /Vendas subiram 12%/);
+  assert.match(ctx, /região Sul liderou/);
+  assert.doesNotMatch(askContext('u_ask', 's_ask', 'oi'), /região Sul/, 'files are read only when named');
+});

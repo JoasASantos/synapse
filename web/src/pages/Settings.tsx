@@ -238,7 +238,7 @@ export function SettingsPage({ initialTab }: { initialTab?: SettingsTab } = {}) 
           )}
 
           {tab === 'updates' && (
-            <Section title="Updates" sub="Check for new Synapse releases on GitHub. When a new version is available, a popup will appear every 3 days until you update or skip it.">
+            <Section title="Updates" sub="Synapse checks GitHub for new releases every 6 hours, including a release re-published on a newer commit. Later hides the notice for 3 days; Skip hides that release.">
               <UpdateCheckButton />
             </Section>
           )}
