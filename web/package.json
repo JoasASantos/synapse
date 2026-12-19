@@ -21,6 +21,8 @@
     "@fontsource-variable/jetbrains-mono": "^5.3.1",
     "@lobehub/icons-static-svg": "^1.107.0",
     "@monaco-editor/react": "^4.7.0",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
     "@xyflow/react": "^13.0.3",
     "clsx": "^2.1.1",
     "lucide-react": "^1.89.0",

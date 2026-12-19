@@ -1,5 +1,5 @@
 import clsx from 'clsx';
-import { Bot, Code2, FolderOpen, Check, ChevronRight, Copy, Download, FileText, Globe, ListTree, Loader2, Square, Terminal, Coins, X, Hand } from 'lucide-react';
+import { Bot, Code2, FolderOpen, Check, ChevronRight, Copy, Download, FileText, Globe, ListTree, Loader2, Square, Terminal, SquareTerminal, Coins, X, Hand } from 'lucide-react';
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { bundleHtml, extractHtml } from '@shared/reducer.ts';
 import { CodeTab, useRunFiles } from './code/CodeTab';
@@ -9,9 +9,10 @@ import type { Graph, GraphNode, NodeRunState, RunState } from '@/lib/types';
 import { NODE_META, TOOL_ICONS } from '@/canvas/meta';
 import { BrowserPreview } from './BrowserPreview';
 import { FilesTab } from './FilesTab';
+import { TerminalTab } from './TerminalTab';
 import { Button, Markdown, StatusBadge, toast } from './ui';
 
-export type RunTab = 'output' | 'preview' | 'files' | 'code' | 'agents' | 'logs' | 'tokens';
+export type RunTab = 'output' | 'preview' | 'files' | 'code' | 'agents' | 'logs' | 'tokens' | 'terminal';
 
 export function useNow(active: boolean) {
   const [now, setNow] = useState(Date.now());
@@ -59,8 +60,8 @@ export function RunHeader({ run, runId, title, extra }: { run: RunState; runId: 
       </span>
       <div className="ml-auto flex items-center gap-2">
         {extra}
-        {live && (
-          <Button size="sm" variant="danger" icon={<Square className="size-3" />} onClick={() => api.post(`/runs/${runId}/cancel`).catch((e) => toast(e.message, 'error'))}>
+        {(live || (run.status === 'failed' && /resumes this run by itself/.test(run.error || ''))) && (
+          <Button size="sm" variant="danger" icon={<Square className="size-3" />} onClick={() => api.post(`/runs/${runId}/cancel`).catch((e) => toast(e.message, 'error'))} title={live ? undefined : 'Call off the automatic resume'}>
             Stop
           </Button>
         )}
@@ -106,7 +107,13 @@ export function RunPanel({
     { key: 'agents', label: 'Steps', icon: ListTree },
     { key: 'logs', label: 'Logs', icon: Terminal },
     { key: 'tokens', label: 'Tokens', icon: Coins },
+    { key: 'terminal', label: 'Terminal', icon: SquareTerminal, hidden: !runId },
   ];
+  // The terminal stays open in the background once started, so switching tabs keeps its shell and history.
+  const [termOpened, setTermOpened] = useState<string | null>(null);
+  useEffect(() => {
+    if (tab === 'terminal' && runId) setTermOpened(runId);
+  }, [tab, runId]);
 
   return (
     <div className="flex flex-col h-full min-h-0">
@@ -139,8 +146,13 @@ export function RunPanel({
         </div>
       )}
 
-      <div className={clsx('flex-1 min-h-0', tab === 'code' || tab === 'files' ? 'overflow-hidden' : 'overflow-auto')}>
-        {!run || !graph ? (
+      {runId && termOpened === runId && (
+        <div className={clsx('flex-1 min-h-0', tab !== 'terminal' && 'hidden')}>
+          <TerminalTab runId={runId} visible={tab === 'terminal'} />
+        </div>
+      )}
+      <div className={clsx('flex-1 min-h-0', tab === 'code' || tab === 'files' ? 'overflow-hidden' : 'overflow-auto', tab === 'terminal' && 'hidden')}>
+        {tab === 'terminal' ? null : !run || !graph ? (
           <div className="h-full grid place-items-center text-[13px] text-ink-400">No run selected</div>
         ) : tab === 'output' ? (
           <OutputTab run={run} graph={graph} />

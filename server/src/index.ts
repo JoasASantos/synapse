@@ -6,6 +6,7 @@ import { attachBrowserBridge } from './browser-bridge.ts';
 import { ensureAdmin } from './bootstrap.ts';
 import { run as sqlRun } from './db.ts';
 import { resumeInterruptedRuns } from './engine/executor.ts';
+import { attachTerminal } from './terminal/terminal.ts';
 import { startScheduler } from './engine/scheduler.ts';
 import { api } from './routes/api.ts';
 
@@ -48,6 +49,7 @@ for (const sig of ['SIGTERM', 'SIGINT'] as const)
 
 const server = http.createServer(app);
 attachBrowserBridge(server);
+attachTerminal(server);
 
 server.listen(port, host, () => {
   console.log(`⚡ Synapse API listening on http://${host}:${port}`);
