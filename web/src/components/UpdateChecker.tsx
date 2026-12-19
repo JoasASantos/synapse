@@ -13,11 +13,19 @@ interface ReleaseInfo {
 interface UpdateState {
   current: string;
   latest: ReleaseInfo | null;
+  /** From the server: a newer version, or the same version with commits this copy lacks (a release re-tagged). */
+  available?: boolean;
+  behindBy?: number | null;
   error?: string;
 }
 
+/** Whether there is something to install; older servers don't send `available`. */
+const hasNew = (u: UpdateState | null) => !!u?.latest && (u.available ?? semverGt(u.latest.version, u.current));
+/** Snooze/skip are remembered per release *and* per commit, so a re-tagged release asks again. */
+const releaseKey = (u: UpdateState) => `${u.latest?.version}:${u.behindBy ?? 0}`;
+
 const STORAGE_KEY = 'synapse.update';
-const CHECK_INTERVAL = 3 * 24 * 60 * 60 * 1000; // 3 days
+const CHECK_INTERVAL = 6 * 60 * 60 * 1000; // 6 hours (the server caches GitHub's answer for an hour)
 const SNOOZE_INTERVAL = 3 * 24 * 60 * 60 * 1000; // 3 days
 
 function semverGt(a: string, b: string): boolean {
@@ -38,11 +46,26 @@ function formatDate(iso: string): string {
   }
 }
 
+const plain = (t: string) => t.replace(/\*\*|__|`/g, '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').trim();
+const clip = (t: string, n = 150) => (t.length > n ? t.slice(0, n - 1).replace(/\s+\S*$/, '') + '…' : t);
+
+/**
+ * The release notes as a few readable lines: one per section ("### Title — what it does"), or the top-level
+ * bullets when the notes have no sections. Nested bullets and fragments are left out.
+ */
 function parseChangelog(body: string): string[] {
+  const sections = body.split(/^#{2,4}\s+/m).slice(1).map((sec) => {
+    const [title, ...rest] = sec.split('\n');
+    const first = rest.map((l) => l.trim()).find((l) => l && !l.startsWith('#') && !/^full changelog/i.test(l)) || '';
+    const lead = plain(first.replace(/^[-*]\s+/, '')).split(/(?<=[.!?])\s/)[0];
+    return { title: plain(title), lead };
+  }).filter((x) => x.title && !/^(synapse v|full changelog)/i.test(x.title));
+  if (sections.length >= 2) return sections.slice(0, 8).map((x) => clip(x.lead ? `${x.title} — ${x.lead}` : x.title));
   return body
     .split('\n')
-    .filter((l) => /^[-*]\s/.test(l.trim()))
-    .map((l) => l.trim().replace(/^[-*]\s+/, ''))
+    .filter((l) => /^[-*]\s/.test(l))
+    .map((l) => clip(plain(l.replace(/^[-*]\s+/, ''))))
+    .filter((l) => l.length > 20)
     .slice(0, 8);
 }
 
@@ -87,13 +110,13 @@ export function UpdateChecker() {
     try {
       const data = await api.get<UpdateState>(`/update/check${force ? '?force=1' : ''}`);
       setUpdate(data);
-      if (data.latest && semverGt(data.latest.version, data.current)) {
+      if (hasNew(data)) {
         const stored = localStorage.getItem(STORAGE_KEY);
         if (stored) {
           try {
             const s = JSON.parse(stored);
-            if (s.snoozedUntil && Date.now() < s.snoozedUntil && s.version === data.latest.version) return;
-            if (s.dismissed === data.latest.version) return;
+            if (s.snoozedUntil && Date.now() < s.snoozedUntil && s.version === releaseKey(data)) return;
+            if (s.dismissed === releaseKey(data)) return;
           } catch {}
         }
         setShowPopup(true);
@@ -139,7 +162,7 @@ export function UpdateChecker() {
       localStorage.setItem(STORAGE_KEY, JSON.stringify({
         lastCheck: Date.now(),
         snoozedUntil: Date.now() + SNOOZE_INTERVAL,
-        version: update.latest.version,
+        version: releaseKey(update),
       }));
     }
     setShowPopup(false);
@@ -149,7 +172,7 @@ export function UpdateChecker() {
     if (update?.latest) {
       localStorage.setItem(STORAGE_KEY, JSON.stringify({
         lastCheck: Date.now(),
-        dismissed: update.latest.version,
+        dismissed: releaseKey(update),
       }));
     }
     setShowPopup(false);
@@ -194,6 +217,7 @@ export function UpdateChecker() {
             <div className="flex items-center gap-2 rounded-lg bg-white/[0.04] border border-white/[0.06] px-3 py-1.5">
               <span className="text-[12px] text-ink-400">Current</span>
               <span className="text-[13px] font-mono font-medium text-ink-200">v{update.current}</span>
+              {update.current === update.latest.version && !!update.behindBy && <span className="text-[11px] text-ink-500">{update.behindBy} commit{update.behindBy > 1 ? 's' : ''} behind</span>}
             </div>
             <svg className="size-4 text-ink-500" viewBox="0 0 16 16" fill="none"><path d="M3 8h10m0 0L9 4m4 4L9 12" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /></svg>
             <div className="flex items-center gap-2 rounded-lg bg-lav-500/10 border border-lav-400/20 px-3 py-1.5">
@@ -301,7 +325,7 @@ export function UpdateCheckButton() {
     }
   };
 
-  const hasUpdate = result?.latest && semverGt(result.latest.version, result.current);
+  const hasUpdate = hasNew(result);
 
   return (
     <div className="space-y-3">

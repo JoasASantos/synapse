@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import express, { Router, type Request, type Response } from 'express';
 import crypto from 'node:crypto';
 import path from 'node:path';
@@ -1505,12 +1506,48 @@ const currentVersion = (): string => {
 };
 const UPDATE_STATUS = path.join(ROOT_DIR, 'data', 'update-status.json');
 
-let cachedRelease: { version: string; tag: string; url: string; body: string; publishedAt: string; checkedAt: number } | null = null;
+let cachedRelease: { version: string; tag: string; url: string; body: string; publishedAt: string; checkedAt: number; sha?: string; behindBy?: number; head?: string } | null = null;
+
+const semverGt = (a: string, b: string) => {
+  const pa = a.split('.').map(Number), pb = b.split('.').map(Number);
+  for (let i = 0; i < 3; i++) if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) > (pb[i] || 0);
+  return false;
+};
+const localHead = (): string | null => {
+  try {
+    return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: ROOT_DIR, encoding: 'utf8', timeout: 5000 }).trim();
+  } catch { return null; }
+};
+/**
+ * How many commits the latest release has that this copy lacks, through GitHub's compare (no local fetch).
+ * Catches a release whose tag moved to a newer commit under the same version number. null when unknown
+ * (no git, a local commit GitHub doesn't have, offline).
+ */
+async function commitsBehind(head: string | null, tag: string): Promise<number | null> {
+  if (!head) return null;
+  try {
+    const r = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/compare/${head}...${encodeURIComponent(tag)}`, {
+      headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'SynapseUpdater/1.0' },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!r.ok) return null;
+    const d: any = await r.json();
+    return d.status === 'ahead' || d.status === 'diverged' ? Number(d.ahead_by) || 0 : 0;
+  } catch { return null; }
+}
+const updateOut = () => {
+  const current = currentVersion();
+  const l = cachedRelease;
+  if (!l) return { current, latest: null };
+  const available = semverGt(l.version, current) || (l.version === current && (l.behindBy || 0) > 0);
+  return { current, latest: l, available, behindBy: l.behindBy ?? null };
+};
 
 api.get('/update/check', wrap(async (req, res) => {
   const force = req.query.force === '1';
-  if (cachedRelease && !force && Date.now() - cachedRelease.checkedAt < 3600_000) {
-    return res.json({ current: currentVersion(), latest: cachedRelease });
+  // The cache is dropped as soon as this copy changes (an update was applied).
+  if (cachedRelease && !force && Date.now() - cachedRelease.checkedAt < 3600_000 && cachedRelease.head === localHead()) {
+    return res.json(updateOut());
   }
   try {
     const r = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
@@ -1528,7 +1565,11 @@ api.get('/update/check', wrap(async (req, res) => {
       publishedAt: data.published_at,
       checkedAt: Date.now(),
     };
-    res.json({ current: currentVersion(), latest: cachedRelease });
+    const head = localHead();
+    cachedRelease.head = head || undefined;
+    const behind = await commitsBehind(head, data.tag_name);
+    if (behind !== null) cachedRelease.behindBy = behind;
+    res.json(updateOut());
   } catch (e: any) {
     res.json({ current: currentVersion(), latest: null, error: e.message });
   }
