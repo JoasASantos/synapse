@@ -36,6 +36,8 @@ export interface WorkerState {
 
 export interface NodeRunState {
   kept?: boolean;
+  /** Times this step was cut off mid-way and picked up again by an automatic resume. */
+  interruptions?: number;
   resumeText?: string;
   resumed?: { completed: number; reused: number };
   status: NodeStatus;
@@ -68,6 +70,8 @@ export interface RunState {
   output?: string;
   html?: string;
   logs: { ts: number; level: 'info' | 'warn' | 'error'; message: string; nodeId?: string }[];
+  /** Running time used so far across automatic resumes (time spent waiting for an approval excluded). */
+  activeMs?: number;
 }
 
 export type RunEvent =
@@ -234,7 +238,11 @@ export function applyEvent(s: RunState, e: RunEvent): RunState {
       break;
     case 'log':
       s.logs.push({ ts: e.ts, level: e.level, message: e.message, nodeId: e.nodeId });
-      if (s.logs.length > 500) s.logs.shift();
+      if (s.logs.length > 500) {
+        // Drop the oldest info line first: warnings and errors explain what happened to a long run.
+        const i = s.logs.findIndex((l) => l.level === 'info');
+        s.logs.splice(i >= 0 && i < s.logs.length - 1 ? i : 0, 1);
+      }
       break;
   }
   return s;

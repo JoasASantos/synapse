@@ -19,6 +19,9 @@ import { registerArtifact, snapshotMedia } from '../engine/artifacts.ts';
 import type { ToolImpl, ToolRunOpts } from './index.ts';
 
 export const MEDIA_TOOL = 'run_media_pipeline';
+
+/** A progress line: ffmpeg's frame=/size= status or a tqdm-style percentage bar. */
+export const PROGRESS_LINE = /^(frame=\s*\d|size=\s*\d.*time=)|\d{1,3}%\|/;
 const args2text = (p: { argv: string[] }) => p.argv.filter((x) => !x.endsWith('.py') || !x.includes('/')).join(' ');
 
 export interface MediaSettings {
@@ -261,13 +264,21 @@ function runProgram(userId: string, a: Record<string, any>, signal?: AbortSignal
     let tail = '';
     let pending = '';
     let lastFlush = 0;
+    let lastProgress = 0;
     const flush = (force = false) => {
       if (!pending || (!force && Date.now() - lastFlush < 1500)) return;
       lastFlush = Date.now();
       const lines = pending.split(/\r?\n|\r/).map((l) => l.trim()).filter(Boolean);
       pending = '';
-      // ffmpeg rewrites its progress line with \r: keep only the latest few lines per flush.
-      for (const l of lines.slice(-4)) opts?.onLog?.(l.slice(0, 300));
+      // ffmpeg rewrites its progress line with \r: keep only the latest few lines per flush. Progress lines
+      // (ffmpeg frame=/size=, tqdm bars) go to the run log at most every 20 s so they don't push out the rest.
+      for (const l of lines.slice(-4)) {
+        if (PROGRESS_LINE.test(l)) {
+          if (!force && Date.now() - lastProgress < 20_000) continue;
+          lastProgress = Date.now();
+        }
+        opts?.onLog?.(l.slice(0, 300));
+      }
     };
     const take = (d: Buffer) => {
       const s = d.toString('utf8');
@@ -341,6 +352,7 @@ export function mediaToolImpl(userId: string): ToolImpl | null {
         `Paths outside the output folder or the script folders are refused. New video/audio/image files are saved as artifacts of the run. ` +
         `write_file / read_file / list_dir work on text files inside the output folder: write an episode's roteiro.md, cenas.json, diagramas/*.html there before running the scripts that read them, and read reports such as qa/relatorio.md. ` +
         (c.readDirs.length ? `read_file / list_dir can also read (not write) absolute paths inside: ${c.readDirs.join(', ')} (skill folders, channel config). ` : '') +
+        `Every call is a full model turn: put related steps in one script or one ffmpeg command instead of many small calls, and list a folder once instead of again after each step. ` +
         `Available scripts: ${scripts.join(', ') || '(none found)'}.`,
       parameters: {
         type: 'object',

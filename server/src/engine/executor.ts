@@ -77,8 +77,12 @@ export function decideApproval(runId: string, nodeId: string, approved: boolean)
 }
 
 export function cancelRun(runId: string): boolean {
+  // Stopping also calls off an automatic resume planned for when a usage limit resets.
+  const planned = get("SELECT 1 AS ok FROM runs WHERE id=? AND status='failed' AND json_extract(options_json,'$.retryAt') IS NOT NULL", runId);
+  sqlRun("UPDATE runs SET options_json=json_remove(options_json,'$.retryAt') WHERE id=?", runId);
+  if (planned) sqlRun("UPDATE runs SET status='cancelled', error='Stopped before the automatic resume' WHERE id=?", runId);
   const r = live.get(runId);
-  if (!r) return false;
+  if (!r) return !!planned;
   r.controller.abort();
   for (const [, fn] of r.approvals) fn(false);
   return true;
@@ -143,6 +147,9 @@ function persist(runId: string, s: RunState) {
   );
 }
 
+/** Automatic resumes of the same step before a run stops instead of starting the step over again. */
+const MAX_INTERRUPTIONS = 3;
+
 /**
  * Pick a run up again from its saved state: finished steps keep their results; a step that was mid-way
  * continues from its last checkpoint (the tool rounds it had completed). With `retryFailed`, failed and
@@ -151,8 +158,16 @@ function persist(runId: string, s: RunState) {
 function resumeRun(r: Record<string, any>, retryFailed: boolean) {
   const state: RunState = parse<RunState | null>(r.state_json, null) || initialRunState(r.id);
   const keep = new Set(retryFailed ? ['done'] : ['done', 'skipped', 'error']);
+  // A person resuming by hand gets a fresh time budget and interruption count; an automatic resume keeps both.
+  if (retryFailed) state.activeMs = 0;
   for (const st of Object.values(state.nodes)) {
     st.kept = st.status === 'done';
+    if (retryFailed) st.interruptions = 0;
+    else if (st.status === 'running' || (st.status === 'queued' && (st.tools.length || st.startedAt))) {
+      st.interruptions = (st.interruptions || 0) + 1;
+      if (st.interruptions > MAX_INTERRUPTIONS)
+        throw new Error(`A step was cut off ${MAX_INTERRUPTIONS} times before it could finish. Check the run log, then use Resume to try again.`);
+    }
     if (!keep.has(st.status)) {
       if (st.text && st.tools.length) st.resumeText = st.text.slice(-2000);
       // An interrupted step keeps its edits; a failed one being retried starts from the project.
@@ -189,7 +204,8 @@ export function resumeInterruptedRuns() {
       resumeRun(r, false);
     } catch (e) {
       console.error('[run] could not resume', r.id, e);
-      sqlRun(`UPDATE runs SET status='failed', error='Interrupted by server restart', finished_at=? WHERE id=?`, now(), r.id);
+      const reason = e instanceof Error && e.message.startsWith('A step was cut off') ? e.message : 'Interrupted by server restart';
+      sqlRun(`UPDATE runs SET status='failed', error=?, finished_at=? WHERE id=?`, reason, now(), r.id);
     }
   }
 }
@@ -201,8 +217,66 @@ export function resumeRunById(runId: string, userId: string): void {
   if (live.has(runId) && ['running', 'waiting'].includes(live.get(runId)!.state.status)) throw new Error('This run is still going');
   if (!['failed', 'cancelled'].includes(r.status)) throw new Error(`Only a failed or stopped run can be resumed (this one is ${r.status})`);
   live.delete(runId);
-  sqlRun("UPDATE runs SET status='running', resumes=0, error=NULL, finished_at=NULL WHERE id=?", runId);
+  // A resume by hand replaces any automatic resume planned after a usage limit.
+  sqlRun("UPDATE runs SET status='running', resumes=0, error=NULL, finished_at=NULL, options_json=json_remove(options_json,'$.retryAt','$.limitRetries') WHERE id=?", runId);
   resumeRun({ ...r, status: 'running' }, true);
+}
+
+/** Automatic resumes after every model ran out of usage, before the run is left failed. */
+export const MAX_LIMIT_RETRIES = 8;
+
+/**
+ * When to try a run again after it ran out of usage on every model: the reset time the provider gave
+ * ("try again in 2 hours", "at 6:03 AM", "resets 3pm"), else a wait that grows from 30 minutes to 4 hours.
+ */
+export function limitRetryAt(msg: string, attempt: number, at = new Date()): number {
+  const minute = 60_000;
+  const rel = msg.match(/\bin\s+(\d{1,4})\s*(minutes?|mins?|m\b|hours?|hrs?|h\b)/i);
+  if (rel) return at.getTime() + Number(rel[1]) * (/^h/i.test(rel[2]) ? 60 * minute : minute) + minute;
+  const abs = msg.match(/\b(?:at|after|until|resets?(?: at)?)\s+(\d{1,2})(?::(\d{2}))?\s*([ap]\.?m\.?)?/i);
+  if (abs) {
+    let h = Number(abs[1]);
+    const m = Number(abs[2] || 0);
+    const ap = abs[3]?.toLowerCase().replace(/\./g, '');
+    if (ap === 'pm' && h < 12) h += 12;
+    if (ap === 'am' && h === 12) h = 0;
+    if ((ap || abs[2]) && h < 24 && m < 60) {
+      const d = new Date(at);
+      d.setHours(h, m, 0, 0);
+      if (d.getTime() <= at.getTime()) d.setDate(d.getDate() + 1);
+      return d.getTime() + minute;
+    }
+  }
+  return at.getTime() + Math.min(30 * 2 ** attempt, 240) * minute;
+}
+
+const fmtWhen = (t: number) => {
+  const d = new Date(t);
+  const hm = d.toTimeString().slice(0, 5);
+  return d.toDateString() === new Date().toDateString() ? hm : `${d.toISOString().slice(0, 10)} ${hm}`;
+};
+
+/** Pick up runs whose usage limit has reset: steps switched to a fallback go back to their own model. */
+export function resumeRunsAfterLimits() {
+  for (const r of all("SELECT * FROM runs WHERE status='failed' AND json_extract(options_json,'$.retryAt') <= ?", now())) {
+    if (live.has(r.id) && ['running', 'waiting'].includes(live.get(r.id)!.state.status)) continue;
+    const opts = parse<any>(r.options_json, {});
+    const graph = parse<Graph>(r.graph_json, { nodes: [], edges: [] });
+    for (const n of graph.nodes) if (n.data?.limitOriginal) {
+      Object.assign(n.data, n.data.limitOriginal);
+      delete n.data.limitOriginal;
+    }
+    const nextOpts = { ...opts, retryAt: undefined, limitRetries: (opts.limitRetries || 0) + 1 };
+    sqlRun("UPDATE runs SET status='running', resumes=0, error=NULL, finished_at=NULL, graph_json=?, options_json=? WHERE id=?", JSON.stringify(graph), JSON.stringify(nextOpts), r.id);
+    live.delete(r.id);
+    console.log(`[run] usage limit reset — resuming ${r.id} (${r.workflow_name})`);
+    try {
+      resumeRun({ ...r, status: 'running', graph_json: JSON.stringify(graph), options_json: JSON.stringify(nextOpts) }, true);
+    } catch (e) {
+      console.error('[run] could not resume after limit', r.id, e);
+      sqlRun("UPDATE runs SET status='failed', error=?, finished_at=? WHERE id=?", String((e as Error)?.message || e), now(), r.id);
+    }
+  }
 }
 
 /**
@@ -285,7 +359,7 @@ const clearCheckpoints = (runId: string, nodeId?: string) =>
   nodeId ? sqlRun("DELETE FROM run_checkpoints WHERE run_id=? AND (slot=? OR slot LIKE ?)", runId, nodeId, `${nodeId}/%`) : sqlRun('DELETE FROM run_checkpoints WHERE run_id=?', runId);
 
 /** Errors that another attempt won't fix. */
-const PERMANENT = /balance is empty|insufficient (credits|balance|quota)|not supported when using|does not exist|no access to (the )?model|not installed|not on PATH|not signed in|sign in with|unknown (cli )?provider|not supported|invalid api key|incorrect api key|unauthorized|\b40[13]\b|model .* (not found|does not exist)|is not enabled for this agent|balance is empty|billed from your balance/i;
+const PERMANENT = /balance is empty|insufficient (credits|balance|quota)|not supported when using|does not exist|no access to (the )?model|not installed|not on PATH|not signed in|sign in with|unknown (cli )?provider|not supported|invalid api key|incorrect api key|unauthorized|\b40[13]\b|model .* (not found|does not exist)|is not enabled for this agent|balance is empty|billed from your balance|authentication (cancel+ed|required|failed)|not (logged|signed) in|log ?in required|please (log|sign) ?in|session expired|re-?authenticate/i;
 
 async function execute(runId: string, lr: LiveRun, o: StartRunOptions, resumed = false) {
   const { graph } = o;
@@ -294,8 +368,32 @@ async function execute(runId: string, lr: LiveRun, o: StartRunOptions, resumed =
   let lastPersist = 0;
   const previousUsage = resumed ? { ...lr.state.usage } : { input: 0, output: 0 };
   const limits = runLimits(o.userId, graph);
+  // The time limit counts running time across automatic resumes. Time waiting for an approval is not counted.
+  let spent = resumed ? lr.state.activeMs || 0 : 0;
+  let segStart = Date.now();
+  let paused = false;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  const activeNow = () => spent + (paused ? 0 : Date.now() - segStart);
+  const armDeadline = () => {
+    clearTimeout(deadline);
+    deadline = setTimeout(() => {
+      lr.stopReason = `Stopped: this run reached its time limit of ${fmtMinutes(limits.maxMinutes)} (${limitHint(limits.source)})`;
+      lr.controller.abort();
+    }, Math.max(0, limits.maxMinutes * 60_000 - activeNow()));
+    deadline.unref?.();
+  };
   const emit = (e: RunEvent) => {
+    if (e.type === 'run:status' && e.status === 'waiting' && !paused) {
+      spent += Date.now() - segStart;
+      paused = true;
+      clearTimeout(deadline);
+    } else if (e.type === 'run:status' && e.status === 'running' && paused) {
+      paused = false;
+      segStart = Date.now();
+      armDeadline();
+    }
     applyEvent(lr.state, e);
+    lr.state.activeMs = activeNow();
     // Commit tool inputs before dispatch and results before returning to the CLI.
     // This also journals partial parallel batches and MCP calls inside a single turn.
     if (['node:tool', 'node:tool_result', 'node:done', 'node:error', 'node:resume'].includes(e.type)) {
@@ -333,10 +431,8 @@ async function execute(runId: string, lr: LiveRun, o: StartRunOptions, resumed =
     log(`Waiting for a free slot — ${limits.maxConcurrent} of your runs are already running`, 'warn');
     while (busy() >= limits.maxConcurrent && !signal.aborted) await sleep(2000);
   }
-  const deadline = setTimeout(() => {
-    lr.stopReason = `Stopped: this run reached its time limit of ${fmtMinutes(limits.maxMinutes)} (${limitHint(limits.source)})`;
-    lr.controller.abort();
-  }, limits.maxMinutes * 60_000);
+  segStart = Date.now(); // waiting for a free slot is not running time
+  armDeadline();
   if (limits.source === 'workflow') log(`Workflow limits: ${fmtMinutes(limits.maxMinutes)} · ${limits.maxTokens.toLocaleString('en')} tokens`);
 
   const settled = new Set<string>();
@@ -435,7 +531,13 @@ async function execute(runId: string, lr: LiveRun, o: StartRunOptions, resumed =
       type: 'run:done',
       status: errors.length ? 'failed' : 'completed',
       ts: now(),
-      error: errors.length ? `${errors.length} step(s) failed` : undefined,
+      // An automatic resume planned after a usage limit is said at run level, where Stop can call it off.
+      error: errors.length
+        ? (() => {
+            const at = parse<any>(get('SELECT options_json FROM runs WHERE id=?', runId)?.options_json, {}).retryAt;
+            return at ? `${errors.length} step(s) ran out of usage — finished work is saved; Synapse resumes this run by itself at ${fmtWhen(at)} (Stop to call it off).` : `${errors.length} step(s) failed`;
+          })()
+        : undefined,
       output,
       html,
     });
@@ -584,6 +686,7 @@ function fallbackModel(ctx: ExecCtx, failedProviderId: string, tried: Set<string
 async function runWithRetry(ctx: ExecCtx, n: GraphNode) {
   const extra = n.type === 'agent' ? Math.min(3, Math.max(0, n.data?.retries === undefined || n.data?.retries === '' ? 2 : Number(n.data.retries) || 0)) : 0;
   const tried = new Set<string>();
+  let onFallback = false;
   for (let attempt = 0; ; attempt++) {
     try {
       // Saved calls before the first attempt mean a resume. Automatic retries keep the same counter.
@@ -597,13 +700,17 @@ async function runWithRetry(ctx: ExecCtx, n: GraphNode) {
     } catch (err: any) {
       const msg = String(err?.message || err);
       // Out of usage on this model/plan: switch the step to a fallback model and keep going (its checkpoint is kept).
-      if (!ctx.signal.aborted && n.type === 'agent' && LIMIT_HIT.test(msg)) {
+      // A fallback model that can't be used at all (not signed in, not on this plan) passes to the next one.
+      if (!ctx.signal.aborted && n.type === 'agent' && (LIMIT_HIT.test(msg) || (onFallback && PERMANENT.test(msg)))) {
         const cur = resolveModel(ctx.userId, { providerId: n.data?.providerId, model: n.data?.model }, ctx.defaultModel);
         tried.add(`${cur.provider.id}::${cur.model}`);
         const next = fallbackModel(ctx, cur.provider.id, tried);
         if (next) {
           const nm = resolveModel(ctx.userId, next);
-          ctx.log(`${label(n)}: ${cur.model} (${cur.provider.name}) hit a usage limit — switching to ${nm.model} (${nm.provider.name})`, 'warn', n.id);
+          const why = LIMIT_HIT.test(msg) ? 'hit a usage limit' : `can't be used (${msg.slice(0, 120)})`;
+          ctx.log(`${label(n)}: ${cur.model} (${cur.provider.name}) ${why} — switching to ${nm.model} (${nm.provider.name})`, 'warn', n.id);
+          onFallback = true;
+          if (!n.data.limitOriginal) n.data.limitOriginal = { providerId: n.data.providerId, model: n.data.model };
           Object.assign(n.data, { providerId: next.providerId, model: next.model });
           sqlRun('UPDATE runs SET graph_json=? WHERE id=?', JSON.stringify(ctx.graph), ctx.runId); // resumes and the canvas show the new model
           ctx.emit({ type: 'node:reset_text', keepFiles: true, nodeId: n.id });
@@ -611,7 +718,17 @@ async function runWithRetry(ctx: ExecCtx, n: GraphNode) {
           attempt--;
           continue;
         }
-        ctx.log(`${label(n)}: ${cur.model} hit a usage limit and no fallback model is set (Settings → Fallback models)`, 'error', n.id);
+        ctx.log(onFallback
+          ? `${label(n)}: no other fallback model could take over (Settings → Fallback models)`
+          : `${label(n)}: ${cur.model} hit a usage limit and no fallback model is set (Settings → Fallback models)`, 'error', n.id);
+        // Out of usage everywhere: keep everything done so far and continue by itself once the limit resets.
+        const ro = parse<any>(get('SELECT options_json FROM runs WHERE id=?', ctx.runId)?.options_json, {});
+        if (LIMIT_HIT.test(msg) && (ro.limitRetries || 0) < MAX_LIMIT_RETRIES) {
+          const at = limitRetryAt(msg, ro.limitRetries || 0);
+          sqlRun('UPDATE runs SET options_json=? WHERE id=?', JSON.stringify({ ...ro, retryAt: at }), ctx.runId);
+          ctx.log(`${label(n)}: finished work is saved — Synapse will resume this run by itself at ${fmtWhen(at)}`, 'warn', n.id);
+          throw new Error(`${msg.slice(0, 300)} — finished work is saved; Synapse resumes this run by itself at ${fmtWhen(at)} (Stop to call it off).`);
+        }
       }
       if (ctx.signal.aborted || attempt >= extra || PERMANENT.test(msg) || LIMIT_HIT.test(msg)) throw err;
       const wait = [5_000, 20_000, 45_000][attempt];

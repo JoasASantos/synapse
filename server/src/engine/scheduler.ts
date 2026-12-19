@@ -1,6 +1,6 @@
 import { all, get, id as newId, now, parse, run as sqlRun } from '../db.ts';
 import type { Graph } from '../types.ts';
-import { startRun } from './executor.ts';
+import { resumeRunsAfterLimits, startRun } from './executor.ts';
 import { describeSchedule, nextRun, type Schedule } from './schedule.ts';
 
 export { nextRun };
@@ -54,6 +54,12 @@ export function startScheduler() {
       } catch (e) {
         console.error('[scheduler]', w.id, e);
       }
+    }
+    // Runs that ran out of usage on every model continue once the limit has reset.
+    try {
+      resumeRunsAfterLimits();
+    } catch (e) {
+      console.error('[scheduler] limit resumes', e);
     }
   };
   setInterval(tick, 30_000).unref();

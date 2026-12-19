@@ -283,6 +283,16 @@ function run(bin: string, args: string[], timeoutMs: number): Promise<{ code: nu
 
 const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/\x1b\][^\x07]*\x07/g, '');
 
+/** Terminal-capability notices CLIs print to stderr (we run them with TERM=dumb): not the reason they failed. */
+const CLI_NOISE = /^(Warning: )?(Basic terminal detected|256-color support not detected|Visual rendering will be limited|For the best experience|Using a terminal with|Ripgrep is not available|Falling back to GrepTool)[^.]*\.?\s*/i;
+
+/** The last few meaningful stderr lines of a failed CLI, without terminal notices. */
+export function cliErrorText(stderr: string) {
+  const sentences = stripAnsi(stderr).trim().split('\n').slice(-6).join(' ').split(/(?<=\.)\s+/);
+  const kept = sentences.filter((x) => x.trim() && !CLI_NOISE.test(x.trim()));
+  return (kept.length ? kept : sentences).join(' ').trim().slice(0, 400);
+}
+
 /** Split a command line ("llm -m gpt-4o") into argv, honoring simple quotes. */
 function splitCommand(cmd: string): string[] {
   const out: string[] = [];
@@ -641,7 +651,7 @@ async function spawnAndParse(p: ProviderRecord, o: StreamOptions, d: Driver, arg
 
   if (o.signal?.aborted) throw new Error('Cancelled');
   if (error) throw new Error(error);
-  if (code !== 0 && !full.trim()) throw new Error(stripAnsi(stderr).trim().split('\n').slice(-3).join(' ').slice(0, 400) || `${path.basename(argv0)} exited with code ${code}`);
+  if (code !== 0 && !full.trim()) throw new Error(cliErrorText(stderr) || `${path.basename(argv0)} exited with code ${code}`);
 
   const text = d.parser === 'text' ? full.trim() : full;
   const parsed = o.tools?.length ? parseToolCalls(text) : { text, calls: [] };
