@@ -1416,26 +1416,44 @@ import { startTunnel, stopTunnel, tunnelStatus } from '../tunnel.ts';
 import { isLocalRequest } from '../remote.ts';
 import { fileURLToPath } from 'node:url';
 import { bundledExtensionVersion } from '../extension-tasks.ts';
+import { defaultExtensionFolder, extensionFiles, installExtension, installedFolders } from '../extension-install.ts';
 api.get('/browser/status', (req, res) => {
   res.json({ connected: browserConnected(userIdOf(req)) });
 });
 
+const extServerUrl = (req: Request) => {
+  // A browser on this machine talks to the main port; through a tunnel there is no extension socket.
+  const host = String(req.headers.host || '');
+  return isLocalRequest(req) ? `ws://${host || '127.0.0.1:8787'}/ws/browser` : undefined;
+};
+
 api.get('/browser/extension.zip', wrap(async (req, res) => {
   const { default: JSZip } = await import('jszip');
-  const extDir = path.resolve(import.meta.dirname, '../../../extension');
   const zip = new JSZip();
-  // Restrict the archive to shipped assets. Fail instead of serving an incomplete extension.
-  const files = ['manifest.json', 'background.js', 'content.js', 'popup.html', 'popup.js', 'task.html', 'task.js',
-    'icons/icon-16.png', 'icons/icon-48.png', 'icons/icon-128.png', 'icons/icon.svg'];
-  for (const file of files) {
-    const full = path.join(extDir, file);
-    if (!fs.existsSync(full)) return res.status(404).json({ error: `Extension file missing: ${file}` });
-    zip.file(file, await fs.promises.readFile(full));
-  }
-  // Pre-paired: the extension reads this on install and connects with the account's pairing key.
-  zip.file('config.json', JSON.stringify({ serverUrl: `ws://${req.headers.host || '127.0.0.1:8787'}/ws/browser`, token: extensionKey(userIdOf(req)) }, null, 2));
+  // Only shipped assets, plus config.json: pre-paired, the extension connects with the account's key.
+  for (const f of extensionFiles(userIdOf(req), extServerUrl(req))) zip.file(f.path, f.data);
   const buf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
   res.attachment('synapse-browser-extension.zip').type('application/zip').send(buf);
+}));
+
+// The same files for the browser's folder picker (Install into a folder, from any machine).
+api.get('/browser/extension/files', wrap(async (req, res) => {
+  res.json({ version: bundledExtensionVersion(), files: extensionFiles(userIdOf(req), extServerUrl(req)).map((f) => ({ path: f.path, base64: f.data.toString('base64') })) });
+}));
+
+// Install into a folder on this machine (typed path): Synapse keeps it up to date from then on.
+api.get('/browser/extension/install', (req, res) => {
+  res.json({ suggested: defaultExtensionFolder(), folders: installedFolders(userIdOf(req)), canWrite: hostExecAllowed(userIdOf(req)) && isLocalRequest(req) });
+});
+api.post('/browser/extension/install', wrap((req, res) => {
+  const uid = userIdOf(req);
+  if (!hostExecAllowed(uid) || !isLocalRequest(req)) return res.status(403).json({ error: 'Writing a folder on this machine is for accounts with host access, from this machine. Use “Choose a folder” instead.' });
+  const { folder } = z.object({ folder: z.string().max(1000).default('') }).parse(req.body || {});
+  try {
+    res.json(installExtension(uid, folder));
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
 }));
 
 // The extension's pairing key (shown so a folder-loaded extension can be paired by pasting it).

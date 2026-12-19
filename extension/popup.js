@@ -20,7 +20,7 @@ function refresh() {
     const up = $('update');
     up.classList.toggle('hidden', !res.updateAvailable);
     if (res.updateAvailable) {
-      up.innerHTML = `Version ${res.updateAvailable} is available. Load the extension from Synapse's <b>extension</b> folder (chrome://extensions → Load unpacked) once, and it updates itself from then on.`;
+      up.innerHTML = `Version ${res.updateAvailable} is available. In Synapse → Settings → Browser Extension, use <b>Install into a folder</b> and load that folder once (chrome://extensions → Load unpacked): from then on it updates itself.`;
     }
   });
   chrome.runtime.sendMessage({ type: 'task:get' }, (r) => {

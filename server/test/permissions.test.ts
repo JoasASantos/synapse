@@ -135,3 +135,26 @@ test('requests through a tunnel never count as this machine', async () => {
     server.close();
   }
 });
+
+test('the extension installs into a chosen folder, never over unrelated files, and is rewritten on new versions', async () => {
+  const fsm = await import('node:fs');
+  const { installExtension, syncExtensionFolders, versionAt, EXTENSION_DIR } = await import('../src/extension-install.ts');
+  const dir = path.join(DATA, 'ext-target');
+  const r = installExtension('u_own', dir);
+  assert.equal(r.version, versionAt(EXTENSION_DIR));
+  for (const f of ['manifest.json', 'background.js', 'task.html', 'task.js', 'config.json']) assert.ok(fsm.existsSync(path.join(dir, f)), f);
+  assert.match(fsm.readFileSync(path.join(dir, 'config.json'), 'utf8'), /syx_/);
+  // An older copy (Synapse updated): the next sync rewrites it, keeping the pairing.
+  fsm.writeFileSync(path.join(dir, 'config.json'), '{"token":"kept"}');
+  const m = JSON.parse(fsm.readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
+  fsm.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({ ...m, version: '0.0.1' }));
+  assert.deepEqual(syncExtensionFolders(), [dir]);
+  assert.equal(versionAt(dir), versionAt(EXTENSION_DIR));
+  assert.equal(fsm.readFileSync(path.join(dir, 'config.json'), 'utf8'), '{"token":"kept"}');
+  // Someone's other folder is left alone.
+  const other = path.join(DATA, 'docs');
+  fsm.mkdirSync(other, { recursive: true });
+  fsm.writeFileSync(path.join(other, 'notes.txt'), 'mine');
+  assert.throws(() => installExtension('u_own', other), /other files/);
+  assert.throws(() => installExtension('u_own', '~'), /folder of its own/);
+});

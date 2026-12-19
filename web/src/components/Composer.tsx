@@ -1,4 +1,4 @@
-import { CHAT_COMMANDS } from '@/lib/commands';
+import { CHAT_COMMANDS, type ChatCommand } from '@/lib/commands';
 import clsx from 'clsx';
 import { AnimatePresence, motion } from 'motion/react';
 import { ArrowUp, File, FileArchive, FileAudio, FileImage, FileSpreadsheet, FileText, Loader2, Mic, MicOff, Paperclip, Presentation, Radar, Sparkles, X, AlertTriangle, Upload as UploadIcon, AtSign, MessageSquare } from 'lucide-react';
@@ -93,6 +93,9 @@ export function Composer({
   const [files, setFiles] = useState<Pending[]>([]);
   const [drag, setDrag] = useState(false);
   const [slash, setSlash] = useState<{ q: string; start: number } | null>(null);
+  // "/mode " typed: offer the command's choices.
+  const [argMenu, setArgMenu] = useState<{ cmd: ChatCommand; q: string } | null>(null);
+  const argMatches = useMemo(() => (argMenu?.cmd.args || []).filter((a) => !argMenu!.q || a.label.toLowerCase().startsWith(argMenu!.q.toLowerCase())), [argMenu]);
   const [hi, setHi] = useState(0);
   const [mention, setMention] = useState<{ q: string; start: number } | null>(null);
   const [picked, setPicked] = useState<{ id: string; title: string }[]>([]);
@@ -146,6 +149,10 @@ export function Composer({
 
   const detectSlash = (text: string, caret: number) => {
     const before = text.slice(0, caret);
+    const am = before.match(/^\s*\/([a-z]+)\s+([^\n]*)$/i);
+    const cmd = am ? CHAT_COMMANDS.find((c) => c.name === am[1].toLowerCase() && c.args?.length) : undefined;
+    setArgMenu(cmd ? { cmd, q: am![2] } : null);
+    if (cmd) setHi(0);
     const m = before.match(/(?:^|\s)\/([a-z0-9-]*)$/i);
     if (m) {
       setSlash({ q: m[1], start: caret - m[1].length - 1 });
@@ -177,11 +184,21 @@ export function Composer({
     const next = `${value.slice(0, slash.start)}/${s.name} ${value.slice(caret)}`;
     onChange(next);
     setSlash(null);
+    const pos = slash.start + s.name.length + 2;
+    // A command with choices shows them right away.
+    detectSlash(next, pos);
     requestAnimationFrame(() => {
-      const pos = slash.start + s.name.length + 2;
       ta.current?.focus();
       ta.current?.setSelectionRange(pos, pos);
     });
+  };
+
+  /** Choosing an option runs the command at once. */
+  const pickArg = (a: { value: string }) => {
+    if (!argMenu) return;
+    setArgMenu(null);
+    onChange('');
+    onSend(`/${argMenu.cmd.name}${a.value ? ' ' + a.value : ''}`, [], []);
   };
 
   const valRef = useRef(value);
@@ -228,6 +245,40 @@ export function Composer({
         add(e.dataTransfer.files);
       }}
     >
+      {/* command options ("/mode " → auto, manual) */}
+      <AnimatePresence>
+        {argMenu && !slash && argMatches.length > 0 && (
+          <motion.div
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 6 }}
+            transition={{ duration: 0.12 }}
+            className="absolute left-2 right-2 bottom-full mb-2 z-30 rounded-xl border border-white/[0.08] bg-ink-850/95 backdrop-blur-xl shadow-2xl overflow-hidden"
+          >
+            <div className="px-3 py-2 text-[10.5px] uppercase tracking-[0.12em] text-ink-400 border-b border-white/[0.05] flex items-center gap-1.5">
+              <span style={{ color: argMenu.cmd.color }} className="font-mono normal-case tracking-normal text-[11.5px]">/{argMenu.cmd.name}</span> {argMenu.cmd.title}
+              <span className="ml-auto normal-case tracking-normal">↑↓ to choose · Enter to run</span>
+            </div>
+            <div className="p-1">
+              {argMatches.map((a, i) => (
+                <button
+                  key={a.label}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    pickArg(a);
+                  }}
+                  onMouseEnter={() => setHi(i)}
+                  className={clsx('w-full flex items-center gap-3 px-2.5 py-2 rounded-lg text-left', i === hi ? 'bg-white/[0.07]' : '')}
+                >
+                  <span className="font-mono text-[12.5px] whitespace-nowrap shrink-0 min-w-[90px]" style={{ color: argMenu.cmd.color }}>{a.label}</span>
+                  <span className="text-[12px] text-ink-300 truncate">{a.description}</span>
+                </button>
+              ))}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       {/* slash menu */}
       <AnimatePresence>
         {slash && (
@@ -239,7 +290,7 @@ export function Composer({
             className="absolute left-2 right-2 bottom-full mb-2 z-30 rounded-xl border border-white/[0.08] bg-ink-850/95 backdrop-blur-xl shadow-2xl overflow-hidden"
           >
             <div className="px-3 py-2 text-[10.5px] uppercase tracking-[0.12em] text-ink-400 border-b border-white/[0.05] flex items-center gap-1.5">
-              <Sparkles className="size-3" /> Skills
+              <Sparkles className="size-3" /> Commands & skills
               <span className="ml-auto normal-case tracking-normal">↑↓ to choose · Enter to insert</span>
             </div>
             <div className="max-h-[260px] overflow-auto p-1">
@@ -353,7 +404,7 @@ export function Composer({
           detectSlash(e.target.value, e.target.selectionStart);
         }}
         onClick={(e) => detectSlash(value, (e.target as HTMLTextAreaElement).selectionStart)}
-        onBlur={() => setTimeout(() => (setSlash(null), setMention(null)), 120)}
+        onBlur={() => setTimeout(() => (setSlash(null), setMention(null), setArgMenu(null)), 120)}
         onKeyDown={(e) => {
           if (mention && mentionMatches.length) {
             if (e.key === 'ArrowDown') return e.preventDefault(), setHi((h) => (h + 1) % mentionMatches.length);
@@ -361,6 +412,14 @@ export function Composer({
             if (e.key === 'Enter' || e.key === 'Tab') return e.preventDefault(), pickMention(mentionMatches[hi] || mentionMatches[0]);
           }
           if (e.key === 'Escape' && mention) return setMention(null);
+          if (argMenu && !slash && argMatches.length) {
+            if (e.key === 'ArrowDown') return e.preventDefault(), setHi((h) => (h + 1) % argMatches.length);
+            if (e.key === 'ArrowUp') return e.preventDefault(), setHi((h) => (h - 1 + argMatches.length) % argMatches.length);
+            // Enter runs the highlighted option, unless what was typed already names one exactly.
+            if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !argMatches.some((a) => a.value && a.value === argMenu.q.trim())))
+              return e.preventDefault(), pickArg(argMatches[hi] || argMatches[0]);
+          }
+          if (e.key === 'Escape' && argMenu) return setArgMenu(null);
           if (slash && matches.length) {
             if (e.key === 'ArrowDown') return e.preventDefault(), setHi((h) => (h + 1) % matches.length);
             if (e.key === 'ArrowUp') return e.preventDefault(), setHi((h) => (h - 1 + matches.length) % matches.length);

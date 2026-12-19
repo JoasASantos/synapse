@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import clsx from 'clsx';
 import { User as UserIcon, Cpu, Image, Film, Bell, Gauge, Shield, Bot, Download, Globe, Monitor, Plus, Radio } from 'lucide-react';
 import { RemoteAccess } from '@/components/RemoteAccess';
+import { ExtensionInstall } from '@/components/ExtensionInstall';
 import { api, auth } from '@/lib/api';
 import { useApp } from '@/lib/store';
 import type { User } from '@/lib/types';
@@ -724,6 +725,7 @@ function BrowserExtensionSettings() {
 
       <Section title="Installation">
         <div className="space-y-4">
+          <ExtensionInstall shipped={ver.shipped} />
           {ver.shipped && (
             <div className={clsx('rounded-lg px-3 py-2 text-[12px] border', ver.connected && ver.connected !== ver.shipped ? 'text-warn bg-warn/[0.06] border-warn/20' : 'text-ink-300 bg-white/[0.02] border-white/[0.06]')}>
               This Synapse ships extension <b>v{ver.shipped}</b>.{' '}

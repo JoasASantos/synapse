@@ -5,16 +5,27 @@ export interface ChatCommand {
   description: string;
   usage?: string;
   color: string;
+  /** Choices offered after the command name (typing "/mode " shows them). */
+  args?: { value: string; label: string; description: string }[];
 }
 
 export const CHAT_COMMANDS: ChatCommand[] = [
   { name: 'help', title: 'Commands', description: 'List the chat commands', color: '#a3a3a3' },
-  { name: 'permissions', title: 'Permissions', description: 'Keep agents in the project, or give them the whole machine', usage: '/permissions [project|full]', color: '#f87171' },
-  { name: 'mode', title: 'Mode', description: 'auto: approval steps approve themselves, no need to be at the screen · manual: ask me', usage: '/mode [auto|manual]', color: '#fbbf24' },
+  { name: 'permissions', title: 'Permissions', description: 'Keep agents in the project, or give them the whole machine', usage: '/permissions [project|full]', color: '#f87171', args: [
+    { value: 'project', label: 'project', description: 'Agents stay in the project: sandboxed CLIs, commands in Docker' },
+    { value: 'full', label: 'full', description: 'Whole machine: shell with no sandbox, any folder, network (asks to confirm)' },
+  ] },
+  { name: 'mode', title: 'Mode', description: 'auto: approval steps approve themselves, no need to be at the screen · manual: ask me', usage: '/mode [auto|manual]', color: '#fbbf24', args: [
+    { value: 'auto', label: 'auto', description: 'Approval steps approve themselves — runs keep going without you' },
+    { value: 'manual', label: 'manual', description: 'Approval steps wait for you to decide' },
+  ] },
   { name: 'stop', title: 'Stop run', description: 'Stop the run in this chat (finished steps are kept)', color: '#fbbf24' },
   { name: 'resume', title: 'Resume run', description: 'Continue the last stopped or failed run from where it was', color: '#34d399' },
   { name: 'new', title: 'New chat', description: 'Start a fresh chat and workflow', color: '#7c8cff' },
-  { name: 'btw', title: 'Quick status', description: 'Check how things are — runs, server health, extension', usage: '/btw [question]', color: '#7cc7ff' },
+  { name: 'btw', title: 'Quick status', description: 'Check how things are — runs, server health, extension', usage: '/btw [question]', color: '#7cc7ff', args: [
+    { value: '', label: '(just status)', description: 'Runs, server health and the browser extension' },
+    { value: 'what is running right now?', label: 'what is running right now?', description: 'Ask anything about the current state' },
+  ] },
 ];
 
 /** `/name rest` → the command and its argument text, for Synapse's own commands only. */

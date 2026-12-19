@@ -5,6 +5,7 @@
  * agents. Each command gets an id; the extension replies with { type:'result', id, result|error }.
  */
 import { bundledExtensionVersion, runExtensionTask } from './extension-tasks.ts';
+import { syncExtensionFolders } from './extension-install.ts';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { Server } from 'node:http';
 import { randomBytes } from 'node:crypto';
@@ -48,8 +49,11 @@ export function attachBrowserBridge(server: Server) {
 
   // When Synapse updates its extension folder, tell the connected extension right away.
   let shipped = bundledExtensionVersion();
+  syncExtensionFolders();
   setInterval(() => {
     const v = bundledExtensionVersion();
+    // Synapse updated its extension: rewrite the folders people installed it into, then tell the extension.
+    if (v && v !== shipped) syncExtensionFolders();
     if (v && v !== shipped && activeSocket?.readyState === WebSocket.OPEN) activeSocket.send(JSON.stringify({ type: 'version', latest: v }));
     shipped = v;
   }, 15_000).unref();
