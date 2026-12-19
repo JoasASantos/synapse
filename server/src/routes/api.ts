@@ -1180,6 +1180,35 @@ type MessageInput = z.infer<typeof MessageBody>;
  */
 const sessionBusy = (sid: string) => planningJobs.has(sid);
 const activeRunOf = (sid: string) => get("SELECT id FROM runs WHERE session_id=? AND status IN ('running','waiting') ORDER BY started_at DESC LIMIT 1", sid)?.id as string | undefined;
+/**
+ * What the chat's last run really did, step by step, so the planner answers "why didn't it finish?" from facts
+ * (and fixes the right step) instead of guessing or claiming changes nobody made.
+ */
+function lastRunReport(sid: string): string {
+  const r = get('SELECT id, status, graph_json, state_json, started_at FROM runs WHERE session_id=? ORDER BY started_at DESC LIMIT 1', sid);
+  if (!r) return '';
+  const g = parse<Graph>(r.graph_json, { nodes: [], edges: [] });
+  const st = parse<any>(r.state_json, {});
+  const lines = g.nodes.filter((n) => n.type !== 'trigger').map((n) => {
+    const ns = st.nodes?.[n.id] || {};
+    const text = String(ns.error || ns.output || '').replace(/\s+/g, ' ').trim();
+    const reply = ns.reply ? ` · answer given: ${String(ns.reply).slice(0, 300)}` : '';
+    return `- [${n.id}] ${n.data?.label || n.type} (${n.type}) — ${ns.status || 'not run'}${reply}${text ? `: ${text.slice(0, 500)}` : ''}`;
+  });
+  // Answers given in earlier runs too (a run that was stopped and planned again keeps the person's links).
+  const answers: string[] = [];
+  for (const old of all('SELECT graph_json, state_json FROM runs WHERE session_id=? AND id<>? ORDER BY started_at DESC LIMIT 10', sid, r.id)) {
+    const og = parse<Graph>(old.graph_json, { nodes: [], edges: [] });
+    const os = parse<any>(old.state_json, {});
+    for (const n of og.nodes) {
+      const rep = os.nodes?.[n.id]?.reply;
+      if (rep && !/^Auto mode: the person is away/.test(rep)) answers.push(`- "${n.data?.label || n.data?.question || n.id}": ${String(rep).slice(0, 600)}`);
+    }
+  }
+  const earlier = answers.length ? `\n\nAnswers the person gave in earlier runs of this chat (still valid):\n${[...new Set(answers)].slice(0, 12).join('\n')}` : '';
+  return `The last run of this chat (${r.id}, ${r.status}) — real results per step. Use them to answer questions about what happened; never say you changed or ran something that is not here. To fix a step, edit it (keep its id) and say that Resume or a follow-up run will redo it:\n${lines.join('\n').slice(0, 9000)}${earlier}`;
+}
+
 const lastRunOf = (sid: string) => get("SELECT id, input, workflow_id FROM runs WHERE session_id=? ORDER BY started_at DESC LIMIT 1", sid);
 
 /**
@@ -1329,6 +1358,8 @@ async function processMessage(uid: string, sid: string, b: MessageInput, out?: (
       );
     }
     if (refsBlock) parts.push(`The user referenced earlier work with @ — use it:\n${refsBlock}`);
+    const lastReport = lastRunReport(s.id);
+    if (lastReport) parts.push(lastReport);
     if (files.length) parts.push(`${attachmentsBlock(files, 24_000)}\n\n(The full attachments are passed to the workflow as part of its input; design steps that use them.)`);
     const message = parts.length ? `${parts.join('\n\n---\n\n')}\n\n---\n\n${b.content}` : b.content;
     const plan = await planWorkflow({ ask: b.mode === 'ask', userId: uid, message, history, current, ref, team: b.team, project: project ? { tree: projectTree(project.files), count: project.files.length } : undefined, memory: memory || undefined, signal: ctrl.signal, onDelta: (text) => write({ type: 'planner:delta', text }) });

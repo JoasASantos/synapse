@@ -87,9 +87,47 @@ test('an approval answer (typed or a choice) reaches the next step', async () =>
   assert.equal(st.nodes.ask.reply, 'Search for them');
   assert.match(st.nodes.ask.output || '', /The person's answer to "Where do the trailers come from\?"\nSearch for them/);
   assert.equal(st.nodes.ask.choices, undefined);
-  // Auto mode takes the first choice.
+  // Auto mode reuses the answer this chat already gave to the same question…
   sqlRun("UPDATE sessions SET mode='auto' WHERE id='s_m'");
   const auto = await wait(startRun({ userId: 'u_m', sessionId: 's_m', graph: g, workflowName: 'w', input: '', trigger: 'chat' }), (s) => s === 'completed');
-  assert.equal(auto.nodes.ask.reply, 'I send YouTube links');
+  assert.equal(auto.nodes.ask.reply, 'Search for them');
+  // …and with no earlier answer, takes the first choice.
+  sqlRun("INSERT INTO sessions (id,user_id,title,created_at,updated_at,mode) VALUES ('s_fc','u_m','t',0,0,'auto')");
+  const fresh = await wait(startRun({ userId: 'u_m', sessionId: 's_fc', graph: g, workflowName: 'w', input: '', trigger: 'chat' }), (s) => s === 'completed');
+  assert.equal(fresh.nodes.ask.reply, 'I send YouTube links');
   sqlRun("UPDATE sessions SET mode='manual' WHERE id='s_m'");
+});
+
+test('auto mode reuses the answer given to the same question in an earlier run of the chat', async () => {
+  const { decideApproval } = await import('../src/engine/executor.ts');
+  sqlRun("INSERT INTO sessions (id,user_id,title,created_at,updated_at) VALUES ('s_ea','u_m','t',0,0)");
+  const g: any = {
+    nodes: [
+      { id: 't', type: 'trigger', position: { x: 0, y: 0 }, data: {} },
+      { id: 'src', type: 'approval', position: { x: 0, y: 0 }, data: { label: 'Origem dos trailers', question: 'Links ou busca?' } },
+    ],
+    edges: [{ id: 'e', source: 't', target: 'src' }],
+  };
+  const first = startRun({ userId: 'u_m', sessionId: 's_ea', graph: g, workflowName: 'w', input: '', trigger: 'chat' });
+  await wait(first, (s) => s === 'waiting');
+  decideApproval(first, 'src', true, 'Use https://www.youtube.com/watch?v=abc');
+  await wait(first, (s) => s === 'completed');
+  // A new plan of the same chat (new ids, same label), now in auto mode.
+  sqlRun("UPDATE sessions SET mode='auto' WHERE id='s_ea'");
+  const g2 = JSON.parse(JSON.stringify(g).replaceAll('"src"', '"src2"'));
+  const st = await wait(startRun({ userId: 'u_m', sessionId: 's_ea', graph: g2, workflowName: 'w', input: '', trigger: 'chat' }), (s) => s === 'completed');
+  assert.match(st.nodes.src2.output, /youtube\.com\/watch\?v=abc/);
+  // With no earlier answer and no choices, the next steps are told to decide on their own.
+  sqlRun("INSERT INTO sessions (id,user_id,title,created_at,updated_at,mode) VALUES ('s_ea2','u_m','t',0,0,'auto')");
+  const st2 = await wait(startRun({ userId: 'u_m', sessionId: 's_ea2', graph: g, workflowName: 'w', input: '', trigger: 'chat' }), (s) => s === 'completed');
+  assert.match(st2.nodes.src.output, /Decide yourself/);
+});
+
+test('a step that answers "BLOCKED:" is recognized, in text or JSON', async () => {
+  const { blockedReason } = await import('../src/engine/executor.ts');
+  assert.match(blockedReason('BLOCKED: trechos-do-filme/ está vazia') || '', /vazia/);
+  assert.match(blockedReason('**BLOCKED:** no trailer') || '', /no trailer/);
+  assert.match(blockedReason('{"status":"blocked","reason":"scripts not reachable"}') || '', /scripts/);
+  assert.equal(blockedReason('Revisão: nada BLOCKED aqui, tudo ok'), null);
+  assert.equal(blockedReason('All done.'), null);
 });

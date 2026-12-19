@@ -89,3 +89,29 @@ test('effort reaches Claude Code and Codex as their own flags', async () => {
   assert.ok(__test.buildArgs('cli-codex', { effort: 'low' }).includes('model_reasoning_effort="low"'));
   assert.ok(!__test.buildArgs('cli-claude', {}).includes('--effort'));
 });
+
+test('media pipeline: extra output folders and disk_free', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { run: q } = await import('../src/db.ts');
+  const { mediaConfig, mediaToolImpl } = await import('../src/tools/media.ts');
+  const prev = process.env.SYNAPSE_HOST_EXEC;
+  process.env.SYNAPSE_HOST_EXEC = 'all';
+  try {
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'syn-out-'));
+    const extra = fs.mkdtempSync(path.join(os.tmpdir(), 'syn-extra-'));
+    q("INSERT OR IGNORE INTO users (id,email,name,password_hash,created_at,settings_json) VALUES ('u_mp','mp@t','M','x',0,'{}')");
+    q("UPDATE users SET settings_json=? WHERE id='u_mp'", JSON.stringify({ mediaPipeline: { enabled: true, outputDir: out, extraOutputDirs: [extra] } }));
+    assert.deepEqual(mediaConfig('u_mp').writeDirs, [path.resolve(out), path.resolve(extra)]);
+    const tool = mediaToolImpl('u_mp')!;
+    const target = path.join(extra, 'ep2', 'roteiro.md');
+    await tool.run({ program: 'write_file', path: target, content: 'oi' }, undefined, { userId: 'u_mp' } as any);
+    assert.equal(fs.readFileSync(target, 'utf8'), 'oi');
+    await assert.rejects(tool.run({ program: 'write_file', path: path.join(os.tmpdir(), 'elsewhere.md'), content: 'x' }, undefined, { userId: 'u_mp' } as any), /outside|inside the media output/);
+    const free: any = await tool.run({ program: 'disk_free' }, undefined, { userId: 'u_mp' } as any);
+    assert.ok(free.freeGB > 0 && free.totalGB >= free.freeGB);
+  } finally {
+    if (prev === undefined) delete process.env.SYNAPSE_HOST_EXEC; else process.env.SYNAPSE_HOST_EXEC = prev;
+  }
+});

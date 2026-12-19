@@ -27,6 +27,8 @@ const args2text = (p: { argv: string[] }) => p.argv.filter((x) => !x.endsWith('.
 export interface MediaSettings {
   enabled?: boolean;
   outputDir?: string;
+  /** More folders agents may write to and run programs in (e.g. another channel's ~/Videos). */
+  extraOutputDirs?: string[];
   scriptDirs?: string[];
   /** Folders read_file / list_dir may also read (never write): a skill's config, rules, earlier episodes. */
   readDirs?: string[];
@@ -45,8 +47,17 @@ export const expandHome = (p: string) => (p === '~' ? os.homedir() : p.startsWit
 export function mediaConfig(userId: string) {
   const m: MediaSettings = (userSettings(userId) as any).mediaPipeline || {};
   const configured = (Array.isArray(m.scriptDirs) && m.scriptDirs.length ? m.scriptDirs : MEDIA_DEFAULTS.scriptDirs).map((d) => path.resolve(expandHome(String(d))));
-  // Skills imported with their folder bring their scripts/ along.
-  const fromSkills = all("SELECT dir FROM skills WHERE user_id=? AND dir IS NOT NULL AND dir != ''", userId).map((r) => path.join(r.dir, 'scripts'));
+  // Skills imported with their folder bring their scripts/ along; a skill installed for Claude Code
+  // (~/.claude/skills/<name>/scripts) does too, even when it was imported without its folder.
+  const fromSkills = all('SELECT name, dir FROM skills WHERE user_id=?', userId).flatMap((r) => {
+    const out: string[] = [];
+    if (r.dir) out.push(path.join(r.dir, 'scripts'));
+    if (/^[\w.-]+$/.test(String(r.name || ''))) {
+      const cc = path.join(os.homedir(), '.claude', 'skills', String(r.name), 'scripts');
+      if (fs.existsSync(cc)) out.push(cc);
+    }
+    return out;
+  });
   const dirs = [...new Set([...configured, ...fromSkills])];
   // Read-only: the folders of imported skills (their references) and the ones the user listed.
   const real = (d: string) => {
@@ -66,6 +77,8 @@ export function mediaConfig(userId: string) {
     enabled: m.enabled === true && hostExecAllowed(userId),
     allowed: hostExecAllowed(userId),
     outputDir: path.resolve(expandHome(m.outputDir || MEDIA_DEFAULTS.outputDir)),
+    /** Every folder agents may write to: the output folder first, then the extra ones. */
+    writeDirs: [...new Set([m.outputDir || MEDIA_DEFAULTS.outputDir, ...(Array.isArray(m.extraOutputDirs) ? m.extraOutputDirs : [])].map((d) => path.resolve(expandHome(String(d)))))],
     scriptDirs: dirs,
     readDirs,
     timeoutMinutes: Math.min(Math.max(Number(m.timeoutMinutes) || MEDIA_DEFAULTS.timeoutMinutes, 1), MAX_TIMEOUT_MIN),
@@ -123,7 +136,7 @@ function plan(userId: string, a: Record<string, any>): Plan {
   const program = String(a.program || '');
   const args: string[] = (Array.isArray(a.args) ? a.args : typeof a.args === 'string' && a.args ? [a.args] : []).map(String);
   if (args.length > 400 || args.some((x) => x.length > 8000)) throw new Error('Too many or too long arguments');
-  const roots = [c.outputDir, ...c.scriptDirs, ...c.scriptDirs.map((d) => path.dirname(d))];
+  const roots = [...c.writeDirs, ...c.scriptDirs, ...c.scriptDirs.map((d) => path.dirname(d))];
   const uv = resolveBin('uv');
   if (program === 'script') {
     const name = String(a.script || '').replace(/^.*\bscripts\//, ''); // tolerate "scripts/x.py" / "~/.claude/skills/<s>/scripts/x.py"
@@ -165,7 +178,7 @@ function plan(userId: string, a: Record<string, any>): Plan {
     if (!py) throw new Error('uv / python3 not installed');
     return { bin: py, argv: ['-m', 'playwright', 'install', ...browsers], label: 'python3 -m playwright install' };
   }
-  throw new Error('program must be one of: script, ffmpeg, ffprobe, playwright_install, write_file, read_file, list_dir');
+  throw new Error('program must be one of: script, ffmpeg, ffprobe, playwright_install, write_file, read_file, list_dir, disk_free');
 }
 
 /** A path inside the output folder (relative, or absolute inside it); for reading, also inside a read-only folder. */
@@ -173,7 +186,7 @@ function outPath(c: ReturnType<typeof mediaConfig>, raw: unknown, forWrite = tru
   const rel = String(raw || '').trim();
   if (!rel) throw new Error('path is required (relative to the media output folder, e.g. "canal-dark/05-tema/roteiro.md")');
   const abs = path.resolve(c.outputDir, expandHome(rel));
-  if (inside(abs, c.outputDir)) return abs;
+  if (c.writeDirs.some((d) => inside(abs, d))) return abs;
   if (!forWrite) {
     // Symlinks resolved first, so a link inside a read-only folder can't point anywhere else.
     let real = abs;
@@ -181,9 +194,9 @@ function outPath(c: ReturnType<typeof mediaConfig>, raw: unknown, forWrite = tru
       real = fs.realpathSync(abs);
     } catch {}
     if (c.readDirs.some((d) => inside(real, d))) return real;
-    if (c.readDirs.length) throw new Error(`Path must be inside the media output folder (${c.outputDir}) or a read-only folder: ${c.readDirs.join(', ')}`);
+    if (c.readDirs.length) throw new Error(`Path must be inside the media output folders (${c.writeDirs.join(', ')}) or a read-only folder: ${c.readDirs.join(', ')}`);
   }
-  throw new Error(`Path must stay inside the media output folder (${c.outputDir})`);
+  throw new Error(`Path must stay inside the media output folders (${c.writeDirs.join(', ')})`);
 }
 
 /** write_file / read_file / list_dir: text files of an episode (roteiro.md, cenas.json, diagramas/*.html, QA reports). */
@@ -196,9 +209,9 @@ function fileOp(userId: string, a: Record<string, any>, opts?: ToolRunOpts): unk
     if (isMediaPath(p)) throw new Error('write_file is for text files; media files come from scripts or generate_image');
     fs.mkdirSync(path.dirname(p), { recursive: true });
     fs.writeFileSync(p, content);
-    if (opts?.userId) registerArtifact({ userId: opts.userId, runId: opts.runId, file: p, name: path.relative(c.outputDir, p), source: 'agent' });
-    opts?.onLog?.(`Wrote ${path.relative(c.outputDir, p)} (${content.length.toLocaleString('en')} chars)`);
-    return { written: path.relative(c.outputDir, p), chars: content.length };
+    if (opts?.userId) registerArtifact({ userId: opts.userId, runId: opts.runId, file: p, name: (inside(p, c.outputDir) ? path.relative(c.outputDir, p) : p), source: 'agent' });
+    opts?.onLog?.(`Wrote ${(inside(p, c.outputDir) ? path.relative(c.outputDir, p) : p)} (${content.length.toLocaleString('en')} chars)`);
+    return { written: (inside(p, c.outputDir) ? path.relative(c.outputDir, p) : p), chars: content.length };
   }
   const shown = inside(p, c.outputDir) ? path.relative(c.outputDir, p) : p;
   if (a.program === 'read_file') {
@@ -227,7 +240,19 @@ async function execute(userId: string, a: Record<string, any>, signal?: AbortSig
   const c = mediaConfig(userId);
   if (!c.enabled) throw new Error('The media pipeline is turned off (Settings → Media pipeline).');
   if (['write_file', 'read_file', 'list_dir'].includes(String(a.program))) return fileOp(userId, a, opts);
+  if (a.program === 'disk_free') return diskFree(userId, a);
   return runProgram(userId, a, signal, opts);
+}
+
+/** Free space where the output goes, so a step can check it has room before a long render. */
+function diskFree(userId: string, a: Record<string, any>) {
+  const c = mediaConfig(userId);
+  const target = a.path ? outPath(c, a.path, false) : c.outputDir;
+  let dir = target;
+  while (!fs.existsSync(dir) && path.dirname(dir) !== dir) dir = path.dirname(dir);
+  const st = fs.statfsSync(dir);
+  const gb = (n: number) => Math.round((n / 1024 ** 3) * 10) / 10;
+  return { path: target, freeGB: gb(st.bavail * st.bsize), totalGB: gb(st.blocks * st.bsize) };
 }
 
 function runProgram(userId: string, a: Record<string, any>, signal?: AbortSignal, opts?: ToolRunOpts): Promise<unknown> {
@@ -250,7 +275,8 @@ function runProgram(userId: string, a: Record<string, any>, signal?: AbortSignal
   log.write(`$ ${p.bin} ${p.argv.join(' ')}\n(cwd ${cwd})\n\n`);
   const timeoutMs = Math.min(Number(a.timeout_minutes) || c.timeoutMinutes, MAX_TIMEOUT_MIN) * 60_000;
   // Deep enough for <episode>/imagens/<scene>/<file> under folders like canal-dark/.
-  const before = snapshotMedia(c.outputDir, 8, true);
+  const before = new Map<string, number>();
+  for (const d of c.writeDirs) for (const [k, v] of snapshotMedia(d, 8, true)) before.set(k, v);
   const started = Date.now();
   opts?.onLog?.(`▶ ${p.label} ${args2text(p)}`.slice(0, 300));
 
@@ -316,10 +342,12 @@ function runProgram(userId: string, a: Record<string, any>, signal?: AbortSignal
       signal?.removeEventListener('abort', onAbort);
       flush(true);
       log.end(`\n[exit ${code}${timedOut ? ', timed out' : ''} after ${((Date.now() - started) / 1000).toFixed(1)}s]\n`);
-      const after = snapshotMedia(c.outputDir, 8, true);
+      const after = new Map<string, number>();
+      for (const d of c.writeDirs) for (const [k, v] of snapshotMedia(d, 8, true)) after.set(k, v);
+      const rel = (f: string) => (inside(f, c.outputDir) ? path.relative(c.outputDir, f) : f);
       const produced = [...after].filter(([f, m]) => before.get(f) !== m).map(([f]) => f);
-      if (opts?.userId) for (const f of produced.slice(0, 2000)) registerArtifact({ userId: opts.userId, runId: opts.runId, file: f, name: path.relative(c.outputDir, f), source: 'media' });
-      if (produced.length) opts?.onLog?.(`Saved ${produced.length} file(s): ${produced.slice(0, 5).map((f) => path.relative(c.outputDir, f)).join(', ')}${produced.length > 5 ? '…' : ''}`);
+      if (opts?.userId) for (const f of produced.slice(0, 2000)) registerArtifact({ userId: opts.userId, runId: opts.runId, file: f, name: rel(f), source: 'media' });
+      if (produced.length) opts?.onLog?.(`Saved ${produced.length} file(s): ${produced.slice(0, 5).map(rel).join(', ')}${produced.length > 5 ? '…' : ''}`);
       const text = tail.length > MAX_RESULT ? `…[earlier output cut; full log: ${logFile}]\n${tail.slice(-MAX_RESULT)}` : tail;
       resolve({
         command: p.label,
@@ -327,7 +355,7 @@ function runProgram(userId: string, a: Record<string, any>, signal?: AbortSignal
         timedOut,
         durationSeconds: Math.round((Date.now() - started) / 1000),
         outputDir: c.outputDir,
-        newFiles: produced.map((f) => path.relative(c.outputDir, f)),
+        newFiles: produced.map(rel),
         log: logFile,
         output: text.trim() || '(no output)',
       });
@@ -349,7 +377,9 @@ export function mediaToolImpl(userId: string): ToolImpl | null {
         `Run a media production step on the host machine and wait for it (long jobs are fine; output streams to the run log). ` +
  `program "script" runs one of the allowed Python scripts with python3 -I (or uv run when python/with are given or the script declares inline metadata); "ffmpeg"/"ffprobe" run those with the given args; "playwright_install" installs a browser for scripts that use Playwright. ` +
         `The working folder is the media output folder (${c.outputDir}), also given to scripts as $OUTPUT_DIR: write results there with relative paths. ` +
-        `Paths outside the output folder or the script folders are refused. New video/audio/image files are saved as artifacts of the run. ` +
+        (c.writeDirs.length > 1 ? `These folders are writable too (use absolute paths): ${c.writeDirs.slice(1).join(', ')}. ` : '') +
+        `"disk_free" reports the free space (GB) of the output folder, or of "path". ` +
+        `Paths outside these folders or the script folders are refused. New video/audio/image files are saved as artifacts of the run. ` +
         `write_file / read_file / list_dir work on text files inside the output folder: write an episode's roteiro.md, cenas.json, diagramas/*.html there before running the scripts that read them, and read reports such as qa/relatorio.md. ` +
         (c.readDirs.length ? `read_file / list_dir can also read (not write) absolute paths inside: ${c.readDirs.join(', ')} (skill folders, channel config). ` : '') +
         `Every call is a full model turn: put related steps in one script or one ffmpeg command instead of many small calls, and list a folder once instead of again after each step. ` +
@@ -357,7 +387,7 @@ export function mediaToolImpl(userId: string): ToolImpl | null {
       parameters: {
         type: 'object',
         properties: {
-          program: { type: 'string', enum: ['script', 'ffmpeg', 'ffprobe', 'playwright_install', 'write_file', 'read_file', 'list_dir'] },
+          program: { type: 'string', enum: ['script', 'ffmpeg', 'ffprobe', 'playwright_install', 'write_file', 'read_file', 'list_dir', 'disk_free'] },
           path: { type: 'string', description: 'For write_file / read_file / list_dir: path relative to the output folder, e.g. "canal-dark/05-tema/roteiro.md"' },
           content: { type: 'string', description: 'For write_file: the full text to write (UTF-8)' },
           script: { type: 'string', description: 'For program "script": the file name, e.g. "render.py"' },

@@ -406,7 +406,7 @@ interface MediaStatus {
   outputExists: boolean;
 }
 
-function MediaPipeline({ enabled, value, onSave }: { enabled: boolean; value: { outputDir?: string; scriptDirs?: string[]; readDirs?: string[]; timeoutMinutes?: number }; onSave: (v: any, msg: string) => Promise<boolean> }) {
+function MediaPipeline({ enabled, value, onSave }: { enabled: boolean; value: { outputDir?: string; extraOutputDirs?: string[]; scriptDirs?: string[]; readDirs?: string[]; timeoutMinutes?: number }; onSave: (v: any, msg: string) => Promise<boolean> }) {
   const [st, setSt] = useState<MediaStatus | null>(null);
   const load = () => api.get<MediaStatus>('/media/status').then(setSt).catch(() => {});
   const refreshTools = useApp((x) => x.refreshTools);
@@ -452,6 +452,19 @@ function MediaPipeline({ enabled, value, onSave }: { enabled: boolean; value: { 
               onBlur={(e) => {
                 const dirs = e.target.value.split('\n').map((x) => x.trim()).filter(Boolean);
                 if (dirs.join('\n') !== (value.scriptDirs || []).join('\n')) update({ scriptDirs: dirs.length ? dirs : undefined }, 'Script folders saved');
+              }}
+            />
+          </div>
+          <div>
+            <label className="label">More output folders (one per line: agents may write and render there too)</label>
+            <textarea
+              className="field mt-1.5 font-mono !text-[12px]"
+              rows={2}
+              defaultValue={(value.extraOutputDirs || []).join('\n')}
+              placeholder="~/Videos"
+              onBlur={(e) => {
+                const dirs = e.target.value.split('\n').map((x) => x.trim()).filter(Boolean);
+                if (dirs.join('\n') !== (value.extraOutputDirs || []).join('\n')) update({ extraOutputDirs: dirs.length ? dirs : undefined }, 'Output folders saved');
               }}
             />
           </div>
