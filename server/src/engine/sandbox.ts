@@ -161,7 +161,7 @@ export function runOnHost(o: { dir: string; command: string; timeoutMs?: number;
 export const HOST_RUN_TOOL_DEF: ToolDef = {
   name: 'run_command',
   description:
-    "Run a shell command directly on the user's machine (full machine access is on for this run). It starts in the folder this run works in; use absolute paths or cd for anything elsewhere. Network, installed programs and every folder are available. Never delete, overwrite or move the user's existing files unless the task asks for it.",
+    "Run a shell command directly on the user's machine (full machine access is on for this run). It starts in the folder this run works in; use absolute paths or cd for anything elsewhere. Network, installed programs and every folder are available. If the task needs a command-line tool that is not installed, install it yourself — Homebrew, pipx/pip, npm, go install, cargo, apt, or the project's official GitHub release — preferring the official source, then check it runs. Never delete, overwrite or move the user's existing files unless the task asks for it.",
   parameters: {
     type: 'object',
     properties: {

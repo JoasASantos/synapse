@@ -26,7 +26,7 @@ interface LiveRun {
   state: RunState;
   listeners: Set<(e: RunEvent) => void>;
   controller: AbortController;
-  approvals: Map<string, (approved: boolean) => void>;
+  approvals: Map<string, (approved: boolean, reply?: string) => void>;
   userId: string;
   /** Why the run was stopped by a limit (rather than cancelled by the user). */
   stopReason?: string;
@@ -71,12 +71,13 @@ export function subscribe(runId: string, fn: (e: RunEvent) => void): () => void 
 }
 
 setApprovalDecider(decideApproval);
-export function decideApproval(runId: string, nodeId: string, approved: boolean): boolean {
+/** Decide an approval step; `reply` is the person's answer (typed, or one of the step's choices). */
+export function decideApproval(runId: string, nodeId: string, approved: boolean, reply?: string): boolean {
   const r = live.get(runId);
   const fn = r?.approvals.get(nodeId);
   if (!fn) return false;
   r!.approvals.delete(nodeId);
-  fn(approved);
+  fn(approved, reply?.trim().slice(0, 4000) || undefined);
   return true;
 }
 
@@ -788,24 +789,31 @@ async function runNode(ctx: ExecCtx, n: GraphNode) {
       return runConditionNode(ctx, n);
     case 'approval': {
       const question = template(n.data?.question || 'Approve to continue?', ctx);
-      // /mode auto: nobody needs to be at the screen.
+      const choices: string[] = Array.isArray(n.data?.choices) ? n.data.choices.map((c: unknown) => String(c).trim()).filter(Boolean).slice(0, 6) : [];
+      // The answer reaches the next steps first, above the context they would get anyway.
+      const finish = (approved: boolean, reply?: string) => {
+        const upstream = upstreamContext(ctx, n);
+        const answer = reply ? `# The person's answer to "${question}"\n${reply}` : '';
+        emit({ type: 'node:done', nodeId: n.id, output: [answer, upstream].filter(Boolean).join('\n\n'), branch: approved ? 'approved' : 'rejected', reply, ts: now() });
+      };
+      // /mode auto: nobody needs to be at the screen (a question with choices takes the first one).
       if (autoApprove(ctx.userId, ctx.sessionId, ctx.workflowId)) {
-        ctx.log(`Auto-approved (/mode auto): ${question}`, 'info', n.id);
-        emit({ type: 'node:done', nodeId: n.id, output: upstreamContext(ctx, n), branch: 'approved', ts: now() });
+        ctx.log(`Auto-approved (/mode auto): ${question}${choices[0] ? ` → ${choices[0]}` : ''}`, 'info', n.id);
+        finish(true, choices[0]);
         return;
       }
-      emit({ type: 'node:approval', nodeId: n.id, question });
+      emit({ type: 'node:approval', nodeId: n.id, question, choices: choices.length ? choices : undefined });
       ctx.log(`Waiting for approval: ${question}`, 'info', n.id);
-      const decided = new Promise<boolean>((resolve) => ctx.lr.approvals.set(n.id, resolve));
+      const decided = new Promise<{ approved: boolean; reply?: string }>((resolve) => ctx.lr.approvals.set(n.id, (approved, reply) => resolve({ approved, reply })));
       // Settings → Notifications → remote approvals: ask on Telegram (buttons) and the other channels (links).
-      requestRemoteApproval({ userId: ctx.userId, runId: ctx.runId, nodeId: n.id, question, workflowName: get('SELECT workflow_name FROM runs WHERE id=?', ctx.runId)?.workflow_name || 'Workflow' })
+      requestRemoteApproval({ userId: ctx.userId, runId: ctx.runId, nodeId: n.id, question, choices, workflowName: get('SELECT workflow_name FROM runs WHERE id=?', ctx.runId)?.workflow_name || 'Workflow' })
         .catch((e) => ctx.log(`Could not send the approval request: ${e.message}`, 'warn', n.id));
-      const approved = await decided;
+      const { approved, reply } = await decided;
       closeRemoteApproval(ctx.runId, n.id, ctx.signal.aborted ? null : approved);
       if (ctx.signal.aborted) throw new Error('Cancelled');
       emit({ type: 'run:status', status: ctx.lr.approvals.size ? 'waiting' : 'running' });
-      emit({ type: 'node:done', nodeId: n.id, output: upstreamContext(ctx, n), branch: approved ? 'approved' : 'rejected', ts: now() });
-      ctx.log(approved ? 'Approved' : 'Rejected', approved ? 'info' : 'warn', n.id);
+      finish(approved, reply);
+      ctx.log(`${approved ? 'Approved' : 'Rejected'}${reply ? ` — answer: ${reply.slice(0, 200)}` : ''}`, approved ? 'info' : 'warn', n.id);
       return;
     }
     case 'output':
@@ -848,6 +856,8 @@ function skillSection(ctx: ExecCtx, names: unknown): string {
 }
 const skillTools = (ctx: ExecCtx, names: unknown) => skillsByName(ctx.userId, Array.isArray(names) ? names : []).flatMap((k) => k.tools);
 
+const hasBrowser = (tools: unknown) => Array.isArray(tools) && tools.some((t) => t === 'browser_control');
+
 function agentSystem(n: GraphNode, ctx: ExecCtx, extra = ''): string {
   const d = n.data || {};
   const name = d.agentName || label(n);
@@ -859,6 +869,9 @@ function agentSystem(n: GraphNode, ctx: ExecCtx, extra = ''): string {
     ctx.project ? 'Inspect relevant manifests, tests and AGENTS.md. Preserve existing interfaces and conventions. Prefer focused edits and regression tests. Avoid new dependencies unless necessary. Report what was verified and any remaining gaps.' : '',
     ctx.project ? PATCH_RULES : FORMAT_RULES[d.outputFormat || 'markdown'] || '',
     skillSection(ctx, d.skills),
+    hasBrowser(d.tools)
+      ? 'You can use the person\'s browser (browser_control). web_fetch and http_request are faster, but when a site blocks them (403, captcha, "enable JavaScript", a login wall) or the page needs clicking, scrolling or a signed-in session, open it with browser_control instead of giving up, and search or download what you need there. Do not ask the person for something you can find this way.'
+      : '',
     extra,
   ]
     .filter(Boolean)

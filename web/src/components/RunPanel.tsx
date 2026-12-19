@@ -83,7 +83,7 @@ export function RunPanel({
   runId: string | null;
   tab: RunTab;
   onTab: (t: RunTab) => void;
-  onApprove?: (nodeId: string, ok: boolean) => void;
+  onApprove?: (nodeId: string, ok: boolean, reply?: string) => void;
 }) {
   const live = useLiveHtml(graph, run);
   const rf = useRunFiles(runId, run, graph);
@@ -134,16 +134,7 @@ export function RunPanel({
       </div>
 
       {waiting.length > 0 && onApprove && (
-        <div className="mx-3 mt-3 rounded-xl border border-warn/25 bg-warn/[0.06] p-3 flex items-center gap-3">
-          <Hand className="size-4 text-warn shrink-0" />
-          <div className="text-[13px] text-ink-50 flex-1">{run!.nodes[waiting[0].id].question}</div>
-          <Button size="sm" variant="danger" onClick={() => onApprove(waiting[0].id, false)} icon={<X className="size-3.5" />}>
-            Reject
-          </Button>
-          <Button size="sm" variant="accent" onClick={() => onApprove(waiting[0].id, true)} icon={<Check className="size-3.5" />}>
-            Approve
-          </Button>
-        </div>
+        <ApprovalPrompt key={waiting[0].id} question={run!.nodes[waiting[0].id].question || ''} choices={run!.nodes[waiting[0].id].choices} onDecide={(ok, reply) => onApprove(waiting[0].id, ok, reply)} />
       )}
 
       {runId && termOpened === runId && (
@@ -383,6 +374,50 @@ export function Stat({ label, value, sub }: { label: string; value: ReactNode; s
       <div className="text-[11px] text-ink-400">{label}</div>
       <div className="text-[20px] font-semibold tracking-tight text-ink-50 mt-0.5 tabular-nums">{value}</div>
       {sub && <div className="text-[11px] text-ink-400 mt-0.5">{sub}</div>}
+    </div>
+  );
+}
+
+/** An approval step waiting for the person: its choices, a typed answer, Approve / Reject. */
+function ApprovalPrompt({ question, choices, onDecide }: { question: string; choices?: string[]; onDecide: (ok: boolean, reply?: string) => void }) {
+  const [reply, setReply] = useState('');
+  const [sent, setSent] = useState(false);
+  const decide = (ok: boolean, r = reply) => {
+    if (sent) return;
+    setSent(true);
+    onDecide(ok, r.trim() || undefined);
+  };
+  return (
+    <div className="mx-3 mt-3 rounded-xl border border-warn/25 bg-warn/[0.06] p-3 space-y-2.5">
+      <div className="flex items-start gap-3">
+        <Hand className="size-4 text-warn shrink-0 mt-0.5" />
+        <div className="text-[13px] text-ink-50 flex-1 whitespace-pre-wrap">{question}</div>
+      </div>
+      {!!choices?.length && (
+        <div className="flex flex-wrap gap-1.5 pl-7">
+          {choices.map((c) => (
+            <button key={c} disabled={sent} onClick={() => decide(true, c)} className="rounded-full border border-white/[0.1] bg-white/[0.04] px-3 py-1.5 text-[12.5px] text-ink-100 hover:bg-lav-400/15 hover:border-lav-400/40 disabled:opacity-50">
+              {c}
+            </button>
+          ))}
+        </div>
+      )}
+      <div className="flex items-center gap-2 pl-7">
+        <input
+          className="field flex-1 !py-1.5 !text-[12.5px]"
+          value={reply}
+          disabled={sent}
+          onChange={(e) => setReply(e.target.value)}
+          onKeyDown={(e) => e.key === 'Enter' && reply.trim() && decide(true)}
+          placeholder={choices?.length ? 'Or type your own answer… (Enter sends it)' : 'Answer or add instructions (optional) — Enter approves with it'}
+        />
+        <Button size="sm" variant="danger" disabled={sent} onClick={() => decide(false)} icon={<X className="size-3.5" />}>
+          Reject
+        </Button>
+        <Button size="sm" variant="accent" disabled={sent} onClick={() => decide(true)} icon={<Check className="size-3.5" />}>
+          {reply.trim() ? 'Send' : 'Approve'}
+        </Button>
+      </div>
     </div>
   );
 }

@@ -141,7 +141,7 @@ function Editor() {
     setRunInputOpen(true);
   };
 
-  const approve = useCallback((nodeId: string, approved: boolean) => runId && api.post(`/runs/${runId}/approve`, { nodeId, approved }).catch((e) => toast(e.message, 'error')), [runId]);
+  const approve = useCallback((nodeId: string, approved: boolean, reply?: string) => runId && api.post(`/runs/${runId}/approve`, { nodeId, approved, reply }).catch((e) => toast(e.message, 'error')), [runId]);
 
   // ---- graph editing
   const updateNode = useCallback((nodeId: string, patch: Record<string, any>) => setNodes((ns) => ns.map((n) => (n.id === nodeId ? { ...n, data: { ...n.data, ...patch } } : n))), [setNodes]);

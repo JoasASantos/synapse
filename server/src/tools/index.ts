@@ -82,7 +82,7 @@ export async function assertReachable(host: string, opts?: ToolRunOpts) {
 }
 
 /** fetch() that re-checks the destination on every redirect hop. */
-async function guardedFetch(url: string, init: RequestInit, opts?: ToolRunOpts, follow = true): Promise<Response> {
+export async function guardedFetch(url: string, init: RequestInit, opts?: ToolRunOpts, follow = true): Promise<Response> {
   let current = url;
   for (let hop = 0; hop < 6; hop++) {
     await assertReachable(new URL(current).hostname, opts);

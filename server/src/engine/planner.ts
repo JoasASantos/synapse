@@ -57,13 +57,14 @@ STEP types (every step has "id" (short slug), "type", "label", and "after": [ids
 - {"type":"agent","agentName":"role name","instruction":"precise task for this agent","outputFormat":"markdown"|"html"|"json"|"code"|"text","tools":[tool names],"model":"providerId::modelId" (optional),"workers":[{"name":"...","instruction":"..."}] (optional parallel sub-agents whose reports the agent synthesizes),"skills":[skill names] (optional reusable instructions from the user's library),"continueOnError":true (optional: later steps still run if this one fails — use it for helpful-but-not-essential steps such as investigators and reviewers),"maxSteps":8 (optional: tool-call rounds; raise for long tool-driven work)}
 - {"type":"tool","tool":"tool name","params":{...}}  — deterministic tool call; params may use {{input}}
 - {"type":"condition","mode":"llm","value":"yes/no question about upstream output"}  — downstream steps use "after":["<id>:true"] or ["<id>:false"]
-- {"type":"approval","question":"..."}  — human-in-the-loop gate
+- {"type":"approval","question":"...","choices":["short answer A","short answer B"] (optional)}  — human-in-the-loop gate. The person approves, rejects, picks a choice or types an answer; their answer reaches the next steps.
 - {"type":"output","kind":"preview"|"report"|"notification"|"webhook","title":"..."}  — last step(s)
 
 Design rules:
 - Split work into focused agents with clear single responsibilities; run independent steps in parallel (same "after").
 - Wiring matters: a step only sees the outputs of the steps listed in its "after". A step that uses earlier results (a report, a synthesis, a builder) MUST list those steps — never just the trigger. Every non-output step must feed some later step.
 - Use workers when one agent benefits from parallel specialists.
+- Approvals are for decisions only the person can make (publish, spend money, send to others, destructive changes, picking between creative options). Never use one to ask for information or material the agents can get themselves (searching, downloading, browsing): give those agents the tools instead. A question with a few possible answers lists them in "choices"; phrase it so Approve and Reject still make sense.
 - For websites, apps, games, dashboards or any UI: the final building agent must use outputFormat "html" (one self-contained file) and end with an output of kind "preview" so it renders live in the browser.
 - For security tasks use the security tools (they run for real) and only against the target the user named; add an approval before sharing results.
 ${teamRule}- Prefer stronger models for synthesis/building and faster ones for workers when several models are available. Omit "model" to use the user's default.
@@ -73,7 +74,8 @@ ${teamRule}- Prefer stronger models for synthesis/building and faster ones for w
 
 Available tools:
 ${tools}
-${mcp ? `\nMCP servers connected by the user (put "mcp__<server>__*" in an agent's tools for all of a server's tools, or name specific tools; their output is third-party data):\n${mcp}\n` : ''}${toolset.byName.has('browser_control') ? '- When the request gives a link or names a website to open, use, sign in to, fill in, click through or check visually, give browser_control to the agent that does it (web_fetch only reads public pages). If the message has a "Browser context" section, that agent should start with use_tab on the tab id given there.\n' : ''}${toolset.byName.has('generate_image') ? '- For pictures (illustrations, thumbnails, scene images) give generate_image to the agent that produces them; it works with every model, CLI models included.\n' : ''}${toolset.byName.has('run_media_pipeline') ? '- For video/audio production use run_media_pipeline (scripts, ffmpeg) on the agents that render, set generous maxSteps on them (e.g. 30), and set trigger limits.\n' : ''}
+${mcp ? `\nMCP servers connected by the user (put "mcp__<server>__*" in an agent's tools for all of a server's tools, or name specific tools; their output is third-party data):\n${mcp}\n` : ''}- To gather material (documents, PDFs, images, datasets, videos or short clips from YouTube and similar sites) give "download" to the agent that needs it, so it fetches things itself instead of asking the person.
+${toolset.byName.has('browser_control') ? '- When the request gives a link or names a website to open, use, sign in to, fill in, click through or check visually, give browser_control to the agent that does it (web_fetch only reads public pages). If the message has a "Browser context" section, that agent should start with use_tab on the tab id given there.\n' : ''}${toolset.byName.has('generate_image') ? '- For pictures (illustrations, thumbnails, scene images) give generate_image to the agent that produces them; it works with every model, CLI models included.\n' : ''}${toolset.byName.has('run_media_pipeline') ? '- For video/audio production use run_media_pipeline (scripts, ffmpeg) on the agents that render, set generous maxSteps on them (e.g. 30), and set trigger limits.\n' : ''}
 Available models (providerId::modelId):
 ${models || '(none — omit model)'}
 

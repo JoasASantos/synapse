@@ -4,7 +4,7 @@ import type { RunState } from '@/lib/types';
 export interface CanvasCtx {
   run: RunState | null;
   editable: boolean;
-  onApprove?: (nodeId: string, approved: boolean) => void;
+  onApprove?: (nodeId: string, approved: boolean, reply?: string) => void;
   onRun?: () => void;
   onUpdate?: (nodeId: string, patch: Record<string, any>) => void;
   onOpenNode?: (nodeId: string) => void;

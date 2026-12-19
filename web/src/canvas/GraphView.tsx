@@ -15,7 +15,7 @@ export function GraphView(props: {
   graph: Graph | null;
   run: RunState | null;
   revealKey?: string | number;
-  onApprove?: (nodeId: string, ok: boolean) => void;
+  onApprove?: (nodeId: string, ok: boolean, reply?: string) => void;
   onOpenNode?: (nodeId: string) => void;
   /** Called from the details panel's "Preview" button. */
   onPreview?: () => void;

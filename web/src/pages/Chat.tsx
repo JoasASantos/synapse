@@ -478,8 +478,8 @@ export function ChatPage() {
   };
 
   const approve = useCallback(
-    (nodeId: string, approved: boolean) => {
-      if (activeRunId) api.post(`/runs/${activeRunId}/approve`, { nodeId, approved }).catch((e) => toast(e.message, 'error'));
+    (nodeId: string, approved: boolean, reply?: string) => {
+      if (activeRunId) api.post(`/runs/${activeRunId}/approve`, { nodeId, approved, reply }).catch((e) => toast(e.message, 'error'));
     },
     [activeRunId],
   );

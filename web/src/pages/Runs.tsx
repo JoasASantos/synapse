@@ -119,7 +119,7 @@ export function RunDetailPage() {
   useEffect(() => {
     api.get<RunSummary>(`/runs/${id}`).then(setMeta).catch(() => nav('/runs'));
   }, [id]);
-  const approve = useCallback((nodeId: string, approved: boolean) => api.post(`/runs/${id}/approve`, { nodeId, approved }).catch((e) => toast(e.message, 'error')), [id]);
+  const approve = useCallback((nodeId: string, approved: boolean, reply?: string) => api.post(`/runs/${id}/approve`, { nodeId, approved, reply }).catch((e) => toast(e.message, 'error')), [id]);
   return (
     <div className="h-full flex flex-col">
       <div className="h-12 shrink-0 flex items-center gap-3 px-3 border-b border-white/[0.05]">

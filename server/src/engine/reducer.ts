@@ -54,6 +54,10 @@ export interface NodeRunState {
   branch?: string;
   html?: string;
   question?: string;
+  /** Answers offered by an approval step (the person may also type one). */
+  choices?: string[];
+  /** What the person answered at an approval step. */
+  reply?: string;
   /** Files this node wrote with the edit_file / write_file tools (patch runs): path → full new content. */
   files?: Record<string, string | null>;
 }
@@ -86,9 +90,9 @@ export type RunEvent =
   | { type: 'node:file'; nodeId: string; path: string; content: string | null }
   | { type: 'worker:status'; nodeId: string; workerId: string; name: string; status: NodeStatus; error?: string; model?: string; provider?: string }
   | { type: 'node:usage'; nodeId: string; workerId?: string; usage: TokenUsage }
-  | { type: 'node:done'; nodeId: string; output: string; branch?: string; html?: string; ts: number }
+  | { type: 'node:done'; nodeId: string; output: string; branch?: string; html?: string; reply?: string; ts: number }
   | { type: 'node:error'; nodeId: string; error: string; ts: number }
-  | { type: 'node:approval'; nodeId: string; question: string }
+  | { type: 'node:approval'; nodeId: string; question: string; choices?: string[] }
   | { type: 'run:status'; status: RunStatus }
   | { type: 'run:done'; status: RunStatus; ts: number; error?: string; output?: string; html?: string }
   | { type: 'log'; level: 'info' | 'warn' | 'error'; message: string; nodeId?: string; ts: number };
@@ -210,6 +214,8 @@ export function applyEvent(s: RunState, e: RunEvent): RunState {
       n.finishedAt = e.ts;
       if (e.branch) n.branch = e.branch;
       if (e.html) n.html = e.html;
+      if (e.reply) n.reply = e.reply;
+      n.choices = undefined;
       break;
     }
     case 'node:error': {
@@ -223,6 +229,7 @@ export function applyEvent(s: RunState, e: RunEvent): RunState {
       const n = node(e.nodeId);
       n.status = 'waiting';
       n.question = e.question;
+      n.choices = e.choices;
       s.status = 'waiting';
       break;
     }

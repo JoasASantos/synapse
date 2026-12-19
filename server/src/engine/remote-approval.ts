@@ -18,6 +18,7 @@ interface Pending {
   runId: string;
   nodeId: string;
   question: string;
+  choices: string[];
   workflow: string;
   expires: number;
   /** Telegram messages that carry the buttons, to update once decided. */
@@ -25,7 +26,7 @@ interface Pending {
 }
 
 const pending = new Map<string, Pending>();
-let decide: (runId: string, nodeId: string, approved: boolean) => boolean = () => false;
+let decide: (runId: string, nodeId: string, approved: boolean, reply?: string) => boolean = () => false;
 /** The executor hands in its decideApproval (avoids an import cycle). */
 export const setApprovalDecider = (fn: typeof decide) => (decide = fn);
 
@@ -44,10 +45,10 @@ const tg = (botToken: string, method: string, body: unknown, timeoutMs = 15_000)
   fetch(`https://api.telegram.org/bot${botToken}/${method}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs) })
     .then((r) => r.json() as Promise<any>);
 
-export async function requestRemoteApproval(o: { userId: string; runId: string; nodeId: string; question: string; workflowName: string }) {
+export async function requestRemoteApproval(o: { userId: string; runId: string; nodeId: string; question: string; choices?: string[]; workflowName: string }) {
   if (!remoteApprovalsOn(o.userId)) return;
   const token = crypto.randomBytes(18).toString('base64url');
-  const p: Pending = { token, userId: o.userId, runId: o.runId, nodeId: o.nodeId, question: o.question, workflow: o.workflowName, expires: Date.now() + 7 * 86_400_000, messages: [] };
+  const p: Pending = { token, userId: o.userId, runId: o.runId, nodeId: o.nodeId, question: o.question, choices: o.choices || [], workflow: o.workflowName, expires: Date.now() + 7 * 86_400_000, messages: [] };
   pending.set(token, p);
   const base = appUrlOf(o.userId);
   const link = base ? `${base}/api/approve/${token}` : '';
@@ -56,7 +57,11 @@ export async function requestRemoteApproval(o: { userId: string; runId: string; 
   for (const c of telegramChannels(o.userId)) {
     const r = await tg(c.botToken, 'sendMessage', {
       chat_id: c.chatId, text, disable_web_page_preview: true,
-      reply_markup: { inline_keyboard: [[{ text: '✅ Approve', callback_data: `ap:${token}` }, { text: '✋ Reject', callback_data: `rj:${token}` }]] },
+      // Choices first (each approves with that answer), then Approve / Reject.
+      reply_markup: { inline_keyboard: [
+        ...p.choices.map((c, i) => [{ text: c.slice(0, 60), callback_data: `ch${i}:${token}` }]),
+        [{ text: '✅ Approve', callback_data: `ap:${token}` }, { text: '✋ Reject', callback_data: `rj:${token}` }],
+      ] },
     }).catch((e) => ({ ok: false, description: e.message }));
     if (r?.ok) p.messages.push({ botToken: c.botToken, chatId: String(c.chatId), messageId: r.result.message_id });
     else console.error('[remote-approval] telegram', r?.description);
@@ -71,11 +76,11 @@ export async function requestRemoteApproval(o: { userId: string; runId: string; 
 }
 
 /** Decide from a button or link. */
-export function decideByToken(token: string, approved: boolean, via: string): { ok: boolean; text: string } {
+export function decideByToken(token: string, approved: boolean, via: string, reply?: string): { ok: boolean; text: string } {
   const p = pending.get(token);
   if (!p || p.expires < Date.now()) return { ok: false, text: 'This approval is no longer open (already decided, or the run ended).' };
-  const done = decide(p.runId, p.nodeId, approved);
-  settle(p, approved, via);
+  const done = decide(p.runId, p.nodeId, approved, reply);
+  settle(p, approved, reply ? `${via}: ${reply.slice(0, 80)}` : via);
   return done ? { ok: true, text: approved ? 'Approved — the run continues.' : 'Rejected — the run takes the rejected branch.' } : { ok: false, text: 'This approval is no longer open.' };
 }
 
@@ -99,7 +104,7 @@ export function closeRemoteApproval(runId: string, nodeId: string, approved: boo
 
 export const pendingFor = (token: string) => {
   const p = pending.get(token);
-  return p && p.expires > Date.now() ? { question: p.question, workflow: p.workflow } : null;
+  return p && p.expires > Date.now() ? { question: p.question, workflow: p.workflow, choices: p.choices } : null;
 };
 
 // ---- Telegram long polling, only while something waits for a decision
@@ -135,7 +140,8 @@ async function pollBot(bot: string, chats: Set<string>) {
     const p = pending.get(token || '');
     let reply = 'This approval is no longer open.';
     if (p && chats.has(chat) && p.messages.some((m) => m.chatId === chat && m.botToken === bot)) {
-      reply = decideByToken(token, kind === 'ap', 'from Telegram').text;
+      const choice = /^ch(\d)$/.exec(kind)?.[1];
+      reply = choice !== undefined ? decideByToken(token, true, 'from Telegram', p.choices[Number(choice)]).text : decideByToken(token, kind === 'ap', 'from Telegram').text;
     }
     void tg(bot, 'answerCallbackQuery', { callback_query_id: q.id, text: reply.slice(0, 190) }).catch(() => {});
   }
@@ -149,12 +155,15 @@ export function approvalPage(token: string, result?: { ok: boolean; text: string
     ? `<h1>${result.ok ? '✓' : '—'} ${esc(result.text)}</h1>`
     : p
       ? `<p class="w">${esc(p.workflow)}</p><h1>${esc(p.question)}</h1>
-         <form method="post"><button name="d" value="approve" class="ok">Approve</button><button name="d" value="reject">Reject</button></form>`
+         <form method="post">${p.choices.map((c, i) => `<button name="c" value="${i}" class="ch">${esc(c)}</button>`).join('')}
+         <textarea name="r" rows="2" placeholder="Or type an answer (optional)"></textarea>
+         <div class="row"><button name="d" value="approve" class="ok">Approve</button><button name="d" value="reject">Reject</button></div></form>`
       : '<h1>This approval is no longer open.</h1>';
   return `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Synapse approval</title>
 <style>body{font:16px -apple-system,system-ui,sans-serif;background:#0f0f14;color:#e4e4eb;display:grid;place-items:center;min-height:100vh;margin:0;padding:24px;box-sizing:border-box}
 main{max-width:520px;width:100%}h1{font-size:20px;line-height:1.4;font-weight:600;white-space:pre-wrap}.w{color:#9ca3af;font-size:13px;margin:0 0 8px}
-form{display:flex;gap:10px;margin-top:24px}button{flex:1;padding:14px;border-radius:12px;border:1px solid #333;background:#1b1b22;color:#e4e4eb;font-size:15px;cursor:pointer}
+form{display:flex;flex-direction:column;gap:10px;margin-top:24px}.row{display:flex;gap:10px}button{flex:1;padding:14px;border-radius:12px;border:1px solid #333;background:#1b1b22;color:#e4e4eb;font-size:15px;cursor:pointer}
+.ch{text-align:left}textarea{background:#1b1b22;border:1px solid #333;border-radius:12px;color:#e4e4eb;padding:12px;font:inherit;resize:vertical}
 .ok{background:#b79cff;color:#0f0f14;border:0;font-weight:600}</style></head><body><main>${body}</main></body></html>`;
 }
 

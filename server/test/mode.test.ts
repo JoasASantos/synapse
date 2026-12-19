@@ -66,3 +66,30 @@ test('remote approval: a link decides the waiting step; GET only shows the quest
   assert.equal(st.nodes.ok.branch, 'rejected');
   assert.equal(decideByToken(token, true, 'test').ok, false, 'a link works once');
 });
+
+test('an approval answer (typed or a choice) reaches the next step', async () => {
+  const { decideApproval } = await import('../src/engine/executor.ts');
+  sqlRun("UPDATE sessions SET mode='manual' WHERE id='s_m'");
+  sqlRun("UPDATE users SET settings_json='{}' WHERE id='u_m'");
+  const g: any = {
+    nodes: [
+      { id: 't', type: 'trigger', position: { x: 0, y: 0 }, data: {} },
+      { id: 'ask', type: 'approval', position: { x: 0, y: 0 }, data: { question: 'Where do the trailers come from?', choices: ['I send YouTube links', 'Search for them'] } },
+      { id: 'next', type: 'agent', position: { x: 0, y: 0 }, data: { label: 'next', instruction: 'Use the answer', providerId: 'sandbox', model: 'sim-swift' } },
+    ],
+    edges: [{ id: 'a', source: 't', target: 'ask' }, { id: 'b', source: 'ask', sourceHandle: 'approved', target: 'next' }],
+  };
+  const id = startRun({ userId: 'u_m', sessionId: 's_m', graph: g, workflowName: 'w', input: '', trigger: 'chat' });
+  const waiting = await wait(id, (s) => s === 'waiting');
+  assert.deepEqual(waiting.nodes.ask.choices, ['I send YouTube links', 'Search for them']);
+  assert.equal(decideApproval(id, 'ask', true, 'Search for them'), true);
+  const st = await wait(id, (s) => s === 'completed');
+  assert.equal(st.nodes.ask.reply, 'Search for them');
+  assert.match(st.nodes.ask.output || '', /The person's answer to "Where do the trailers come from\?"\nSearch for them/);
+  assert.equal(st.nodes.ask.choices, undefined);
+  // Auto mode takes the first choice.
+  sqlRun("UPDATE sessions SET mode='auto' WHERE id='s_m'");
+  const auto = await wait(startRun({ userId: 'u_m', sessionId: 's_m', graph: g, workflowName: 'w', input: '', trigger: 'chat' }), (s) => s === 'completed');
+  assert.equal(auto.nodes.ask.reply, 'I send YouTube links');
+  sqlRun("UPDATE sessions SET mode='manual' WHERE id='s_m'");
+});

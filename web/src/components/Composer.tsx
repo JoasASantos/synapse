@@ -149,11 +149,12 @@ export function Composer({
 
   const detectSlash = (text: string, caret: number) => {
     const before = text.slice(0, caret);
-    const am = before.match(/^\s*\/([a-z]+)\s+([^\n]*)$/i);
+    // "/mode" or "/mode au": the command is complete, so offer its choices (no space needed).
+    const am = before.match(/^\s*\/([a-z]+)(?:\s+([^\n]*))?$/i);
     const cmd = am ? CHAT_COMMANDS.find((c) => c.name === am[1].toLowerCase() && c.args?.length) : undefined;
-    setArgMenu(cmd ? { cmd, q: am![2] } : null);
+    setArgMenu(cmd ? { cmd, q: am![2] || '' } : null);
     if (cmd) setHi(0);
-    const m = before.match(/(?:^|\s)\/([a-z0-9-]*)$/i);
+    const m = cmd ? null : before.match(/(?:^|\s)\/([a-z0-9-]*)$/i);
     if (m) {
       setSlash({ q: m[1], start: caret - m[1].length - 1 });
       setHi(0);
@@ -191,6 +192,26 @@ export function Composer({
       ta.current?.focus();
       ta.current?.setSelectionRange(pos, pos);
     });
+  };
+
+  // Inline completion: the rest of the highlighted command or option, shown faded after the caret.
+  const caretAtEnd = (ta.current?.selectionStart ?? value.length) === value.length && !value.includes('\n');
+  const ghost = (() => {
+    if (!caretAtEnd) return '';
+    if (slash && slash.q && matches[hi]?.name.startsWith(slash.q.toLowerCase())) return matches[hi].name.slice(slash.q.length);
+    if (argMenu && argMatches[hi]?.value) {
+      const typed = argMenu.q;
+      const label = argMatches[hi].value;
+      if (!typed) return (value.endsWith(' ') ? '' : ' ') + label;
+      if (label.toLowerCase().startsWith(typed.toLowerCase())) return label.slice(typed.length);
+    }
+    return '';
+  })();
+  const acceptGhost = () => {
+    const next = value + ghost;
+    onChange(next);
+    detectSlash(next, next.length);
+    requestAnimationFrame(() => ta.current?.setSelectionRange(next.length, next.length));
   };
 
   /** Choosing an option runs the command at once. */
@@ -396,6 +417,14 @@ export function Composer({
         </div>
       )}
 
+      <div className="relative">
+      {ghost && (
+        <div aria-hidden className="pointer-events-none absolute left-0 right-0 top-0 px-4 pt-3 text-[13.5px] whitespace-pre-wrap break-words">
+          <span className="invisible">{value}</span>
+          <span className="text-ink-500">{ghost}</span>
+          <span className="ml-2 text-[10.5px] text-ink-600 align-middle">Tab</span>
+        </div>
+      )}
       <textarea
         ref={ta}
         value={value}
@@ -412,6 +441,8 @@ export function Composer({
             if (e.key === 'Enter' || e.key === 'Tab') return e.preventDefault(), pickMention(mentionMatches[hi] || mentionMatches[0]);
           }
           if (e.key === 'Escape' && mention) return setMention(null);
+          // Tab or → at the end takes the faded completion.
+          if (ghost && (e.key === 'Tab' || (e.key === 'ArrowRight' && caretAtEnd))) return e.preventDefault(), acceptGhost();
           if (argMenu && !slash && argMatches.length) {
             if (e.key === 'ArrowDown') return e.preventDefault(), setHi((h) => (h + 1) % argMatches.length);
             if (e.key === 'ArrowUp') return e.preventDefault(), setHi((h) => (h - 1 + argMatches.length) % argMatches.length);
@@ -435,6 +466,7 @@ export function Composer({
         placeholder={placeholder}
         className="w-full bg-transparent resize-none outline-none px-4 pt-3 text-[13.5px] text-ink-50 placeholder:text-ink-400"
       />
+      </div>
       {(used.length > 0 || refsUsed.length > 0) && (
         <div className="flex flex-wrap gap-1 px-3 -mt-1 pb-1.5">
           {refsUsed.map((r) => (

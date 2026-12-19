@@ -75,6 +75,7 @@ export const FULL_ACCESS_KINDS = new Set(['cli-claude', 'cli-codex', 'cli-gemini
 const FULL_ACCESS_NOTE = [
   'Full machine access is on for this run: you may use your own shell and tools, read and write any folder and use the network.',
   'Your current folder is where this run works; use absolute paths for anything elsewhere.',
+  'If the task needs a command-line tool that is not installed, install it yourself (Homebrew, pipx/pip, npm, go install, cargo, apt, or its official GitHub release), preferring the official source, and check that it runs.',
   "Do not delete, overwrite or move the user's existing files unless the task asks for it, and never run destructive commands (rm -rf on broad paths, disk or system changes) on your own initiative.",
 ].join(' ');
 

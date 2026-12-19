@@ -60,3 +60,24 @@ test('project tools: read with line numbers, search, helpful misses', () => {
   assert.match(runProjectTool(files, 'search_files', { query: 'two' }), /src\/server\.js:2/);
   assert.throws(() => runProjectTool(files, 'read_file', { path: 'server.js' }), /Did you mean: src\/server\.js/);
 });
+
+test('download saves a direct file with the run, refuses internal addresses and never overwrites', async () => {
+  const http = await import('node:http');
+  const fsm = await import('node:fs');
+  const { downloadToolImpl } = await import('../src/tools/download.ts');
+  const srv = http.createServer((_q, r) => { r.writeHead(200, { 'content-type': 'application/pdf' }); r.end('%PDF-1.4 test'); }).listen(0, '127.0.0.1');
+  await new Promise((r) => srv.once('listening', r));
+  try {
+    const url = `http://127.0.0.1:${(srv.address() as any).port}/files/report`;
+    const tool = downloadToolImpl('u_dl');
+    await assert.rejects(tool.run({ url }, undefined, { runId: 'run_dl' }), /private|internal/i);
+    const a: any = await tool.run({ url }, undefined, { runId: 'run_dl', allowPrivate: true });
+    assert.match(a.saved, /run_dl[\\/]downloads[\\/]report\.pdf$/);
+    assert.equal(fsm.readFileSync(a.saved, 'utf8'), '%PDF-1.4 test');
+    const b: any = await tool.run({ url }, undefined, { runId: 'run_dl', allowPrivate: true });
+    assert.match(b.saved, /report-2\.pdf$/);
+    await assert.rejects(tool.run({ url, save_as: '../x.pdf' }, undefined, { runId: 'run_dl', allowPrivate: true }), /relative path/);
+  } finally {
+    srv.close();
+  }
+});

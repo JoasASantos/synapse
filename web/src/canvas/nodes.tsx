@@ -384,6 +384,16 @@ export const ApprovalNode = memo(function ApprovalNode({ id, data, selected }: N
       <Inner>
         <div className="text-[12.5px] text-ink-50">{st?.question || d.question}</div>
       </Inner>
+      {st?.status === 'waiting' && onApprove && !!st.choices?.length && (
+        <div className="mt-2 flex flex-col gap-1 nodrag">
+          {st.choices.map((c) => (
+            <button key={c} onClick={() => onApprove(id, true, c)} className="min-h-7 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2 py-1 text-left text-[11.5px] text-ink-100 hover:bg-lav-400/15">
+              {c}
+            </button>
+          ))}
+        </div>
+      )}
+      {st?.reply && <div className="mt-1.5 text-[11px] text-ink-300 line-clamp-2" title={st.reply}>↳ {st.reply}</div>}
       {st?.status === 'waiting' && onApprove ? (
         <div className="mt-2 grid grid-cols-2 gap-1.5 nodrag">
           <button onClick={() => onApprove(id, false)} className="h-8 rounded-xl bg-bad/10 text-bad text-[12.5px] font-medium hover:bg-bad/20 inline-flex items-center justify-center gap-1">

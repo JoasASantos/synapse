@@ -95,7 +95,12 @@ api.get('/approve/:token', (req, res) => {
 });
 api.post('/approve/:token', express.urlencoded({ extended: false }), (req, res) => {
   const d = String(req.body?.d || '');
-  const result = d === 'approve' || d === 'reject' ? decideByToken(String(req.params.token), d === 'approve', 'from a link') : { ok: false, text: 'Choose Approve or Reject.' };
+  const token = String(req.params.token);
+  const typed = String(req.body?.r || '').trim().slice(0, 4000);
+  const choice = req.body?.c !== undefined ? pendingFor(token)?.choices[Number(req.body.c)] : undefined;
+  const result = choice ? decideByToken(token, true, 'from a link', choice)
+    : d === 'approve' || d === 'reject' ? decideByToken(token, d === 'approve', 'from a link', typed || undefined)
+      : { ok: false, text: 'Choose an answer, or Approve / Reject.' };
   res.setHeader('Cache-Control', 'no-store');
   res.type('html').send(approvalPage(String(req.params.token), result));
 });
@@ -702,8 +707,8 @@ api.get('/runs/:id/stream', (req, res) => {
 
 api.post('/runs/:id/approve', wrap((req, res) => {
   if (!get('SELECT 1 AS ok FROM runs WHERE id=? AND user_id=?', req.params.id, userIdOf(req))) return res.status(404).json({ error: 'Not found' });
-  const b = z.object({ nodeId: z.string(), approved: z.boolean() }).parse(req.body);
-  res.json({ ok: decideApproval(String(req.params.id), b.nodeId, b.approved) });
+  const b = z.object({ nodeId: z.string(), approved: z.boolean(), reply: z.string().max(4000).optional() }).parse(req.body);
+  res.json({ ok: decideApproval(String(req.params.id), b.nodeId, b.approved, b.reply) });
 }));
 
 /** Change the model of a step that hasn't started yet (also while the run is going), optionally in the saved workflow too. */
@@ -1411,7 +1416,7 @@ api.post('/update/apply', wrap(async (_req, res) => {
 // ---------------------------------------------------------------- browser extension status
 import { browserConnected, connectedExtensionVersion, disconnectBrowser } from '../browser-bridge.ts';
 import { extensionKey, rotateExtensionKey } from '../extension-key.ts';
-import { approvalPage, decideByToken } from '../engine/remote-approval.ts';
+import { approvalPage, decideByToken, pendingFor } from '../engine/remote-approval.ts';
 import { startTunnel, stopTunnel, tunnelStatus } from '../tunnel.ts';
 import { isLocalRequest } from '../remote.ts';
 import { fileURLToPath } from 'node:url';
