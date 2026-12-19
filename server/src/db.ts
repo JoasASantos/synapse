@@ -96,6 +96,11 @@ CREATE TABLE IF NOT EXISTS artifacts (
   source TEXT NOT NULL DEFAULT 'tool', created_at INTEGER NOT NULL, UNIQUE (run_id, path)
 );
 CREATE INDEX IF NOT EXISTS idx_artifacts_run ON artifacts(run_id, created_at);
+CREATE TABLE IF NOT EXISTS workflow_versions (
+  id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+  name TEXT NOT NULL DEFAULT '', graph_json TEXT NOT NULL, source TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wv_workflow ON workflow_versions(workflow_id, created_at DESC);
 CREATE TABLE IF NOT EXISTS prompt_queue (
   id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, user_id TEXT NOT NULL,
   body_json TEXT NOT NULL, created_at INTEGER NOT NULL
@@ -135,6 +140,8 @@ if (!cols('mcp_servers').includes('logo')) db.exec('ALTER TABLE mcp_servers ADD 
 // /mode auto: approval steps of a chat's runs approve themselves.
 if (!cols('sessions').includes('mode')) db.exec("ALTER TABLE sessions ADD COLUMN mode TEXT NOT NULL DEFAULT 'manual'");
 if (!cols('workflows').includes('mode')) db.exec("ALTER TABLE workflows ADD COLUMN mode TEXT NOT NULL DEFAULT 'manual'");
+// A follow-up waiting for the chat's current run to end: start the workflow then, reusing what did not change.
+if (!cols('sessions').includes('followup_after')) db.exec('ALTER TABLE sessions ADD COLUMN followup_after TEXT');
 if (!cols('workflows').includes('access')) db.exec("ALTER TABLE workflows ADD COLUMN access TEXT NOT NULL DEFAULT 'project'");
 
 // Runs interrupted by a restart are resumed at startup (see resumeInterruptedRuns) — unless they already

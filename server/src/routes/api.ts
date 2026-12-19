@@ -4,7 +4,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { z } from 'zod';
 import { all, get, id as newId, now, parse, run as sqlRun } from '../db.ts';
-import { approvePendingInSession, cancelRun, decideApproval, getLiveRun, resumeRunById, rerunSteps, setRunNodeModel, startRun, subscribe } from '../engine/executor.ts';
+import { approvePendingInSession, cancelRun, decideApproval, liveRunOf, persistRunGraph, startFollowUpRun, getLiveRun, resumeRunById, rerunSteps, setRunNodeModel, startRun, subscribe } from '../engine/executor.ts';
 import { layoutGraph, planWorkflow } from '../engine/planner.ts';
 import { applyWorkspaceChange, restorePreview, fileReferences, baseFilesOf, commitEdit, commitRun, consolidateMemory, rememberRun, ensureWorkspace, latestProject, memoryBlock, projectFiles, projectNotes, projectTree, sessionDigest, workspaceFiles, type FileChange } from '../engine/project.ts';
 import type { RunEvent } from '../engine/reducer.ts';
@@ -1173,8 +1173,57 @@ api.post('/sessions/:id/planning/cancel', wrap((req, res) => {
 const MessageBody = z.object({ content: z.string().min(1).max(50000), providerId: z.string().optional(), model: z.string().optional(), autoRun: z.boolean().default(true), mode: z.enum(['ask', 'plan', 'build']).optional(), verify: z.boolean().optional(), attachments: z.array(z.string()).max(20).default([]), team: z.array(z.object({ providerId: z.string(), model: z.string() })).max(8).default([]), refs: z.array(z.string()).max(10).default([]) });
 type MessageInput = z.infer<typeof MessageBody>;
 
-/** A chat is busy while its planner works or a run it started is still going: new prompts wait in its queue. */
-const sessionBusy = (sid: string) => planningJobs.has(sid) || !!get("SELECT 1 AS ok FROM runs WHERE session_id=? AND status IN ('running','waiting')", sid);
+/**
+ * Prompts wait only behind the chat's planner (one plan at a time, in order). A run in progress does not block
+ * them: they are planned right away and adjust the workflow — steps that have not started pick the change up,
+ * and what already ran is redone by a follow-up run when the current one ends.
+ */
+const sessionBusy = (sid: string) => planningJobs.has(sid);
+const activeRunOf = (sid: string) => get("SELECT id FROM runs WHERE session_id=? AND status IN ('running','waiting') ORDER BY started_at DESC LIMIT 1", sid)?.id as string | undefined;
+const lastRunOf = (sid: string) => get("SELECT id, input, workflow_id FROM runs WHERE session_id=? ORDER BY started_at DESC LIMIT 1", sid);
+
+/**
+ * The chat's workflow changed (an edit, a re-plan or an undo): save the previous version, then bring the work in
+ * line — the run in progress takes changes to steps that have not started; anything else waits for a follow-up
+ * run; with no run going, a follow-up of the last run starts now (unchanged steps are kept).
+ */
+function applyWorkflowChange(o: { uid: string; sid: string; workflowId: string; name: string; prev: Graph; next: Graph; source: string; run: boolean }) {
+  const changes = diffGraphs(o.prev, o.next);
+  if (!hasChanges(changes)) return { changes, versionId: undefined as string | undefined };
+  const versionId = saveVersion(o.workflowId, o.prev, o.name, o.source);
+  sqlRun('UPDATE workflows SET graph_json=?, updated_at=? WHERE id=?', JSON.stringify(o.next), now(), o.workflowId);
+  const active = activeRunOf(o.sid);
+  let followUp: { applied?: string[]; later?: boolean; runId?: string; kept?: number; redo?: number } = {};
+  const liveRun = active ? liveRunOf(active) : null;
+  if (active && liveRun) {
+    const r = adjustLiveRun({ runGraph: liveRun.graph, state: liveRun.state, next: o.next });
+    persistRunGraph(active);
+    followUp = { applied: r.applied, later: r.later };
+    if (r.later) sqlRun('UPDATE sessions SET followup_after=? WHERE id=?', active, o.sid);
+  } else if (o.run) {
+    const last = lastRunOf(o.sid);
+    if (last) {
+      const f = startFollowUpRun({ prevRunId: last.id, userId: o.uid, graph: o.next, workflowId: o.workflowId, workflowName: o.name });
+      if (f) followUp = f;
+    }
+  }
+  return { changes, versionId, followUp };
+}
+
+/** Follow-ups that waited for a run to end: start them now that it has. */
+function startWaitingFollowUps() {
+  for (const s of all("SELECT id, user_id, workflow_id, followup_after FROM sessions WHERE followup_after IS NOT NULL")) {
+    if (activeRunOf(s.id) || planningJobs.has(s.id)) continue;
+    sqlRun('UPDATE sessions SET followup_after=NULL WHERE id=?', s.id);
+    const w = s.workflow_id && get('SELECT * FROM workflows WHERE id=? AND user_id=?', s.workflow_id, s.user_id);
+    if (!w) continue;
+    const f = startFollowUpRun({ prevRunId: s.followup_after, userId: s.user_id, graph: parse<Graph>(w.graph_json, { nodes: [], edges: [] }), workflowId: w.id, workflowName: w.name });
+    if (!f) continue;
+    console.log(`[follow-up] ${s.id}: ${f.runId} keeps ${f.kept} step(s), runs ${f.redo}`);
+    sqlRun('INSERT INTO messages (id,session_id,role,content,meta_json,created_at) VALUES (?,?,?,?,?,?)', newId('msg_'), s.id, 'assistant',
+      `▶ Applying your changes: kept ${f.kept} finished step(s), running ${f.redo}.`, JSON.stringify({ runId: f.runId, followUp: f }), now());
+  }
+}
 const queueOf = (sid: string) => all('SELECT id, body_json, created_at FROM prompt_queue WHERE session_id=? ORDER BY created_at', sid).map((q) => {
   const b = parse<any>(q.body_json, {});
   return { id: q.id, content: String(b.content || ''), createdAt: q.created_at };
@@ -1192,7 +1241,10 @@ function drainQueues() {
     processMessage(q.user_id, sid, MessageBody.parse(parse(q.body_json, {}))).catch((e) => console.error('[queue]', e));
   }
 }
-setInterval(drainQueues, 5000).unref();
+setInterval(() => {
+  drainQueues();
+  startWaitingFollowUps();
+}, 5000).unref();
 
 api.get('/sessions/:id/queue', (req, res) => {
   if (!get('SELECT 1 AS ok FROM sessions WHERE id=? AND user_id=?', req.params.id, userIdOf(req))) return res.status(404).json({ error: 'Not found' });
@@ -1281,7 +1333,21 @@ async function processMessage(uid: string, sid: string, b: MessageInput, out?: (
     const message = parts.length ? `${parts.join('\n\n---\n\n')}\n\n---\n\n${b.content}` : b.content;
     const plan = await planWorkflow({ ask: b.mode === 'ask', userId: uid, message, history, current, ref, team: b.team, project: project ? { tree: projectTree(project.files), count: project.files.length } : undefined, memory: memory || undefined, signal: ctrl.signal, onDelta: (text) => write({ type: 'planner:delta', text }) });
     let workflowId = s.workflow_id as string | null;
+    // A follow-up edit of the current workflow: only the steps it names change.
+    if (plan.edit && current && workflowId && b.mode !== 'plan') {
+      const wrow = get('SELECT * FROM workflows WHERE id=? AND user_id=?', workflowId, uid);
+      const next = applyEdit(current, plan.edit, uid, b.team);
+      const r = applyWorkflowChange({ uid, sid: s.id, workflowId, name: wrow?.name || 'Workflow', prev: current, next, source: 'chat', run: b.autoRun !== false });
+      const meta = { workflowId, workflow: { name: wrow?.name, description: wrow?.description, input: '', graph: next }, changes: r.changes, versionId: r.versionId, followUp: r.followUp, runId: r.followUp?.runId, defaultModel: ref, usage: plan.usage, model: plan.model, provider: plan.provider };
+      const msgId = newId('msg_');
+      sqlRun('INSERT INTO messages (id,session_id,role,content,meta_json,created_at) VALUES (?,?,?,?,?,?)', msgId, s.id, 'assistant', plan.reply, JSON.stringify(meta), now());
+      sqlRun('UPDATE sessions SET tokens_in=tokens_in+?, tokens_out=tokens_out+?, updated_at=? WHERE id=?', plan.usage.input, plan.usage.output, now(), s.id);
+      write({ type: 'planner:done', message: { id: msgId, role: 'assistant', content: plan.reply, meta, createdAt: now() } });
+      return;
+    }
     const patch = plan.workflow?.patch && project ? project : null;
+    let changes: ReturnType<typeof diffGraphs> | undefined;
+    let versionId: string | undefined;
     if (plan.workflow) {
       // Scheduled runs start from the trigger's own input.
       const t = scheduleTrigger(plan.workflow.graph);
@@ -1294,6 +1360,11 @@ async function processMessage(uid: string, sid: string, b: MessageInput, out?: (
       sqlRun("INSERT INTO workflows (id,user_id,name,description,graph_json,webhook_token,kind,created_at,updated_at) VALUES (?,?,?,?,?,?,'patch',?,?)", workflowId, uid, plan.workflow.name, plan.workflow.description, JSON.stringify(plan.workflow.graph), crypto.randomBytes(18).toString('base64url'), now(), now());
     } else if (plan.workflow) {
       if (b.mode !== 'plan' && workflowId && get('SELECT 1 AS ok FROM workflows WHERE id=?', workflowId)) {
+        // Re-planned: keep the previous version for Undo and say what changed.
+        if (current) {
+          changes = diffGraphs(current, plan.workflow.graph);
+          if (hasChanges(changes)) versionId = saveVersion(workflowId, current, get('SELECT name FROM workflows WHERE id=?', workflowId)?.name || plan.workflow.name, 'chat');
+        }
         sqlRun('UPDATE workflows SET name=?, description=?, graph_json=?, updated_at=? WHERE id=?', plan.workflow.name, plan.workflow.description, JSON.stringify(plan.workflow.graph), now(), workflowId);
       } else {
         workflowId = newId('wf_');
@@ -1302,6 +1373,7 @@ async function processMessage(uid: string, sid: string, b: MessageInput, out?: (
       if (b.mode !== 'plan') sqlRun('UPDATE sessions SET workflow_id=? WHERE id=?', workflowId, s.id);
     }
     let runId: string | undefined;
+    let followUpNote: Record<string, any> | undefined;
     // A scheduled workflow is armed, not run now; its first run is the next scheduled time.
     const schedTrig = plan.workflow ? scheduleTrigger(plan.workflow.graph) : undefined;
     const scheduled = schedTrig && schedTrig.data?.enabled !== false && !patch ? { describe: describeSchedule(schedTrig.data?.schedule), nextRun: 0 as number | null } : undefined;
@@ -1313,13 +1385,29 @@ async function processMessage(uid: string, sid: string, b: MessageInput, out?: (
       let input = files.length ? `${plan.workflow.input || b.content}\n\n${attachmentsBlock(files)}` : plan.workflow.input;
       if (selected) input += '\n\n' + selected;
       if (refsBlock) input += `\n\n# Referenced work\n${refsBlock}`;
+      const active = activeRunOf(s.id);
+      const last = lastRunOf(s.id);
       if (b.mode === 'plan' || !b.autoRun) plan.workflow.input = input;
-      else runId = startRun({ userId: uid, graph: plan.workflow.graph, workflowId, workflowName: plan.workflow.name, sessionId: s.id, input, trigger: 'chat', verify: b.verify, defaultModel: ref, base: patch || undefined, memory: memory || undefined });
+      else if (active && !patch) {
+        // Never two runs of one chat at once: this one starts when the current run ends.
+        sqlRun('UPDATE sessions SET followup_after=? WHERE id=?', active, s.id);
+        followUpNote = { later: true };
+      } else if (!patch && current && last && last.workflow_id === workflowId && String(last.input) === input && changes) {
+        // Same task, re-planned: reuse the steps that stayed the same.
+        const f = startFollowUpRun({ prevRunId: last.id, userId: uid, graph: plan.workflow.graph, workflowId, workflowName: plan.workflow.name });
+        runId = f?.runId;
+        followUpNote = f || undefined;
+      }
+      if (!runId && !followUpNote && b.mode !== 'plan' && b.autoRun)
+        runId = startRun({ userId: uid, graph: plan.workflow.graph, workflowId, workflowName: plan.workflow.name, sessionId: s.id, input, trigger: 'chat', verify: b.verify, defaultModel: ref, base: patch || undefined, memory: memory || undefined });
     }
     const meta = {
       workflowId: plan.workflow ? workflowId : undefined, workflow: plan.workflow, defaultModel: ref, runId, usage: plan.usage, model: plan.model, provider: plan.provider,
       patch: patch ? { baseRunId: patch.runId, files: patch.files.length } : undefined,
       schedule: scheduled,
+      changes: changes && hasChanges(changes) ? changes : undefined,
+      versionId,
+      followUp: followUpNote,
     };
     const msgId = newId('msg_');
     sqlRun('INSERT INTO messages (id,session_id,role,content,meta_json,created_at) VALUES (?,?,?,?,?,?)', msgId, s.id, 'assistant', plan.reply, JSON.stringify(meta), now());
@@ -1335,6 +1423,28 @@ async function processMessage(uid: string, sid: string, b: MessageInput, out?: (
     setTimeout(drainQueues, 1500);
   }
 }
+
+/** Undo a change to the chat's workflow (back to a saved version); the work follows like for any change. */
+api.post('/sessions/:id/workflow/restore', wrap((req, res) => {
+  const uid = userIdOf(req);
+  const s = get('SELECT * FROM sessions WHERE id=? AND user_id=?', req.params.id, uid);
+  if (!s?.workflow_id) return res.status(404).json({ error: 'This chat has no workflow' });
+  const { versionId, run } = z.object({ versionId: z.string(), run: z.boolean().default(false) }).parse(req.body);
+  const w = get('SELECT * FROM workflows WHERE id=? AND user_id=?', s.workflow_id, uid);
+  const v = get('SELECT graph_json FROM workflow_versions WHERE id=? AND workflow_id=?', versionId, s.workflow_id);
+  if (!w || !v) return res.status(404).json({ error: 'That version is gone' });
+  const r = applyWorkflowChange({ uid, sid: s.id, workflowId: w.id, name: w.name, prev: parse<Graph>(w.graph_json, { nodes: [], edges: [] }), next: parse<Graph>(v.graph_json, { nodes: [], edges: [] }), source: 'before undo', run });
+  const text = hasChanges(r.changes) ? '↩ Undone — the workflow is back to how it was before that change.' : 'Nothing to undo: the workflow is already like that.';
+  const meta = { workflowId: w.id, changes: hasChanges(r.changes) ? r.changes : undefined, versionId: r.versionId, followUp: r.followUp, runId: r.followUp?.runId, undo: true };
+  const msgId = newId('msg_');
+  sqlRun('INSERT INTO messages (id,session_id,role,content,meta_json,created_at) VALUES (?,?,?,?,?,?)', msgId, s.id, 'assistant', text, JSON.stringify(meta), now());
+  res.json({ message: { id: msgId, role: 'assistant', content: text, meta, createdAt: now() } });
+}));
+
+api.get('/workflows/:id/versions', (req, res) => {
+  if (!get('SELECT 1 AS ok FROM workflows WHERE id=? AND user_id=?', req.params.id, userIdOf(req))) return res.status(404).json({ error: 'Not found' });
+  res.json(versionsOf(String(req.params.id)));
+});
 
 /** Re-run the session's workflow with an input. */
 api.post('/sessions/:id/run', wrap((req, res) => {
@@ -1417,6 +1527,7 @@ api.post('/update/apply', wrap(async (_req, res) => {
 import { browserConnected, connectedExtensionVersion, disconnectBrowser } from '../browser-bridge.ts';
 import { extensionKey, rotateExtensionKey } from '../extension-key.ts';
 import { approvalPage, decideByToken, pendingFor } from '../engine/remote-approval.ts';
+import { adjustLiveRun, applyEdit, diffGraphs, hasChanges, saveVersion, versionsOf } from '../engine/workflow-edit.ts';
 import { startTunnel, stopTunnel, tunnelStatus } from '../tunnel.ts';
 import { isLocalRequest } from '../remote.ts';
 import { fileURLToPath } from 'node:url';

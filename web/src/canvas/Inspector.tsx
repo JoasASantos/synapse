@@ -211,6 +211,14 @@ export function Inspector({
               })}
             </div>
 
+            <Field label="Effort">
+              <select className="field" value={d.effort || ''} onChange={set('effort')}>
+                <option value="">Default (Settings)</option>
+                <option value="low">Low — quick, simple work</option>
+                <option value="medium">Medium — balanced</option>
+                <option value="high">High — hard reasoning, final results</option>
+              </select>
+            </Field>
             <details className="rounded-xl border border-white/[0.06] p-3">
               <summary className="text-[12px] text-ink-300 cursor-pointer">Advanced</summary>
               <div className="grid grid-cols-3 gap-2 mt-3">

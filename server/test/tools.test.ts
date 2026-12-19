@@ -81,3 +81,11 @@ test('download saves a direct file with the run, refuses internal addresses and 
     srv.close();
   }
 });
+
+test('effort reaches Claude Code and Codex as their own flags', async () => {
+  const { __test } = await import('../src/providers/cli.ts');
+  const claude = __test.buildArgs('cli-claude', { effort: 'high' });
+  assert.deepEqual(claude.slice(claude.indexOf('--effort'), claude.indexOf('--effort') + 2), ['--effort', 'high']);
+  assert.ok(__test.buildArgs('cli-codex', { effort: 'low' }).includes('model_reasoning_effort="low"'));
+  assert.ok(!__test.buildArgs('cli-claude', {}).includes('--effort'));
+});

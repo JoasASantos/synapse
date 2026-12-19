@@ -90,6 +90,7 @@ console.log(JSON.stringify({ type: 'result', result: 'ok' }));
   const boxed = await go();
   assert.ok(!boxed.argv.includes('bypassPermissions'));
   assert.ok(boxed.argv.includes('--tools'), 'built-in tools stay limited');
+  assert.deepEqual(boxed.argv.slice(boxed.argv.indexOf('--effort'), boxed.argv.indexOf('--effort') + 2), ['--effort', 'medium'], 'effort is always explicit');
   run("UPDATE sessions SET access='full' WHERE id='s_own'");
   const full = await go();
   assert.ok(full.argv.includes('bypassPermissions'));
@@ -157,4 +158,18 @@ test('the extension installs into a chosen folder, never over unrelated files, a
   fsm.writeFileSync(path.join(other, 'notes.txt'), 'mine');
   assert.throws(() => installExtension('u_own', other), /other files/);
   assert.throws(() => installExtension('u_own', '~'), /folder of its own/);
+});
+
+test('Undo puts the chat\'s workflow back to the saved version and says what changed', async () => {
+  const mk = (instr: string) => JSON.stringify({ nodes: [{ id: 't', type: 'trigger', position: { x: 0, y: 0 }, data: {} }, { id: 'a', type: 'agent', position: { x: 0, y: 0 }, data: { label: 'Writer', instruction: instr } }], edges: [{ id: 'e', source: 't', target: 'a' }] });
+  run("INSERT INTO workflows (id,user_id,name,graph_json,webhook_token,created_at,updated_at) VALUES ('w_undo','u_own','Ep',?,'tok3',0,0)", mk('with trivia'));
+  run("INSERT INTO sessions (id,user_id,title,workflow_id,created_at,updated_at) VALUES ('s_undo','u_own','t','w_undo',0,0)");
+  run("INSERT INTO workflow_versions (id,workflow_id,name,graph_json,source,created_at) VALUES ('wv_1','w_undo','Ep',?,'chat',0)", mk('plain'));
+  const r = await call('POST', '/sessions/s_undo/workflow/restore', 'u_own', { versionId: 'wv_1' });
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.message.meta.changes.changed.map((c: any) => [c.label, c.fields]), [['Writer', ['instruction']]]);
+  assert.match(get("SELECT graph_json FROM workflows WHERE id='w_undo'")!.graph_json, /"plain"/);
+  // The undo itself can be undone.
+  assert.ok(r.body.message.meta.versionId);
+  assert.equal((await call('POST', '/sessions/s_undo/workflow/restore', 'u_oth', { versionId: 'wv_1' })).status, 404);
 });

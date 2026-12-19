@@ -217,6 +217,11 @@ export interface ChatMessage {
     workflowId?: string;
     /** Follow-up that changed the session's existing project instead of rebuilding it. */
     patch?: { baseRunId: string; files: number };
+    /** A follow-up changed the workflow: what changed, the version to Undo to, and what happens to the work. */
+    changes?: { added: { id: string; label: string }[]; removed: { id: string; label: string }[]; changed: { id: string; label: string; fields: string[] }[]; rewired: { id: string; label: string }[] };
+    versionId?: string;
+    followUp?: { applied?: string[]; later?: boolean; kept?: number; redo?: number; runId?: string };
+    undo?: boolean;
     /** The planned workflow was armed on a schedule instead of run now. */
     schedule?: { describe: string; nextRun: number | null };
     /** Posted by the scheduler when a scheduled run starts. */

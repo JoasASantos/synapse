@@ -34,6 +34,7 @@ interface BuildExtras {
   userSettings?: boolean;
   /** Full machine access: the CLI's own shell and every tool, no sandbox, any folder, network. */
   full?: boolean;
+  effort?: 'low' | 'medium' | 'high';
 }
 
 interface Driver {
@@ -103,6 +104,7 @@ const DRIVERS: Record<string, Driver> = {
           '--strict-mcp-config', ...(x.mcpConfig ? ['--mcp-config', x.mcpConfig] : []),
           ...(x.allowedTools?.length ? ['--allowedTools', x.allowedTools.join(',')] : []),
           '--setting-sources', x.userSettings ? 'user' : '', '--no-session-persistence',
+          ...(x.effort ? ['--effort', x.effort] : []),
           '--system-prompt', system || 'You are a helpful assistant.',
           ...(model ? ['--model', model] : []),
         ],
@@ -133,9 +135,10 @@ const DRIVERS: Record<string, Driver> = {
   'cli-codex': {
     parser: 'codex',
     nativeFiles: true,
-    build: (model, prompt, _system, { native, full }) => ({
+    build: (model, prompt, _system, { native, full, effort }) => ({
       args: [
         'exec', '--json', '--skip-git-repo-check',
+        ...(effort ? ['-c', `model_reasoning_effort="${effort}"`] : []),
         // Full access: no sandbox at all (any folder, network).
         // Native: writes only inside the working folder (no /tmp exceptions), no network.
         ...(full ? ['--sandbox', 'danger-full-access'] : native
@@ -541,7 +544,7 @@ async function cliStreamOnce(p: ProviderRecord, o: StreamOptions): Promise<Strea
     mcpFile = path.join(MCP_DIR, `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}.json`);
     fs.writeFileSync(mcpFile, JSON.stringify(mcp.config), { mode: 0o600 });
   }
-  const built = d.build(model, prompt, system, { native, full, mcpConfig: mcpFile, allowedTools: mcp?.allowedTools, userSettings });
+  const built = d.build(model, prompt, system, { native, full, effort: o.effort, mcpConfig: mcpFile, allowedTools: mcp?.allowedTools, userSettings });
   try {
     return await spawnAndParse(p, o, d, argv0, extra, built, system, prompt);
   } finally {

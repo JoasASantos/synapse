@@ -153,6 +153,17 @@ export function SettingsPage({ initialTab }: { initialTab?: SettingsTab } = {}) 
                     <ModelPicker providerId={s.plannerModel?.providerId} model={s.plannerModel?.model} onChange={(providerId, model) => save({ settings: { plannerModel: providerId ? { providerId, model } : null } }, 'Planner model saved')} />
                   </div>
                 </div>
+                <div>
+                  <label className="label">Default effort</label>
+                  <div className="mt-1.5 flex items-center gap-3">
+                    <Segmented
+                      value={((s as any).defaultEffort || 'medium') as 'low' | 'medium' | 'high'}
+                      onChange={(v) => save({ settings: { defaultEffort: v } }, `Default effort: ${v}`)}
+                      options={[{ value: 'low', label: 'Low' }, { value: 'medium', label: 'Medium' }, { value: 'high', label: 'High' }]}
+                    />
+                  </div>
+                  <div className="text-[11.5px] text-ink-500 mt-1.5">How hard models think. The planner sets an effort on each step (low for simple ones, high for the hard ones); steps without one use this. Sent to Claude Code (--effort), Codex (reasoning effort) and API models that support it; others ignore it.</div>
+                </div>
               </Section>
               <div className="border-t border-white/[0.06]" />
               <Section title="Fallback Models" sub="When a model runs out — plan usage limit, quota, credits, rate limit — the step switches to the first model here on another provider and carries on from where it was. Your default model is the last resort.">

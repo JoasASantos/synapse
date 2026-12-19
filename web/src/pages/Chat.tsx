@@ -259,8 +259,11 @@ export function ChatPage() {
 
   const [queue, setQueue] = useState<{ id: string; content: string; createdAt: number }[]>([]);
   // While prompts wait, follow the chat: when the server starts the next one, attach to its planner and show it.
+  // A change waiting for the current run to end: watch for the follow-up run that applies it.
+  const lastFollowUp = [...messages].reverse().find((m) => m.meta.followUp);
+  const waitingFollowUp = !!lastFollowUp?.meta.followUp?.later && !lastFollowUp.meta.followUp.runId;
   useEffect(() => {
-    if (!session?.id || (!queue.length && !planning)) return;
+    if (!session?.id || (!queue.length && !planning && !waitingFollowUp)) return;
     const sid = session.id;
     const t = window.setInterval(async () => {
       const s = await api.get<SessionDetail>(`/sessions/${sid}`).catch(() => null);
@@ -274,7 +277,7 @@ export function ChatPage() {
       }
     }, 4000);
     return () => clearInterval(t);
-  }, [session?.id, queue.length, !!planning]);
+  }, [session?.id, queue.length, !!planning, waitingFollowUp]);
   const messagesLen = useRef(0);
   messagesLen.current = messages.length;
   const sendingRef = useRef(false);
@@ -405,7 +408,8 @@ export function ChatPage() {
         setSession({ ...s, messages: [], runs: [] });
         nav(`/chat/${s.id}`, { replace: true });
       }
-      const busy = !!planning || queue.length > 0 || (live.state && ['running', 'waiting'].includes(live.state.status));
+      // Only the planner makes prompts wait: a run in progress takes changes as they are planned.
+      const busy = !!planning || queue.length > 0;
       if (!busy) {
         setMessages((m) => [...m, { id: `tmp_${Date.now()}`, role: 'user', content, meta: { pendingAttachments: attachments.length }, createdAt: Date.now() }]);
         setPlanning({ text: '' });
@@ -459,6 +463,19 @@ export function ChatPage() {
       setActiveRunId(runId);
       setTab('canvas');
       toast(`Redoing ${r.nodes.length} step(s) from there — earlier steps are kept`, 'ok');
+    } catch (e: any) {
+      toast(e.message, 'error');
+    }
+  };
+
+  /** Undo a workflow change from its message: back to the version saved before it. */
+  const undoChange = async (versionId: string) => {
+    if (!session) return;
+    try {
+      const r = await api.post<{ message: ChatMessage }>(`/sessions/${session.id}/workflow/restore`, { versionId });
+      setMessages((m) => [...m, r.message]);
+      if (r.message.meta.runId) setActiveRunId(r.message.meta.runId);
+      loadSessions();
     } catch (e: any) {
       toast(e.message, 'error');
     }
@@ -531,7 +548,7 @@ export function ChatPage() {
         <div ref={scroller} className="flex-1 overflow-auto px-4 py-5 space-y-5">
           {!messages.length && !planning && <EmptyChat onPick={(t) => send(t)} />}
           {messages.map((m) => (
-            <Message key={m.id} m={m} active={m.meta.runId === activeRunId} liveState={m.meta.runId === activeRunId ? live.state : null} liveGraph={m.meta.runId === activeRunId ? live.graph : null} onRedo={redoFrom} runs={session?.runs || []} onSelectRun={(id) => { setActiveRunId(id); setTab('canvas'); }} onRerun={() => rerun(m)} onApprove={approve} onResend={() => send(m.content)} onEdit={() => setInput(m.content)} onResume={resumeRun} />
+            <Message key={m.id} m={m} active={m.meta.runId === activeRunId} liveState={m.meta.runId === activeRunId ? live.state : null} liveGraph={m.meta.runId === activeRunId ? live.graph : null} onRedo={redoFrom} runs={session?.runs || []} onSelectRun={(id) => { setActiveRunId(id); setTab('canvas'); }} onRerun={() => rerun(m)} onApprove={approve} onResend={() => send(m.content)} onEdit={() => setInput(m.content)} onResume={resumeRun} onUndo={undoChange} />
           ))}
           {planning && <PlanningBubble text={planning.text} />}
         </div>
@@ -752,6 +769,7 @@ function Message({
   onResend,
   onEdit,
   onResume,
+  onUndo,
 }: {
   onResume: (runId: string) => void;
   onResend: () => void;
@@ -765,6 +783,7 @@ function Message({
   onSelectRun: (id: string) => void;
   onRerun: () => void;
   onApprove: (nodeId: string, ok: boolean, reply?: string) => void;
+  onUndo: (versionId: string) => void;
 }) {
   const nav = useNavigate();
   if (m.role === 'user')
@@ -832,7 +851,8 @@ function Message({
       </div>
       <div className="flex-1 min-w-0 space-y-2.5">
         <Markdown className={clsx('!text-[13px]', m.meta.error && 'text-bad')}>{m.content}</Markdown>
-        {wf && (
+        {m.meta.changes && <ChangeSummary changes={m.meta.changes} followUp={m.meta.followUp} versionId={m.meta.versionId} undo={m.meta.undo} onUndo={onUndo} />}
+        {wf && !m.meta.changes && (
           <div className="rounded-xl border border-white/[0.07] bg-ink-800/70 p-3">
             <div className="flex items-center gap-2">
               {m.meta.patch ? <Wrench className="size-3.5 text-ok" /> : <Workflow className="size-3.5 text-lav-300" />}
@@ -1085,4 +1105,50 @@ async function downloadUpload(id: string, name: string) {
   const url = URL.createObjectURL(await res.blob());
   Object.assign(document.createElement('a'), { href: url, download: name }).click();
   URL.revokeObjectURL(url);
+}
+
+/** What a follow-up changed in the workflow, what happens to the run, and Undo. */
+function ChangeSummary({ changes, followUp, versionId, undo, onUndo }: {
+  changes: { added: { label: string }[]; removed: { label: string }[]; changed: { label: string; fields: string[] }[]; rewired: { label: string }[] };
+  followUp?: { applied?: string[]; later?: boolean; kept?: number; redo?: number; runId?: string };
+  versionId?: string;
+  undo?: boolean;
+  onUndo: (versionId: string) => void;
+}) {
+  const [undone, setUndone] = useState(false);
+  const rows: { tag: string; cls: string; text: string }[] = [
+    ...changes.changed.map((c) => ({ tag: 'changed', cls: 'text-lav-300 bg-lav-400/10', text: `${c.label}${c.fields.length ? ` · ${c.fields.join(', ')}` : ''}` })),
+    ...changes.added.map((c) => ({ tag: 'added', cls: 'text-ok bg-ok/10', text: c.label })),
+    ...changes.removed.map((c) => ({ tag: 'removed', cls: 'text-bad bg-bad/10', text: c.label })),
+    ...changes.rewired.filter((r) => !changes.added.some((a) => a.label === r.label)).map((c) => ({ tag: 'rewired', cls: 'text-warn bg-warn/10', text: c.label })),
+  ];
+  const note = followUp?.runId
+    ? `Running only what changed: kept ${followUp.kept} finished step(s), running ${followUp.redo}.`
+    : followUp?.applied?.length && !followUp.later
+      ? `The run in progress picks this up (${followUp.applied.join(', ')} had not started yet).`
+      : followUp?.later
+        ? `${followUp.applied?.length ? `The run in progress picks up ${followUp.applied.join(', ')}; ` : ''}the rest runs again when the current run ends, reusing every step that did not change.`
+        : '';
+  return (
+    <div className="rounded-xl border border-white/[0.07] bg-ink-800/70 p-3 space-y-2">
+      <div className="flex items-center gap-2">
+        <span className="text-[11px] uppercase tracking-[0.1em] text-ink-400">{undo ? 'Undone' : 'Workflow changes'}</span>
+        <span className="flex-1" />
+        {versionId && !undone && (
+          <button onClick={() => { setUndone(true); onUndo(versionId); }} className="text-[11.5px] text-ink-400 hover:text-ink-50 inline-flex items-center gap-1">
+            <RotateCw className="size-3 -scale-x-100" /> Undo
+          </button>
+        )}
+      </div>
+      <div className="space-y-1">
+        {rows.map((r, i) => (
+          <div key={i} className="flex items-center gap-2 text-[12.5px]">
+            <span className={clsx('rounded px-1.5 py-0.5 text-[10px] uppercase tracking-wide shrink-0', r.cls)}>{r.tag}</span>
+            <span className="text-ink-100 truncate" title={r.text}>{r.text}</span>
+          </div>
+        ))}
+      </div>
+      {note && <div className="text-[11.5px] text-ink-400">{note}</div>}
+    </div>
+  );
 }

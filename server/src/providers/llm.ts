@@ -19,6 +19,8 @@ export interface StreamOptions {
   nativeFiles?: boolean;
   /** CLI providers: full machine access (/permissions): the CLI's own shell and tools, no sandbox, any folder. */
   fullAccess?: boolean;
+  /** How hard the model works (thinking/reasoning depth), where the provider supports it. */
+  effort?: Effort;
   /** CLIs with their own MCP client (Claude Code): the servers to load and the tools allowed. */
   mcp?: { config: any; allowedTools: string[] };
   /** True while a tool the CLI called through Synapse's bridge is running: the CLI is waiting, not stuck. */
@@ -161,8 +163,13 @@ function toOpenAIMessages(system: string | undefined, msgs: ChatMessage[]) {
   return out;
 }
 
+export type Effort = 'low' | 'medium' | 'high';
+export const EFFORTS: Effort[] = ['low', 'medium', 'high'];
+/** Claude models that take output_config.effort (Messages API). */
+const CLAUDE_EFFORT = /^claude-(fable-5|mythos|opus-5|opus-4-[5-8]|sonnet-5|sonnet-4-6|haiku-5-5)/i;
+
 async function openaiStream(p: ProviderRecord, o: StreamOptions): Promise<StreamResult> {
-  const reasoning = /^(o\d|gpt-5)/i.test(o.model) && p.kind === 'openai';
+  const reasoning = /^(o\d|gpt-5|gpt-6)/i.test(o.model) && p.kind === 'openai';
   const body: Record<string, any> = {
     model: o.model,
     messages: toOpenAIMessages(o.system, o.messages),
@@ -173,6 +180,8 @@ async function openaiStream(p: ProviderRecord, o: StreamOptions): Promise<Stream
     body.tools = o.tools.map((t) => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } }));
   if (!reasoning && o.temperature !== undefined) body.temperature = o.temperature;
   if (o.maxTokens) body[reasoning ? 'max_completion_tokens' : 'max_tokens'] = o.maxTokens;
+  if (o.effort && reasoning) body.reasoning_effort = o.effort;
+  else if (o.effort && p.kind === 'openrouter') body.reasoning = { effort: o.effort };
 
   // Providers disagree on optional params: retry with the offending one removed.
   let res: Response | undefined;
@@ -187,6 +196,10 @@ async function openaiStream(p: ProviderRecord, o: StreamOptions): Promise<Stream
     const err = await errorText(res);
     if (res.status !== 400 && res.status !== 422) throw new Error(err);
     if (/stream_options/i.test(err) && body.stream_options) delete body.stream_options;
+    else if (/reasoning/i.test(err) && (body.reasoning_effort || body.reasoning)) {
+      delete body.reasoning_effort;
+      delete body.reasoning;
+    }
     else if (/temperature/i.test(err) && 'temperature' in body) delete body.temperature;
     else if (/max_tokens/i.test(err) && body.max_tokens) {
       body.max_completion_tokens = body.max_tokens;
@@ -264,6 +277,7 @@ function toAnthropicMessages(msgs: ChatMessage[]): Anthropic.MessageParam[] {
   return out;
 }
 
+const noEffort = new Set<string>();
 async function anthropicStream(p: ProviderRecord, o: StreamOptions): Promise<StreamResult> {
   const client = anthropicClient(p);
   const info = p.models.find((m) => m.id === o.model);
@@ -286,11 +300,22 @@ async function anthropicStream(p: ProviderRecord, o: StreamOptions): Promise<Str
       system: o.system || undefined,
       messages: toAnthropicMessages(o.messages),
       tools,
-    },
+      ...(o.effort && CLAUDE_EFFORT.test(o.model) && !noEffort.has(o.model) ? { output_config: { effort: o.effort } } : {}),
+    } as any,
     { signal: o.signal },
   );
   stream.on('text', (delta) => o.onDelta?.(delta));
-  const msg = await stream.finalMessage();
+  let msg;
+  try {
+    msg = await stream.finalMessage();
+  } catch (e: any) {
+    // A model (or gateway) that does not take effort: remember, and ask again without it.
+    if (o.effort && !noEffort.has(o.model) && /effort|output_config/i.test(String(e?.message || e))) {
+      noEffort.add(o.model);
+      return anthropicStream(p, o);
+    }
+    throw e;
+  }
 
   if (msg.stop_reason === 'refusal') {
     const cat = (msg as any).stop_details?.category;
