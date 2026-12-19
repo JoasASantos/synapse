@@ -61,6 +61,7 @@ export interface McpServer {
   checkedAt: number | null;
   updatedAt: number;
   hasOAuthTokens: boolean;
+  logo: string | null;
 }
 
 interface OAuthState {
@@ -88,13 +89,17 @@ export interface McpPreset {
   /** Fields the user should fill in (env vars / token), shown in the form. */
   needs?: { key: string; label: string; secret?: boolean; target: 'env' | 'token' | 'arg' }[];
   color: string;
+  /** Built-in logo (a bundled icon name); presets without one show a letter in their color. */
+  logo?: string;
+  /** Custom presets: the "add your own server" section. */
+  custom?: boolean;
 }
 
 export const MCP_PRESETS: McpPreset[] = [
   { key: 'heygen', label: 'HeyGen', transport: 'http', auth: 'oauth', color: '#7559ff', blurb: 'AI avatar videos, voices, translation and lip-sync. Sign in with your HeyGen account.', docs: 'https://developers.heygen.com', config: { url: 'https://mcp.heygen.com/mcp/v1/', timeoutSec: 900 } },
-  { key: 'elevenlabs', label: 'ElevenLabs', transport: 'stdio', auth: 'none', color: '#e5e5e5', blurb: 'Text-to-speech, voice cloning, sound effects and transcription (runs locally with uvx).', docs: 'https://github.com/elevenlabs/elevenlabs-mcp', config: { command: 'uvx', args: ['elevenlabs-mcp'], env: { ELEVENLABS_MCP_BASE_PATH: '~/Videos' }, timeoutSec: 600 }, needs: [{ key: 'ELEVENLABS_API_KEY', label: 'ElevenLabs API key', secret: true, target: 'env' }] },
-  { key: 'github', label: 'GitHub', transport: 'http', auth: 'bearer', color: '#e5e5e5', blurb: 'Repositories, issues, pull requests and Actions via GitHub’s hosted MCP server.', docs: 'https://github.com/github/github-mcp-server', config: { url: 'https://api.githubcopilot.com/mcp/' }, needs: [{ key: 'token', label: 'Personal access token', secret: true, target: 'token' }] },
-  { key: 'notion', label: 'Notion', transport: 'http', auth: 'oauth', color: '#e5e5e5', blurb: 'Search, read and write pages and databases in your Notion workspace.', docs: 'https://developers.notion.com/docs/mcp', config: { url: 'https://mcp.notion.com/mcp' } },
+  { key: 'elevenlabs', logo: 'elevenlabs', label: 'ElevenLabs', transport: 'stdio', auth: 'none', color: '#e5e5e5', blurb: 'Text-to-speech, voice cloning, sound effects and transcription (runs locally with uvx).', docs: 'https://github.com/elevenlabs/elevenlabs-mcp', config: { command: 'uvx', args: ['elevenlabs-mcp'], env: { ELEVENLABS_MCP_BASE_PATH: '~/Videos' }, timeoutSec: 600 }, needs: [{ key: 'ELEVENLABS_API_KEY', label: 'ElevenLabs API key', secret: true, target: 'env' }] },
+  { key: 'github', logo: 'github', label: 'GitHub', transport: 'http', auth: 'bearer', color: '#e5e5e5', blurb: 'Repositories, issues, pull requests and Actions via GitHub’s hosted MCP server.', docs: 'https://github.com/github/github-mcp-server', config: { url: 'https://api.githubcopilot.com/mcp/' }, needs: [{ key: 'token', label: 'Personal access token', secret: true, target: 'token' }] },
+  { key: 'notion', logo: 'notion', label: 'Notion', transport: 'http', auth: 'oauth', color: '#e5e5e5', blurb: 'Search, read and write pages and databases in your Notion workspace.', docs: 'https://developers.notion.com/docs/mcp', config: { url: 'https://mcp.notion.com/mcp' } },
   { key: 'linear', label: 'Linear', transport: 'http', auth: 'oauth', color: '#5e6ad2', blurb: 'Issues, projects and cycles in Linear.', docs: 'https://linear.app/docs/mcp', config: { url: 'https://mcp.linear.app/mcp' } },
   { key: 'sentry', label: 'Sentry', transport: 'http', auth: 'oauth', color: '#8d5ecf', blurb: 'Errors, issues and releases from Sentry.', docs: 'https://docs.sentry.io/product/sentry-mcp/', config: { url: 'https://mcp.sentry.dev/mcp' } },
   { key: 'context7', label: 'Context7', transport: 'http', auth: 'none', color: '#34d399', blurb: 'Up-to-date library documentation and code examples.', docs: 'https://github.com/upstash/context7', config: { url: 'https://mcp.context7.com/mcp' } },
@@ -102,9 +107,9 @@ export const MCP_PRESETS: McpPreset[] = [
   { key: 'filesystem', label: 'Filesystem', transport: 'stdio', auth: 'none', color: '#f0b429', blurb: 'Read and write files in folders you choose (e.g. your media folder).', docs: 'https://github.com/modelcontextprotocol/servers/tree/main/src/filesystem', config: { command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem', '~/Videos'] } },
   { key: 'fetch', label: 'Fetch', transport: 'stdio', auth: 'none', color: '#60a5fa', blurb: 'Fetch web pages as markdown (runs locally with uvx).', docs: 'https://github.com/modelcontextprotocol/servers/tree/main/src/fetch', config: { command: 'uvx', args: ['mcp-server-fetch'] } },
   { key: 'memory', label: 'Memory', transport: 'stdio', auth: 'none', color: '#f472b6', blurb: 'A persistent knowledge graph agents can read and add to.', docs: 'https://github.com/modelcontextprotocol/servers/tree/main/src/memory', config: { command: 'npx', args: ['-y', '@modelcontextprotocol/server-memory'] } },
-  { key: 'custom-http', label: 'Custom (Streamable HTTP)', transport: 'http', auth: 'none', color: '#a1a1aa', blurb: 'Any remote MCP server URL — no auth, a bearer token / headers, or OAuth.', config: { url: '' } },
-  { key: 'custom-sse', label: 'Custom (HTTP + SSE, legacy)', transport: 'sse', auth: 'none', color: '#a1a1aa', blurb: 'Older remote servers that use a GET /sse event stream.', config: { url: '' } },
-  { key: 'custom-stdio', label: 'Custom (stdio command)', transport: 'stdio', auth: 'none', color: '#a1a1aa', blurb: 'A local program that speaks MCP on stdin/stdout (npx, uvx, docker, a binary…).', config: { command: '', args: [] } },
+  { key: 'custom-http', custom: true, logo: 'mcp', label: 'Custom (Streamable HTTP)', transport: 'http', auth: 'none', color: '#a1a1aa', blurb: 'Any remote MCP server URL — no auth, a bearer token / headers, or OAuth.', config: { url: '' } },
+  { key: 'custom-sse', custom: true, logo: 'mcp', label: 'Custom (HTTP + SSE, legacy)', transport: 'sse', auth: 'none', color: '#a1a1aa', blurb: 'Older remote servers that use a GET /sse event stream.', config: { url: '' } },
+  { key: 'custom-stdio', custom: true, logo: 'mcp', label: 'Custom (stdio command)', transport: 'stdio', auth: 'none', color: '#a1a1aa', blurb: 'A local program that speaks MCP on stdin/stdout (npx, uvx, docker, a binary…).', config: { command: '', args: [] } },
 ];
 
 // ---------------------------------------------------------------- storage
@@ -119,7 +124,7 @@ function fromRow(r: Record<string, any>): McpServer {
   return {
     id: r.id, userId: r.user_id, name: r.name, slug: r.slug, preset: r.preset, transport: r.transport, auth: r.auth, config,
     enabled: !!r.enabled, tools: parse(r.tools_json, []), disabledTools: parse(r.disabled_tools_json, []), status: r.status, error: r.error,
-    checkedAt: r.checked_at, updatedAt: r.updated_at, hasOAuthTokens: !!readOAuth(r.oauth_enc).tokens,
+    checkedAt: r.checked_at, updatedAt: r.updated_at, hasOAuthTokens: !!readOAuth(r.oauth_enc).tokens, logo: r.logo || null,
   };
 }
 
@@ -145,7 +150,7 @@ export function publicServer(s: McpServer) {
     id: s.id, name: s.name, slug: s.slug, preset: s.preset, transport: s.transport, auth: s.auth, enabled: s.enabled,
     config: { ...s.config, env: mask(s.config.env), headers: mask(s.config.headers), token: s.config.token ? SECRET_MASK : '' },
     tools: s.tools.map((t) => ({ name: t.name, description: t.description, toolName: toolNameFor(s.slug, t.name) })),
-    disabledTools: s.disabledTools, status: s.status, error: s.error, checkedAt: s.checkedAt, connectedWithOAuth: s.hasOAuthTokens,
+    disabledTools: s.disabledTools, status: s.status, error: s.error, checkedAt: s.checkedAt, connectedWithOAuth: s.hasOAuthTokens, logo: s.logo,
   };
 }
 
@@ -164,6 +169,8 @@ export interface ServerInput {
   config: McpConfig;
   enabled?: boolean;
   disabledTools?: string[];
+  /** null removes it. */
+  logo?: string | null;
 }
 
 function validate(userId: string, b: ServerInput) {
@@ -187,8 +194,8 @@ export function createServer(userId: string, b: ServerInput): McpServer {
   for (let i = 2; get('SELECT 1 AS ok FROM mcp_servers WHERE user_id=? AND slug=?', userId, slug); i++) slug = `${slugify(b.name).slice(0, 21)}_${i}`;
   const id = newId('mcp_');
   sqlRun(
-    'INSERT INTO mcp_servers (id,user_id,name,slug,preset,transport,auth,config_enc,enabled,disabled_tools_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
-    id, userId, b.name, slug, b.preset ?? null, b.transport, b.auth, encrypt(JSON.stringify(b.config)), b.enabled === false ? 0 : 1, JSON.stringify(b.disabledTools || []), now(), now(),
+    'INSERT INTO mcp_servers (id,user_id,name,slug,preset,transport,auth,config_enc,enabled,disabled_tools_json,logo,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
+    id, userId, b.name, slug, b.preset ?? null, b.transport, b.auth, encrypt(JSON.stringify(b.config)), b.enabled === false ? 0 : 1, JSON.stringify(b.disabledTools || []), b.logo ?? null, now(), now(),
   );
   return getServer(userId, id)!;
 }
@@ -200,6 +207,7 @@ export function updateServer(userId: string, id: string, b: Partial<ServerInput>
   const next: ServerInput = { name: b.name ?? cur.name, transport: b.transport ?? cur.transport, auth: b.auth ?? cur.auth, config, preset: cur.preset };
   const connectionChanged = !!b.config || !!b.transport || !!b.auth;
   if (connectionChanged) validate(userId, next);
+  if (b.logo !== undefined) sqlRun('UPDATE mcp_servers SET logo=? WHERE id=?', b.logo, id);
   sqlRun(
     'UPDATE mcp_servers SET name=?, transport=?, auth=?, config_enc=?, enabled=?, disabled_tools_json=?, updated_at=? WHERE id=?',
     next.name, next.transport, next.auth, encrypt(JSON.stringify(config)), (b.enabled ?? cur.enabled) ? 1 : 0, JSON.stringify(b.disabledTools ?? cur.disabledTools), now(), id,

@@ -25,7 +25,7 @@ function fakeChrome() {
       local: { get: async () => ({}), set: async () => {} },
       session: { get: async (k: string) => ({ [k]: store[k] && structuredClone(store[k]) }), set: async (o: any) => Object.assign(store, structuredClone(o)) },
     },
-    windows: { getLastFocused: async () => ({ id: 7 }), update: async () => { throw new Error('must not raise the window'); } },
+    windows: { getLastFocused: async () => ({ id: 7 }), update: async () => { throw new Error('must not raise the window'); }, onRemoved: { addListener() {} } },
     tabs: {
       query: async (q: any) => [...tabs.values()].filter((t) => (q.active === undefined || t.active === q.active) && (q.windowId === undefined || t.windowId === q.windowId)),
       get: async (id: number) => { const t = tabs.get(id); if (!t) throw new Error('No tab'); return { ...t }; },
@@ -128,4 +128,26 @@ test('a closed run tab is forgotten and the next navigate opens a fresh one', as
   const again = await x.exec('navigate', { url: 'https://example.net' }, RUN);
   assert.notEqual(again.id, r.id);
   assert.notEqual(again.id, 1);
+});
+
+test("a run can work on the person's own tab where it is, and never closes it", async () => {
+  const x = loadExtension();
+  const found = await x.exec('tabs_find', { text: 'inbox' }, RUN);
+  assert.deepEqual(found.map((t: any) => t.id), [1]);
+  const used = await x.exec('use_tab', { tabId: 1 }, RUN);
+  assert.equal(used.id, 1);
+  // Later commands go to that tab without naming it, and it is not pulled into the run's group.
+  const page = await x.exec('read_page', {}, RUN);
+  assert.equal(page.tabId ?? page.result?.tabId ?? 1, 1);
+  assert.equal(x.tabs.get(1).groupId, -1);
+  await assert.rejects(x.exec('tabs_close', {}, RUN), /own tab/);
+  assert.ok(x.tabs.has(1));
+});
+
+test('navigate to a page already open uses that tab instead of opening another', async () => {
+  const x = loadExtension();
+  const before = x.tabs.size;
+  const r = await x.exec('navigate', { url: 'https://mail.example/inbox/' }, { id: 'run_b', title: 'b' });
+  assert.equal(r.id, 1);
+  assert.equal(x.tabs.size, before);
 });

@@ -558,3 +558,14 @@ test('tool bridge: a call longer than one long-poll answers each poll once (no d
     srv.close();
   }
 });
+
+test('an MCP server keeps the logo the user gave it, and only images are accepted', async () => {
+  const { createServer, updateServer, getServer, publicServer } = await import('../src/tools/mcp.ts');
+  const png = 'data:image/png;base64,iVBORw0KGgo=';
+  const s = createServer('u_owner', { name: 'Logo test', transport: 'http', auth: 'none', config: { url: 'https://example.com/mcp' }, logo: png });
+  assert.equal(publicServer(getServer('u_owner', s.id)!).logo, png);
+  updateServer('u_owner', s.id, { logo: null });
+  assert.equal(getServer('u_owner', s.id)!.logo, null);
+  updateServer('u_owner', s.id, { name: 'Renamed' });
+  assert.equal(getServer('u_owner', s.id)!.logo, null);
+});

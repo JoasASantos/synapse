@@ -110,6 +110,12 @@ export function runAccess(userId: string, sessionId?: string | null, workflowId?
   return w?.access === 'full' ? 'full' : 'project';
 }
 
+/** /mode auto: approval steps approve themselves (read each time a run reaches one). */
+export function autoApprove(userId: string, sessionId?: string | null, workflowId?: string | null): boolean {
+  if (sessionId && get('SELECT mode FROM sessions WHERE id=? AND user_id=?', sessionId, userId)?.mode === 'auto') return true;
+  return !!workflowId && get('SELECT mode FROM workflows WHERE id=? AND user_id=?', workflowId, userId)?.mode === 'auto';
+}
+
 export const isOwner = (userId: string) => get('SELECT id FROM users ORDER BY created_at LIMIT 1')?.id === userId;
 
 export function userIdOf(req: Request): string {

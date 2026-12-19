@@ -130,6 +130,11 @@ if (!cols('runs').includes('resumes')) db.exec('ALTER TABLE runs ADD COLUMN resu
 if (!cols('users').includes('extension_key_enc')) db.exec('ALTER TABLE users ADD COLUMN extension_key_enc TEXT');
 // How far a run's agents may reach: 'project' (confined, the default) or 'full' (the whole host machine).
 if (!cols('sessions').includes('access')) db.exec("ALTER TABLE sessions ADD COLUMN access TEXT NOT NULL DEFAULT 'project'");
+// A logo shown for an MCP server: a small data: image the user uploaded, or an https:// image URL.
+if (!cols('mcp_servers').includes('logo')) db.exec('ALTER TABLE mcp_servers ADD COLUMN logo TEXT');
+// /mode auto: approval steps of a chat's runs approve themselves.
+if (!cols('sessions').includes('mode')) db.exec("ALTER TABLE sessions ADD COLUMN mode TEXT NOT NULL DEFAULT 'manual'");
+if (!cols('workflows').includes('mode')) db.exec("ALTER TABLE workflows ADD COLUMN mode TEXT NOT NULL DEFAULT 'manual'");
 if (!cols('workflows').includes('access')) db.exec("ALTER TABLE workflows ADD COLUMN access TEXT NOT NULL DEFAULT 'project'");
 
 // Runs interrupted by a restart are resumed at startup (see resumeInterruptedRuns) — unless they already

@@ -80,6 +80,19 @@
       color: #9ca3af;
     }
     .btn-secondary:hover { background: rgba(255,255,255,0.1); color: #e4e4eb; }
+    .task {
+      width: 100%; display: flex; align-items: center; justify-content: center; gap: 8px;
+      padding: 11px 0; margin-bottom: 8px; font-size: 13.5px;
+    }
+    .task kbd { font: 10.5px ui-monospace, monospace; opacity: .6; }
+    .links { display: flex; justify-content: space-between; margin-bottom: 14px; font-size: 12px; }
+    .links a { color: #9ca3af; text-decoration: none; cursor: pointer; }
+    .links a:hover { color: #e4e4eb; }
+    .update { font-size: 12px; color: #fbbf24; background: rgba(251,191,36,.08); border-radius: 8px; padding: 8px 10px; margin-bottom: 12px; line-height: 1.45; }
+    details summary { cursor: pointer; font-size: 12px; color: #9ca3af; margin-bottom: 12px; list-style: none; }
+    details summary::before { content: '▸ '; }
+    details[open] summary::before { content: '▾ '; }
+    .hidden { display: none; }
     .info {
       margin-top: 16px;
       font-size: 11px;
@@ -103,20 +116,32 @@
     <span id="statusText">Checking…</span>
   </div>
 
-  <label>Server URL</label>
-  <input id="serverUrl" type="text" placeholder="ws://127.0.0.1:8787/ws/browser" spellcheck="false">
+  <div id="update" class="update hidden"></div>
 
-  <label>Pairing key</label>
-  <input id="token" type="password" placeholder="syx_… (Synapse → Settings → Browser Extension)">
-
-  <div class="actions">
-    <button class="btn-primary" id="connectBtn">Connect</button>
-    <button class="btn-secondary" id="disconnectBtn">Disconnect</button>
+  <div id="taskArea" class="hidden">
+    <button class="btn-primary task" id="taskBtn">New task on this page <kbd>⌥⇧S</kbd></button>
+    <div class="links">
+      <a id="openSynapse">Open Synapse ↗</a>
+      <a id="lastTask" class="hidden">Last task ↗</a>
+    </div>
   </div>
 
+  <details id="conn">
+    <summary>Connection</summary>
+    <label>Server URL</label>
+    <input id="serverUrl" type="text" placeholder="ws://127.0.0.1:8787/ws/browser" spellcheck="false">
+
+    <label>Pairing key</label>
+    <input id="token" type="password" placeholder="syx_… (Synapse → Settings → Browser Extension)">
+
+    <div class="actions">
+      <button class="btn-primary" id="connectBtn">Connect</button>
+      <button class="btn-secondary" id="disconnectBtn">Disconnect</button>
+    </div>
+  </details>
+
   <div class="info">
-    Works with Synapse workflows, Claude Code, and OpenCode.<br>
-    Manifest V3 · Chrome &amp; Firefox
+    <span id="version"></span> · Chrome &amp; Firefox
   </div>
 
   <script src="popup.js"></script>

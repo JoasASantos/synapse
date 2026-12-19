@@ -1,10 +1,11 @@
 import clsx from 'clsx';
-import { AlertTriangle, Check, ChevronDown, ChevronRight, ExternalLink, Globe, KeyRound, Loader2, LogIn, LogOut, Pencil, Plus, RefreshCw, Search, Terminal, Trash2 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { AlertTriangle, Check, ChevronDown, ChevronRight, ExternalLink, KeyRound, Loader2, LogIn, LogOut, Pencil, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '@/lib/api';
 import { useApp } from '@/lib/store';
 import type { McpAuth, McpConfig, McpPreset, McpServer, McpTransport } from '@/lib/types';
 import { PageHeader } from '@/components/Shell';
+import { McpLogo } from '@/components/logos';
 import { Button, Modal, Segmented, Toggle, toast } from '@/components/ui';
 
 const TRANSPORT_LABEL: Record<McpTransport, string> = { stdio: 'stdio', http: 'Streamable HTTP', sse: 'HTTP + SSE' };
@@ -58,7 +59,7 @@ export function McpServersPage() {
           servers.length > 0 && (
             <div className="space-y-2.5 mb-10">
               {servers.map((s) => (
-                <ServerCard key={s.id} s={s} onChange={replace} onEdit={() => setEditing({ server: s })} onDelete={async () => {
+                <ServerCard key={s.id} s={s} preset={presets.find((p) => p.key === s.preset)} onChange={replace} onEdit={() => setEditing({ server: s })} onDelete={async () => {
                   await api.del(`/mcp/servers/${s.id}`);
                   setServers((l) => (l || []).filter((x) => x.id !== s.id));
                   refreshTools();
@@ -69,32 +70,17 @@ export function McpServersPage() {
           )
         )}
 
-        <div className="text-[11px] uppercase tracking-[0.14em] text-ink-400 mb-3">Add a server</div>
+        <div className="text-[11px] uppercase tracking-[0.14em] text-ink-400">Ready-made servers</div>
+        <div className="text-[12px] text-ink-400 mt-1 mb-3">Services Synapse already knows how to connect: pick one, then sign in or paste its key.</div>
         <div className="grid grid-cols-3 gap-2.5">
-          {presets.map((p) => {
-            const blocked = p.transport === 'stdio' && !hostExec;
-            return (
-              <button
-                key={p.key}
-                disabled={blocked}
-                onClick={() => setEditing({ preset: p })}
-                title={blocked ? 'Local (stdio) servers run programs on the Synapse host: only the instance owner can add them' : undefined}
-                className={clsx('text-left rounded-2xl border p-3.5 transition', blocked ? 'border-white/[0.04] opacity-50 cursor-not-allowed' : 'border-white/[0.07] bg-ink-800/60 hover:border-white/[0.14]')}
-              >
-                <div className="flex items-center gap-2">
-                  <span className="size-7 rounded-lg grid place-items-center border border-white/[0.06]" style={{ background: p.color + '1f' }}>
-                    {p.transport === 'stdio' ? <Terminal className="size-3.5" style={{ color: p.color }} /> : <Globe className="size-3.5" style={{ color: p.color }} />}
-                  </span>
-                  <span className="text-[13.5px] font-medium text-ink-50">{p.label}</span>
-                </div>
-                <div className="text-[11.5px] text-ink-300 mt-2 leading-snug line-clamp-2 min-h-[30px]">{p.blurb}</div>
-                <div className="mt-2 flex gap-1">
-                  <Tag>{TRANSPORT_LABEL[p.transport]}</Tag>
-                  {p.auth !== 'none' && <Tag>{AUTH_LABEL[p.auth]}</Tag>}
-                </div>
-              </button>
-            );
-          })}
+          {presets.filter((p) => !p.custom).map((p) => <PresetCard key={p.key} p={p} hostExec={hostExec} onPick={() => setEditing({ preset: p })} />)}
+        </div>
+        <div className="mt-8 rounded-2xl border border-dashed border-white/[0.1] p-4">
+          <div className="text-[11px] uppercase tracking-[0.14em] text-ink-400">Add your own server</div>
+          <div className="text-[12px] text-ink-400 mt-1 mb-3">Any other MCP server: paste its URL, or the command that starts it on this machine. You can give it a logo too.</div>
+          <div className="grid grid-cols-3 gap-2.5">
+            {presets.filter((p) => p.custom).map((p) => <PresetCard key={p.key} p={p} hostExec={hostExec} onPick={() => setEditing({ preset: p })} />)}
+          </div>
         </div>
       </div>
       {editing && (
@@ -116,11 +102,55 @@ export function McpServersPage() {
   );
 }
 
+function PresetCard({ p, hostExec, onPick }: { p: McpPreset; hostExec: boolean; onPick: () => void }) {
+  const blocked = p.transport === 'stdio' && !hostExec;
+  return (
+    <button
+      disabled={blocked}
+      onClick={onPick}
+      title={blocked ? 'Local (stdio) servers run programs on the Synapse host: only the instance owner can add them' : undefined}
+      className={clsx('text-left rounded-2xl border p-3.5 transition', blocked ? 'border-white/[0.04] opacity-50 cursor-not-allowed' : 'border-white/[0.07] bg-ink-800/60 hover:border-white/[0.14]')}
+    >
+      <div className="flex items-center gap-2">
+        <McpLogo icon={p.logo} name={p.custom ? p.label.replace(/^Custom\s*/, '') || 'MCP' : p.label} color={p.color} />
+        <span className="text-[13.5px] font-medium text-ink-50">{p.label}</span>
+      </div>
+      <div className="text-[11.5px] text-ink-300 mt-2 leading-snug line-clamp-2 min-h-[30px]">{p.blurb}</div>
+      <div className="mt-2 flex gap-1">
+        <Tag>{TRANSPORT_LABEL[p.transport]}</Tag>
+        {p.auth !== 'none' && <Tag>{AUTH_LABEL[p.auth]}</Tag>}
+      </div>
+    </button>
+  );
+}
+
+/** Shrink an uploaded image to a 128 px PNG data URL (logos stay small in the database). */
+function logoFromFile(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      const scale = Math.min(1, 128 / Math.max(img.width, img.height));
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(img.width * scale));
+      c.height = Math.max(1, Math.round(img.height * scale));
+      c.getContext('2d')!.drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      resolve(c.toDataURL('image/png'));
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('That file is not an image Synapse can read'));
+    };
+    img.src = url;
+  });
+}
+
 const Tag = ({ children, className }: { children: React.ReactNode; className?: string }) => (
   <span className={clsx('inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] bg-white/[0.05] text-ink-300', className)}>{children}</span>
 );
 
-function ServerCard({ s, onChange, onEdit, onDelete }: { s: McpServer; onChange: (s: McpServer) => void; onEdit: () => void; onDelete: () => void }) {
+function ServerCard({ s, preset, onChange, onEdit, onDelete }: { s: McpServer; preset?: McpPreset; onChange: (s: McpServer) => void; onEdit: () => void; onDelete: () => void }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState('');
@@ -178,7 +208,7 @@ function ServerCard({ s, onChange, onEdit, onDelete }: { s: McpServer; onChange:
     <div className={clsx('rounded-2xl border bg-ink-800/50', s.enabled ? 'border-white/[0.07]' : 'border-white/[0.04] opacity-70')}>
       <div className="flex items-center gap-3 p-3.5">
         <div className="size-10 rounded-xl grid place-items-center border border-white/[0.06] bg-white/[0.04] shrink-0">
-          {s.transport === 'stdio' ? <Terminal className="size-4.5 text-lav-300" /> : <Globe className="size-4.5 text-lav-300" />}
+          <McpLogo logo={s.logo} icon={preset?.logo} name={s.name} color={preset?.color} size={40} />
         </div>
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2 flex-wrap">
@@ -288,6 +318,8 @@ function ServerForm({ preset, server, hostExec, onClose, onSaved }: { preset?: M
   const [headers, setHeaders] = useState(toLines(base.headers, ': '));
   const [timeout, setTimeoutSec] = useState(String(base.timeoutSec || ''));
   const [needs, setNeeds] = useState<Record<string, string>>({});
+  const [logo, setLogo] = useState(server?.logo || '');
+  const logoInput = useRef<HTMLInputElement>(null);
   const [saving, setSaving] = useState(false);
 
   const save = async () => {
@@ -308,9 +340,9 @@ function ServerForm({ preset, server, hostExec, onClose, onSaved }: { preset?: M
     if (Number(timeout) > 0) config.timeoutSec = Math.round(Number(timeout));
     setSaving(true);
     try {
-      if (server) onSaved(await api.patch<McpServer>(`/mcp/servers/${server.id}`, { name: name.trim(), transport, auth: transport === 'stdio' ? 'none' : authMode, config }));
+      if (server) onSaved(await api.patch<McpServer>(`/mcp/servers/${server.id}`, { name: name.trim(), transport, auth: transport === 'stdio' ? 'none' : authMode, config, logo: logo || null }));
       else {
-        const r = await api.post<{ server: McpServer; warning?: string }>('/mcp/servers', { name: name.trim(), preset: preset?.key, transport, auth: transport === 'stdio' ? 'none' : authMode, config });
+        const r = await api.post<{ server: McpServer; warning?: string }>('/mcp/servers', { name: name.trim(), preset: preset?.key, transport, auth: transport === 'stdio' ? 'none' : authMode, config, logo: logo || undefined });
         onSaved(r.server, r.server.auth === 'oauth' ? undefined : r.warning);
       }
     } catch (e: any) {
@@ -345,6 +377,31 @@ function ServerForm({ preset, server, hostExec, onClose, onSaved }: { preset?: M
         <div>
           <label className="label">Name</label>
           <input className="field mt-1.5" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. HeyGen" autoFocus />
+        </div>
+        <div>
+          <label className="label">Logo <span className="text-ink-500 normal-case tracking-normal">(optional)</span></label>
+          <div className="mt-1.5 flex items-center gap-2.5">
+            <McpLogo logo={logo} icon={preset?.logo} name={name || preset?.label || 'MCP'} color={preset?.color} size={36} />
+            <Button size="sm" onClick={() => logoInput.current?.click()}>Upload image</Button>
+            <input
+              className="field flex-1 !text-[12px]"
+              value={logo.startsWith('data:') ? '' : logo}
+              onChange={(e) => setLogo(e.target.value.trim())}
+              placeholder={logo.startsWith('data:') ? 'Uploaded image' : 'or paste an https:// image URL'}
+            />
+            {logo && <Button size="sm" variant="ghost" onClick={() => setLogo('')}>Remove</Button>}
+            <input
+              ref={logoInput}
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml"
+              className="hidden"
+              onChange={async (e) => {
+                const f = e.target.files?.[0];
+                e.target.value = '';
+                if (f) logoFromFile(f).then(setLogo).catch((err) => toast(err.message, 'error'));
+              }}
+            />
+          </div>
         </div>
         {!server &&
           preset?.needs?.map((n) => (

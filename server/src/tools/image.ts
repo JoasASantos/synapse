@@ -6,8 +6,11 @@
  * folder at a relative path (e.g. canal-dark/05-tema/imagens/c1-intro/01.png) for the video pipeline.
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { getProvider, userSettings } from '../providers/registry.ts';
+import { spawn } from 'node:child_process';
+import { getProvider, listProviders, userSettings } from '../providers/registry.ts';
+import { resolveBin } from '../providers/cli.ts';
 import { presetOf } from '../providers/catalog.ts';
 import { registerArtifact, saveInlineMedia } from '../engine/artifacts.ts';
 import { mediaConfig } from './media.ts';
@@ -17,6 +20,8 @@ import type { ToolImpl } from './index.ts';
 export const IMAGE_TOOL = 'generate_image';
 
 export interface ImageSettings {
+  /** Image generation switched off on purpose (otherwise, with nothing chosen, Synapse picks automatically). */
+  off?: boolean;
   providerId?: string;
   model?: string;
   size?: string;
@@ -30,19 +35,90 @@ export const IMAGE_MODELS: Record<string, string[]> = {
   xai: ['grok-2-image'],
   openrouter: ['google/gemini-2.5-flash-image', 'openai/gpt-image-1'],
   together: ['black-forest-labs/FLUX.1-schnell', 'black-forest-labs/FLUX.1.1-pro'],
+  // Codex's own image generation tool, billed to the ChatGPT plan it is signed in with.
+  'cli-codex': ['default'],
 };
 
 const trim = (u: string) => u.replace(/\/+$/, '');
 
-/** Which providers can make images (API providers only: CLIs have no image endpoint Synapse can call). */
-export const canMakeImages = (p: ProviderRecord) => ['openai', 'google'].includes(presetOf(p.kind).protocol);
+/** Which providers can make images: API providers with an image endpoint, and Codex CLI (its built-in image tool). */
+export const canMakeImages = (p: ProviderRecord) =>
+  p.kind === 'cli-codex' ? !!resolveBin(p.baseUrl) : ['openai', 'google'].includes(presetOf(p.kind).protocol);
 
-export function imageConfig(userId: string): { provider: ProviderRecord; model: string; size: string } | null {
+export function imageConfig(userId: string): { provider: ProviderRecord; model: string; size: string; auto?: boolean } | null {
   const s: ImageSettings = (userSettings(userId) as any).imageGen || {};
-  if (!s.providerId || !s.model) return null;
-  const provider = getProvider(userId, s.providerId);
-  if (!provider || !canMakeImages(provider)) return null;
-  return { provider, model: s.model, size: s.size || '1536x1024' };
+  if (s.off) return null;
+  const size = s.size || '1536x1024';
+  if (s.providerId && s.model) {
+    const provider = getProvider(userId, s.providerId);
+    if (provider && canMakeImages(provider)) return { provider, model: s.model, size };
+  }
+  // Nothing chosen (or the chosen provider is gone): an API provider with image models first, else the
+  // Codex subscription.
+  const all = listProviders(userId).filter(canMakeImages);
+  const api = all.find((p) => p.kind !== 'cli-codex' && IMAGE_MODELS[p.kind]?.length);
+  if (api) return { provider: api, model: IMAGE_MODELS[api.kind][0], size, auto: true };
+  const codex = all.find((p) => p.kind === 'cli-codex');
+  return codex ? { provider: codex, model: 'default', size, auto: true } : null;
+}
+
+/** How the configured image model is named to agents and in Settings. */
+export const imageModelLabel = (p: ProviderRecord, model: string) => (p.kind === 'cli-codex' ? `${p.name} image generation (ChatGPT plan)` : `${model} (${p.name})`);
+
+/**
+ * Codex CLI: one `codex exec` call that uses its built-in image generation tool. Codex saves the images under
+ * ~/.codex/generated_images/<thread id>/; they are read from there once the call ends.
+ */
+async function codexImages(p: ProviderRecord, prompt: string, size: string, n: number, signal?: AbortSignal): Promise<Img[]> {
+  const bin = resolveBin(p.baseUrl);
+  if (!bin) throw new Error(`Codex CLI (${p.baseUrl}) is not installed`);
+  const [w, h] = size.split('x').map(Number);
+  const shape = w && h ? (w > h * 1.15 ? 'landscape' : h > w * 1.15 ? 'portrait' : 'square') + ` (about ${w}x${h})` : 'landscape';
+  const ask = [
+    `Use your built-in image generation tool now to create ${n === 1 ? 'one image' : `${n} separate images`}, ${shape}.`,
+    'Do not read any files, open skills or run commands: call the image tool directly with the prompt below, then reply with just DONE.',
+    '',
+    'Prompt:',
+    prompt,
+  ].join('\n');
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'synapse-img-'));
+  const home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+  try {
+    const { thread, text, stderr, code } = await new Promise<{ thread: string; text: string; stderr: string; code: number | null }>((resolve, reject) => {
+      const child = spawn(bin, ['exec', '--json', '--skip-git-repo-check', '--sandbox', 'read-only', '--color', 'never', '-'], { cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+      let out = '';
+      let err = '';
+      child.stdout.on('data', (c) => (out += c));
+      child.stderr.on('data', (c) => (err = (err + c).slice(-4000)));
+      const kill = () => child.kill('SIGTERM');
+      signal?.addEventListener('abort', kill, { once: true });
+      child.on('error', reject);
+      child.on('close', (code) => {
+        signal?.removeEventListener('abort', kill);
+        let thread = '';
+        let text = '';
+        for (const line of out.split('\n')) {
+          try {
+            const e = JSON.parse(line);
+            if (e.type === 'thread.started') thread = e.thread_id || thread;
+            if (e.type === 'item.completed' && e.item?.type === 'agent_message') text = e.item.text || text;
+            if (e.type === 'error' || e.type === 'turn.failed') text = e.message || e.error?.message || text;
+          } catch {}
+        }
+        resolve({ thread, text, stderr: err, code });
+      });
+      child.stdin.end(ask);
+    });
+    signal?.throwIfAborted();
+    const dir = thread && path.join(home, 'generated_images', thread.replace(/[^\w-]/g, ''));
+    const files = dir && fs.existsSync(dir)
+      ? fs.readdirSync(dir).filter((f) => /\.(png|jpe?g|webp)$/i.test(f)).map((f) => path.join(dir, f)).sort((a, b) => fs.statSync(a).mtimeMs - fs.statSync(b).mtimeMs)
+      : [];
+    if (!files.length) throw new Error(`Codex made no image${code ? ` (exit ${code})` : ''}: ${(text || stderr.trim().split('\n').pop() || 'no reason given').slice(0, 300)}`);
+    return files.slice(0, n).map((f) => ({ b64: fs.readFileSync(f).toString('base64'), mime: /\.jpe?g$/i.test(f) ? 'image/jpeg' : /\.webp$/i.test(f) ? 'image/webp' : 'image/png' }));
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
 }
 
 async function errorText(res: Response) {
@@ -142,7 +218,7 @@ async function openrouterImages(p: ProviderRecord, model: string, prompt: string
 /** Make images and return them as base64 (URLs are downloaded). */
 export async function makeImages(p: ProviderRecord, model: string, prompt: string, size: string, n: number, signal?: AbortSignal): Promise<{ b64: string; mime: string }[]> {
   const proto = presetOf(p.kind).protocol;
-  const imgs = proto === 'google' ? await geminiImages(p, model, prompt, n, size, signal) : p.kind === 'openrouter' ? await openrouterImages(p, model, prompt, n, signal) : await openaiImages(p, model, prompt, size, n, signal);
+  const imgs = p.kind === 'cli-codex' ? await codexImages(p, prompt, size, n, signal) : proto === 'google' ? await geminiImages(p, model, prompt, n, size, signal) : p.kind === 'openrouter' ? await openrouterImages(p, model, prompt, n, signal) : await openaiImages(p, model, prompt, size, n, signal);
   const out: { b64: string; mime: string }[] = [];
   for (const im of imgs) {
     if (im.b64) out.push({ b64: im.b64, mime: im.mime });
@@ -167,7 +243,7 @@ export function imageToolImpl(userId: string): ToolImpl | null {
     def: {
       name: IMAGE_TOOL,
       description:
-        `Create images with ${cfg.model} (${cfg.provider.name}) from a detailed prompt. Images are saved as artifacts of the run (shown in the Code tab).` +
+        `Create images with ${imageModelLabel(cfg.provider, cfg.model)} from a detailed prompt. Images are saved as artifacts of the run (shown in the Code tab).` +
         (media.enabled ? ` Give save_as to also write the first image into the media output folder (${media.outputDir}), at a relative path such as "canal-dark/05-tema/imagens/c1-intro/01-ia.png".` : ''),
       parameters: {
         type: 'object',
@@ -192,7 +268,9 @@ export function imageToolImpl(userId: string): ToolImpl | null {
         if (path.isAbsolute(rel) || rel.split('/').some((s) => s === '..' || s === '') || !/\.(png|jpe?g|webp)$/i.test(rel)) throw new Error('save_as must be a relative .png/.jpg/.webp path inside the media output folder, without ".."');
         target = path.join(media.outputDir, rel);
       }
-      const imgs = await makeImages(cfg.provider, cfg.model, prompt, size, n, signal ? AbortSignal.any([signal, AbortSignal.timeout(300_000)]) : AbortSignal.timeout(300_000));
+      // Codex thinks before it draws: give it longer.
+      const limit = cfg.provider.kind === 'cli-codex' ? 600_000 : 300_000;
+      const imgs = await makeImages(cfg.provider, cfg.model, prompt, size, n, signal ? AbortSignal.any([signal, AbortSignal.timeout(limit)]) : AbortSignal.timeout(limit));
       const saved: string[] = [];
       imgs.forEach((im, i) => {
         if (target) {
@@ -207,8 +285,8 @@ export function imageToolImpl(userId: string): ToolImpl | null {
           if (f) saved.push(path.basename(f));
         }
       });
-      opts?.onLog?.(`Generated ${saved.length} image(s) with ${cfg.model}`);
-      return { model: cfg.model, images: saved, savedIn: target ? media.outputDir : 'run artifacts (Code tab → Media)' };
+      opts?.onLog?.(`Generated ${saved.length} image(s) with ${imageModelLabel(cfg.provider, cfg.model)}`);
+      return { model: imageModelLabel(cfg.provider, cfg.model), images: saved, savedIn: target ? media.outputDir : 'run artifacts (Code tab → Media)' };
     },
   };
 }

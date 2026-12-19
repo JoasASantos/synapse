@@ -5,7 +5,7 @@ import clsx from 'clsx';
  * Mono logos use currentColor, so they inherit the text color.
  */
 const RAW = import.meta.glob(
-  '../../../node_modules/@lobehub/icons-static-svg/icons/{claudecode-color,codex-color,geminicli-color,cursor,githubcopilot,opencode,qwen-color,grok,openai,claude-color,gemini-color,openrouter,azure-color,mistral-color,deepseek-color,groq,cerebras-color,together-color,fireworks-color,perplexity-color,cohere-color,kimi-color,zhipu-color,minimax-color,huggingface-color,nvidia-color,deepinfra-color,sambanova-color,novita-color,hyperbolic-color,venice-color,github,vercel,ollama,lmstudio,vllm-color,meta-color,gemma-color,microsoft-color,xai,anthropic}.svg',
+  '../../../node_modules/@lobehub/icons-static-svg/icons/{claudecode-color,codex-color,geminicli-color,cursor,githubcopilot,opencode,qwen-color,grok,openai,claude-color,gemini-color,openrouter,azure-color,mistral-color,deepseek-color,groq,cerebras-color,together-color,fireworks-color,perplexity-color,cohere-color,kimi-color,zhipu-color,minimax-color,huggingface-color,nvidia-color,deepinfra-color,sambanova-color,novita-color,hyperbolic-color,venice-color,github,notion,elevenlabs,mcp,vercel,ollama,lmstudio,vllm-color,meta-color,gemma-color,microsoft-color,xai,anthropic}.svg',
   { query: '?raw', import: 'default', eager: true },
 ) as Record<string, string>;
 
@@ -62,5 +62,21 @@ export function Logo({ name, fallbackColor = '#8e8e98', className, title }: { na
       className={clsx('inline-block size-3.5 shrink-0 text-ink-50 [&>svg]:size-full [&>svg]:block', className)}
       dangerouslySetInnerHTML={{ __html: svg }}
     />
+  );
+}
+
+/**
+ * An MCP server's logo: the image the user added, else the preset's bundled icon, else the first letter of its
+ * name in the preset's color.
+ */
+export function McpLogo({ logo, icon, name, color = '#b79cff', size = 28 }: { logo?: string | null; icon?: string; name: string; color?: string; size?: number }) {
+  const box = { width: size, height: size, background: color + '1f' };
+  const cls = 'rounded-lg grid place-items-center border border-white/[0.06] shrink-0 overflow-hidden';
+  if (logo) return <span className={cls} style={{ width: size, height: size, background: '#ffffff0d' }}><img src={logo} alt="" className="size-full object-contain" /></span>;
+  if (icon && LOGOS[icon]) return <span className={clsx(cls, 'text-ink-50')} style={box}><Logo name={icon} className="!size-[55%]" /></span>;
+  return (
+    <span className={cls} style={{ ...box, color }}>
+      <span className="font-semibold" style={{ fontSize: size * 0.45 }}>{(name.trim()[0] || '?').toUpperCase()}</span>
+    </span>
   );
 }

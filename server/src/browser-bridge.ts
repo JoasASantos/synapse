@@ -4,6 +4,7 @@
  * The extension connects here and receives commands from running workflow
  * agents. Each command gets an id; the extension replies with { type:'result', id, result|error }.
  */
+import { bundledExtensionVersion, runExtensionTask } from './extension-tasks.ts';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { Server } from 'node:http';
 import { randomBytes } from 'node:crypto';
@@ -42,6 +43,14 @@ export function attachBrowserBridge(server: Server) {
     wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req, uid));
   });
 
+  // When Synapse updates its extension folder, tell the connected extension right away.
+  let shipped = bundledExtensionVersion();
+  setInterval(() => {
+    const v = bundledExtensionVersion();
+    if (v && v !== shipped && activeSocket?.readyState === WebSocket.OPEN) activeSocket.send(JSON.stringify({ type: 'version', latest: v }));
+    shipped = v;
+  }, 15_000).unref();
+
   wss.on('connection', (ws: WebSocket, _req: unknown, uid: string) => {
     if (activeSocket && activeSocket.readyState <= WebSocket.OPEN) {
       activeSocket.close(1000, 'replaced');
@@ -49,6 +58,9 @@ export function attachBrowserBridge(server: Server) {
     activeSocket = ws;
     activeUserId = uid;
     console.log('[browser-bridge] extension connected');
+    // Tell it which version ships with this server: an extension loaded from Synapse's own folder reloads
+    // itself to pick up the new files (no reinstall).
+    ws.send(JSON.stringify({ type: 'version', latest: bundledExtensionVersion() }));
 
     ws.on('message', (raw) => {
       let msg: any;
@@ -63,6 +75,10 @@ export function attachBrowserBridge(server: Server) {
       }
       if (msg.type === 'ping') {
         ws.send(JSON.stringify({ type: 'pong' }));
+      }
+      // A task typed in the extension's task bar: plan and run it as a chat of this account.
+      if (msg.type === 'task') {
+        void runExtensionTask(uid, msg, (o) => ws.readyState === WebSocket.OPEN && ws.send(JSON.stringify(o)), () => ws.readyState === WebSocket.OPEN);
       }
     });
 

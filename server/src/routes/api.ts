@@ -4,7 +4,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { z } from 'zod';
 import { all, get, id as newId, now, parse, run as sqlRun } from '../db.ts';
-import { cancelRun, decideApproval, getLiveRun, resumeRunById, rerunSteps, setRunNodeModel, startRun, subscribe } from '../engine/executor.ts';
+import { approvePendingInSession, cancelRun, decideApproval, getLiveRun, resumeRunById, rerunSteps, setRunNodeModel, startRun, subscribe } from '../engine/executor.ts';
 import { layoutGraph, planWorkflow } from '../engine/planner.ts';
 import { applyWorkspaceChange, restorePreview, fileReferences, baseFilesOf, commitEdit, commitRun, consolidateMemory, rememberRun, ensureWorkspace, latestProject, memoryBlock, projectFiles, projectNotes, projectTree, sessionDigest, workspaceFiles, type FileChange } from '../engine/project.ts';
 import type { RunEvent } from '../engine/reducer.ts';
@@ -808,6 +808,7 @@ const sessionOut = (s: Record<string, any>) => ({
   updatedAt: s.updated_at,
   projectId: s.project_id || null,
   access: s.access === 'full' ? 'full' : 'project',
+  mode: s.mode === 'auto' ? 'auto' : 'manual',
   runs: get('SELECT COUNT(*) AS c FROM runs WHERE session_id=?', s.id)!.c,
 });
 
@@ -1001,7 +1002,8 @@ api.post('/sessions', wrap((req, res) => {
   const uid = userIdOf(req);
   const sid = newId('ses_');
   const access = req.body?.access === 'full' && hostExecAllowed(uid) ? 'full' : 'project';
-  sqlRun('INSERT INTO sessions (id,user_id,title,project_id,access,created_at,updated_at) VALUES (?,?,?,?,?,?,?)', sid, uid, String(req.body?.title || 'New session').slice(0, 120), ownProject(uid, req.body?.projectId), access, now(), now());
+  const mode = req.body?.mode === 'auto' ? 'auto' : 'manual';
+  sqlRun('INSERT INTO sessions (id,user_id,title,project_id,access,mode,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)', sid, uid, String(req.body?.title || 'New session').slice(0, 120), ownProject(uid, req.body?.projectId), access, mode, now(), now());
   res.json(sessionOut(get('SELECT * FROM sessions WHERE id=?', sid)!));
 }));
 
@@ -1022,6 +1024,18 @@ const setAccess = (table: 'sessions' | 'workflows') => wrap((req, res) => {
   res.json({ access });
 });
 api.put('/sessions/:id/access', setAccess('sessions'));
+
+// ---- /mode auto: approval steps of this chat (and its workflow's schedule) approve themselves
+api.put('/sessions/:id/mode', wrap((req, res) => {
+  const uid = userIdOf(req);
+  const mode = z.object({ mode: z.enum(['auto', 'manual']) }).parse(req.body).mode;
+  const s = get('SELECT id, workflow_id FROM sessions WHERE id=? AND user_id=?', req.params.id, uid);
+  if (!s) return res.status(404).json({ error: 'Not found' });
+  sqlRun('UPDATE sessions SET mode=? WHERE id=?', mode, s.id);
+  if (s.workflow_id) sqlRun('UPDATE workflows SET mode=? WHERE id=? AND user_id=?', mode, s.workflow_id, uid);
+  const approved = mode === 'auto' ? approvePendingInSession(s.id, uid) : 0;
+  res.json({ mode, approved });
+}));
 api.put('/workflows/:id/access', setAccess('workflows'));
 
 api.get('/sessions/:id', (req, res) => {
@@ -1342,6 +1356,8 @@ api.post('/update/apply', wrap(async (_req, res) => {
 // ---------------------------------------------------------------- browser extension status
 import { browserConnected, disconnectBrowser } from '../browser-bridge.ts';
 import { extensionKey, rotateExtensionKey } from '../extension-key.ts';
+import { fileURLToPath } from 'node:url';
+import { bundledExtensionVersion } from '../extension-tasks.ts';
 api.get('/browser/status', (req, res) => {
   res.json({ connected: browserConnected(userIdOf(req)) });
 });
@@ -1365,7 +1381,7 @@ api.get('/browser/extension.zip', wrap(async (req, res) => {
 }));
 
 // The extension's pairing key (shown so a folder-loaded extension can be paired by pasting it).
-api.get('/browser/extension-key', (req, res) => res.json({ key: extensionKey(userIdOf(req)), connected: browserConnected(userIdOf(req)) }));
+api.get('/browser/extension-key', (req, res) => res.json({ key: extensionKey(userIdOf(req)), connected: browserConnected(userIdOf(req)), folder: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../extension'), version: bundledExtensionVersion() }));
 api.post('/browser/extension-key/rotate', (req, res) => {
   const key = rotateExtensionKey(userIdOf(req));
   disconnectBrowser(userIdOf(req));

@@ -1,7 +1,8 @@
-const dot = document.getElementById('dot');
-const statusText = document.getElementById('statusText');
-const serverUrlInput = document.getElementById('serverUrl');
-const tokenInput = document.getElementById('token');
+const $ = (id) => document.getElementById(id);
+const dot = $('dot');
+const statusText = $('statusText');
+const serverUrlInput = $('serverUrl');
+const tokenInput = $('token');
 
 function refresh() {
   chrome.runtime.sendMessage({ type: 'getStatus' }, (res) => {
@@ -12,6 +13,21 @@ function refresh() {
     dot.classList.toggle('on', res.connected);
     statusText.textContent = res.connected ? 'Connected' : res.needsKey ? 'Paste your pairing key (Synapse → Settings → Browser Extension)' : 'Disconnected';
     if (!serverUrlInput.value) serverUrlInput.value = res.serverUrl || '';
+    $('taskArea').classList.toggle('hidden', !res.connected);
+    // Not connected: show the connection settings right away.
+    if (!res.connected) $('conn').open = true;
+    $('version').textContent = `v${res.version}`;
+    const up = $('update');
+    up.classList.toggle('hidden', !res.updateAvailable);
+    if (res.updateAvailable) {
+      up.innerHTML = `Version ${res.updateAvailable} is available. Load the extension from Synapse's <b>extension</b> folder (chrome://extensions → Load unpacked) once, and it updates itself from then on.`;
+    }
+  });
+  chrome.runtime.sendMessage({ type: 'task:get' }, (r) => {
+    const t = r?.task;
+    const link = $('lastTask');
+    link.classList.toggle('hidden', !t?.sessionId);
+    if (t?.sessionId) link.onclick = () => chrome.runtime.sendMessage({ type: 'open:synapse', path: `/chat/${t.sessionId}` });
   });
 }
 
@@ -21,16 +37,9 @@ chrome.storage.local.get(['serverUrl', 'token'], (cfg) => {
   refresh();
 });
 
-document.getElementById('connectBtn').addEventListener('click', () => {
-  chrome.runtime.sendMessage({
-    type: 'configure',
-    serverUrl: serverUrlInput.value.trim(),
-    token: tokenInput.value.trim(),
-  }, () => {
-    setTimeout(refresh, 1000);
-  });
+$('connectBtn').addEventListener('click', () => {
+  chrome.runtime.sendMessage({ type: 'configure', serverUrl: serverUrlInput.value.trim(), token: tokenInput.value.trim() }, () => setTimeout(refresh, 1000));
 });
-
-document.getElementById('disconnectBtn').addEventListener('click', () => {
-  chrome.runtime.sendMessage({ type: 'disconnect' }, refresh);
-});
+$('disconnectBtn').addEventListener('click', () => chrome.runtime.sendMessage({ type: 'disconnect' }, refresh));
+$('taskBtn').addEventListener('click', () => chrome.runtime.sendMessage({ type: 'task:open' }, () => window.close()));
+$('openSynapse').addEventListener('click', () => chrome.runtime.sendMessage({ type: 'open:synapse', path: '/chat' }));

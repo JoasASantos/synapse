@@ -10,6 +10,7 @@ export interface ChatCommand {
 export const CHAT_COMMANDS: ChatCommand[] = [
   { name: 'help', title: 'Commands', description: 'List the chat commands', color: '#a3a3a3' },
   { name: 'permissions', title: 'Permissions', description: 'Keep agents in the project, or give them the whole machine', usage: '/permissions [project|full]', color: '#f87171' },
+  { name: 'mode', title: 'Mode', description: 'auto: approval steps approve themselves, no need to be at the screen · manual: ask me', usage: '/mode [auto|manual]', color: '#fbbf24' },
   { name: 'stop', title: 'Stop run', description: 'Stop the run in this chat (finished steps are kept)', color: '#fbbf24' },
   { name: 'resume', title: 'Resume run', description: 'Continue the last stopped or failed run from where it was', color: '#34d399' },
   { name: 'new', title: 'New chat', description: 'Start a fresh chat and workflow', color: '#7c8cff' },

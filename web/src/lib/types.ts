@@ -122,6 +122,8 @@ export interface McpServer {
   error: string | null;
   checkedAt: number | null;
   connectedWithOAuth: boolean;
+  /** Uploaded image (data: URL) or https image URL. */
+  logo?: string | null;
 }
 export interface McpPreset {
   key: string;
@@ -133,6 +135,9 @@ export interface McpPreset {
   config: McpConfig;
   needs?: { key: string; label: string; secret?: boolean; target: 'env' | 'token' | 'arg' }[];
   color: string;
+  /** Bundled icon name. */
+  logo?: string;
+  custom?: boolean;
 }
 
 export interface Artifact {
@@ -191,6 +196,8 @@ export interface SessionSummary {
   projectId?: string | null;
   /** How far this chat's agents may reach: confined to the project, or the whole machine (/permissions). */
   access?: 'project' | 'full';
+  /** /mode auto: approval steps approve themselves. */
+  mode?: 'auto' | 'manual';
 }
 
 export interface Project {

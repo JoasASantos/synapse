@@ -9,7 +9,7 @@ import { hostExecAllowed, isOwner, userIdOf, verifyUrl } from '../security.ts';
 import { artifactRow, artifactsOfProject, artifactsOfRun, artifactsOfSession, removeArtifact } from '../engine/artifacts.ts';
 import { createServer, deleteServer, disconnectOAuth, finishOAuth, getServer, listServers, MCP_PRESETS, publicServer, refreshTools, startOAuth, updateServer } from '../tools/mcp.ts';
 import { mediaStatus } from '../tools/media.ts';
-import { canMakeImages, IMAGE_MODELS, imageConfig, makeImages } from '../tools/image.ts';
+import { canMakeImages, IMAGE_MODELS, imageModelLabel, imageConfig, makeImages } from '../tools/image.ts';
 import { listProviders } from '../providers/registry.ts';
 import { saveInlineMedia } from '../engine/artifacts.ts';
 
@@ -76,6 +76,8 @@ const ServerBody = z.object({
   config: ConfigBody,
   enabled: z.boolean().optional(),
   disabledTools: z.array(z.string().max(200)).max(5000).optional(),
+  // Shown in the UI only (an <img>): a small uploaded raster image, or an https image URL. No SVG data: URLs.
+  logo: z.string().max(300_000).regex(/^(data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+|https:\/\/\S+)$/, 'The logo must be an image upload or an https:// image URL').nullish(),
 });
 
 mcpRoutes.get('/mcp/presets', (req, res) => res.json({ presets: MCP_PRESETS, hostExec: hostExecAllowed(userIdOf(req)) }));
@@ -160,15 +162,15 @@ mcpRoutes.get('/image/options', (req, res) => {
   const cfg = imageConfig(uid);
   res.json({
     providers: listProviders(uid).filter(canMakeImages).map((p) => ({ id: p.id, name: p.name, kind: p.kind, suggested: IMAGE_MODELS[p.kind] || [] })),
-    current: cfg ? { providerId: cfg.provider.id, model: cfg.model, size: cfg.size } : null,
+    current: cfg ? { providerId: cfg.provider.id, model: cfg.model, size: cfg.size, auto: !!cfg.auto, label: imageModelLabel(cfg.provider, cfg.model), subscription: cfg.provider.kind === 'cli-codex' } : null,
   });
 });
 /** Try the configured image model with a prompt; the image becomes an artifact with no run. */
 mcpRoutes.post('/image/test', wrap(async (req, res) => {
   const uid = userIdOf(req);
   const cfg = imageConfig(uid);
-  if (!cfg) return res.status(400).json({ error: 'Choose an image provider and model first' });
-  const imgs = await makeImages(cfg.provider, cfg.model, 'A small lighthouse on a cliff at dusk, cinematic, minimal', '1024x1024', 1, AbortSignal.timeout(180_000));
+  if (!cfg) return res.status(400).json({ error: 'No image provider: connect Codex CLI or an API provider with image models' });
+  const imgs = await makeImages(cfg.provider, cfg.model, 'A small lighthouse on a cliff at dusk, cinematic, minimal', '1024x1024', 1, AbortSignal.timeout(cfg.provider.kind === 'cli-codex' ? 600_000 : 180_000));
   saveInlineMedia({ userId: uid, base64: imgs[0].b64, mime: imgs[0].mime, hint: 'image-test', source: 'image' });
   res.json({ ok: true, preview: `data:${imgs[0].mime};base64,${imgs[0].b64}` });
 }));

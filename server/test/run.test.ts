@@ -50,10 +50,19 @@ test('a circular graph fails without starting agents', async () => {
   assert.equal(state.nodes.a.startedAt, undefined);
 });
 
-test('explicit checks fail closed when a project has no checks', async () => {
+test('checks are skipped, not failed, when a project has nothing to check', async () => {
   const graph: any = { nodes: [{ id: 't', type: 'trigger', position: { x: 0, y: 0 }, data: {} }], edges: [] };
   const state = await waitDone(startRun({ userId: 'u_test', graph, workflowName: 'verify', input: '', trigger: 'manual', verify: true,
     base: { runId: 'workspace', files: [{ path: 'notes.txt', content: 'Hello' }] } }));
+  assert.equal(state.status, 'completed');
+  assert.match(Object.values(state.nodes).at(-1)?.output || '', /^Skipped/);
+  assert.ok(state.logs.some((l) => /Project checks skipped/.test(l.message)));
+});
+
+test('a check asked for on its own still fails closed when there is nothing to check', async () => {
+  const graph: any = { nodes: [{ id: 't', type: 'trigger', position: { x: 0, y: 0 }, data: {} }], edges: [] };
+  const state = await waitDone(startRun({ userId: 'u_test', graph, workflowName: 'verify', input: '', trigger: 'manual', verify: true, manualCheck: { repair: false },
+    base: { runId: 'workspace', files: [{ path: 'notes.txt', content: 'Hello' }] } }));
   assert.equal(state.status, 'failed');
-  assert.match(Object.values(state.nodes).at(-1)?.error || '', /No supported checks/);
+  assert.match(Object.values(state.nodes).at(-1)?.error || '', /no tests, build or lint/);
 });

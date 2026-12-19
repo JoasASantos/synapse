@@ -53,6 +53,8 @@ function connect() {
   ws.onmessage = async (evt) => {
     let msg;
     try { msg = JSON.parse(evt.data); } catch { return; }
+    if (msg.type === 'version') return maybeUpdate(msg.latest);
+    if (msg.type === 'task:update') return taskUpdate(msg);
     if (msg.type === 'command') {
       try {
         const result = await executeCommand(msg.command, msg.args || {}, msg.session || null);
@@ -95,12 +97,104 @@ function setBadge(text, color) {
   chrome.action.setBadgeBackgroundColor({ color }).catch(() => {});
 }
 
+// ---------------------------------------------------------------- self-update
+// Synapse tells the extension which version ships in its folder. Loaded unpacked from that folder (the
+// recommended install), the extension reloads itself to pick up new files: no reinstall.
+
+const newer = (a, b) => {
+  const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number);
+  for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0);
+  return false;
+};
+
+async function maybeUpdate(latest) {
+  const mine = chrome.runtime.getManifest().version;
+  if (!latest || !newer(latest, mine)) return chrome.storage.local.remove('updateAvailable');
+  let self = null;
+  try { self = await chrome.management.getSelf(); } catch {}
+  if (self?.installType === 'development') {
+    console.log(`[synapse] updating ${mine} → ${latest}`);
+    chrome.runtime.reload();
+    return;
+  }
+  // Installed some other way (e.g. from a .zip folder elsewhere): say so in the popup.
+  await chrome.storage.local.set({ updateAvailable: latest });
+}
+
+// ---------------------------------------------------------------- tasks from the task bar
+// The task bar (task.html) sends a prompt; Synapse plans and runs it as a chat and streams progress back.
+
+const TASK_KEY = 'synapseTask';
+
+async function startTask({ prompt, tabId, followUp }) {
+  if (ws?.readyState !== WebSocket.OPEN) throw new Error('Not connected to Synapse');
+  let tab = null;
+  if (tabId) {
+    try {
+      const t = await chrome.tabs.get(tabId);
+      if (/^https?:/.test(t.url || '')) tab = { id: t.id, url: t.url, title: t.title };
+    } catch {}
+  }
+  const prev = (await chrome.storage.session.get(TASK_KEY))[TASK_KEY];
+  const id = 't' + Date.now().toString(36);
+  const task = { id, prompt, tab, sessionId: followUp ? prev?.sessionId : undefined, updates: [], stage: 'sent' };
+  await chrome.storage.session.set({ [TASK_KEY]: task });
+  send({ type: 'task', id, prompt, tab, sessionId: task.sessionId });
+  return task;
+}
+
+async function taskUpdate(msg) {
+  const task = (await chrome.storage.session.get(TASK_KEY))[TASK_KEY];
+  if (!task || task.id !== msg.id) return;
+  if (msg.sessionId) task.sessionId = msg.sessionId;
+  if (msg.runId) task.runId = msg.runId;
+  task.stage = msg.stage;
+  task.updates = [...task.updates, { stage: msg.stage, text: msg.text, step: msg.step, at: Date.now() }].slice(-40);
+  await chrome.storage.session.set({ [TASK_KEY]: task });
+  chrome.runtime.sendMessage({ type: 'task:changed', task }).catch(() => {});
+  if (['done', 'error'].includes(msg.stage)) setBadge(msg.stage === 'done' ? '✓' : '!', msg.stage === 'done' ? '#22c55e' : '#ef4444');
+}
+
+/** Synapse's web address, from the extension's server address. */
+function webUrl(p = '') {
+  try {
+    const u = new URL(serverUrl);
+    return `${u.protocol === 'wss:' ? 'https:' : 'http:'}//${u.host}${p}`;
+  } catch { return 'http://127.0.0.1:8787' + p; }
+}
+
+let taskWindowId = null;
+/** The compact task bar, in its own small window, about the tab the person is on. */
+async function openTaskBar() {
+  let tab = null;
+  try { [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true }); } catch {}
+  if (taskWindowId != null) {
+    try { await chrome.windows.update(taskWindowId, { focused: true }); return; } catch { taskWindowId = null; }
+  }
+  let left, top;
+  try {
+    const w = await chrome.windows.getLastFocused({ windowTypes: ['normal'] });
+    left = Math.round(w.left + (w.width - 640) / 2);
+    top = w.top + 90;
+  } catch {}
+  const win = await chrome.windows.create({ url: `task.html${tab?.id ? `?tab=${tab.id}` : ''}`, type: 'popup', width: 640, height: 200, ...(left != null ? { left, top } : {}) });
+  taskWindowId = win.id;
+}
+chrome.windows.onRemoved.addListener((id) => { if (id === taskWindowId) taskWindowId = null; });
+chrome.commands?.onCommand.addListener((c) => { if (c === 'open-task-bar') openTaskBar(); });
+
 // ---------------------------------------------------------------- command dispatcher
 
 async function executeCommand(cmd, args, session) {
   // Every command except listing and opening runs in a tab: the one asked for, else the run's own tab.
-  if (!['tabs_list', 'tabs_create', 'tabs_close'].includes(cmd)) args = { ...args, tabId: await resolveTab(args, session, cmd === 'navigate') };
+  if (!['tabs_list', 'tabs_create', 'tabs_close', 'tabs_find'].includes(cmd)) args = { ...args, tabId: await resolveTab(args, session, cmd === 'navigate') };
   switch (cmd) {
+    case 'tabs_find':
+      return findTabs(args, session);
+    case 'use_tab': {
+      const t = await chrome.tabs.get(args.tabId);
+      return { id: t.id, url: t.url, title: t.title, note: 'This run now works on this tab; it stays where it is.' };
+    }
     case 'tabs_list':
       return listTabs(args, session);
     case 'tabs_create':
@@ -159,10 +253,11 @@ async function tabExists(id) {
 async function sessionOf(session) {
   if (!session?.id) return null;
   const all = await loadSessions();
-  const s = all[session.id] || { title: session.title, tabs: [], current: null, groupId: null };
+  const s = all[session.id] || { title: session.title, tabs: [], current: null, groupId: null, adopted: [] };
   const alive = [];
   for (const id of s.tabs) if (await tabExists(id)) alive.push(id);
   s.tabs = alive;
+  s.adopted = (s.adopted || []).filter((id) => alive.includes(id));
   if (!alive.includes(s.current)) s.current = alive[alive.length - 1] ?? null;
   s.title = session.title || s.title;
   return s;
@@ -215,17 +310,51 @@ async function openRunTab(session, s, url, active = false) {
 async function resolveTab(args, session, forNavigate) {
   if (args.tabId) {
     if (!(await tabExists(args.tabId))) throw new Error(`Tab ${args.tabId} is not open`);
-    if (session) {
-      const s = await sessionOf(session);
-      if (s.tabs.includes(args.tabId)) { s.current = args.tabId; await storeSession(session, s); }
-    }
+    if (session) await adoptTab(session, args.tabId);
     return args.tabId;
   }
   if (!session) return activeTabId(); // a caller outside any run (older servers)
   const s = await sessionOf(session);
   if (s.current) return s.current;
-  if (!forNavigate) throw new Error('This run has no open tab yet: use navigate with a url (it opens one in the background).');
+  if (!forNavigate) throw new Error('This run has no open tab yet: use navigate with a url (it opens one in the background), or use_tab with a tabId from tabs_find.');
+  // A tab of the person's that already shows this exact page is used where it is, instead of opening another.
+  if (args.url) {
+    const same = (await chrome.tabs.query({})).find((t) => t.url && sameUrl(t.url, args.url));
+    if (same) return adoptTab(session, same.id);
+  }
   return (await openRunTab(session, s, 'about:blank')).id;
+}
+
+const sameUrl = (a, b) => {
+  try {
+    const x = new URL(a), y = new URL(b);
+    return x.origin === y.origin && x.pathname.replace(/\/$/, '') === y.pathname.replace(/\/$/, '') && x.search === y.search;
+  } catch { return false; }
+};
+
+/**
+ * Work on a tab of the person's (named by the run, or the tab a task was typed on): it becomes the run's current
+ * tab but stays where it is — not moved into the run's group — and the run may not close it.
+ */
+async function adoptTab(session, tabId) {
+  const s = await sessionOf(session);
+  if (!s.tabs.includes(tabId)) {
+    s.tabs.push(tabId);
+    s.adopted = [...new Set([...(s.adopted || []), tabId])];
+  }
+  s.current = tabId;
+  await storeSession(session, s);
+  return tabId;
+}
+
+/** Open tabs whose title or address contains the text (all of them without text). */
+async function findTabs({ text = '' }, session) {
+  const s = session ? await sessionOf(session) : null;
+  const q = String(text).toLowerCase();
+  return (await chrome.tabs.query({}))
+    .filter((t) => !q || `${t.title} ${t.url}`.toLowerCase().includes(q))
+    .slice(0, 30)
+    .map((t) => ({ id: t.id, url: t.url, title: t.title, active: t.active, thisRun: !!s?.tabs.includes(t.id) }));
 }
 
 async function listTabs({ all = false } = {}, session) {
@@ -250,7 +379,8 @@ async function closeTab({ tabId }, session) {
   const s = session ? await sessionOf(session) : null;
   const id = tabId || s?.current;
   if (!id) throw new Error('No tab to close');
-  // A run may close its own tabs; other tabs only when named explicitly.
+  // A run closes the tabs it opened, never the person's own tabs it was working on.
+  if (s?.adopted?.includes(id)) throw new Error("That is the person's own tab: leave it open.");
   await chrome.tabs.remove(id);
   if (s) {
     s.tabs = s.tabs.filter((t) => t !== id);
@@ -265,6 +395,9 @@ async function closeTab({ tabId }, session) {
 async function navigate({ tabId, url }) {
   if (!url) throw new Error('navigate needs a url');
   const tid = tabId;
+  // Already there (an adopted tab on this page): no reload, so nothing the person typed is lost.
+  const cur = await chrome.tabs.get(tid);
+  if (cur.url && sameUrl(cur.url, url) && cur.status === 'complete') return { id: tid, url: cur.url, title: cur.title };
   // Listen before navigating, so a fast page load is not missed.
   const loaded = waitForLoad(tid, 15000);
   await chrome.tabs.update(tid, { url });
@@ -485,7 +618,25 @@ setInterval(() => {
 // Messages from popup.
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === 'getStatus') {
-    sendResponse({ connected: ws?.readyState === WebSocket.OPEN, serverUrl, needsKey: !token || authFailed });
+    chrome.storage.local.get('updateAvailable').then(({ updateAvailable }) =>
+      sendResponse({ connected: ws?.readyState === WebSocket.OPEN, serverUrl, needsKey: !token || authFailed, version: chrome.runtime.getManifest().version, updateAvailable: updateAvailable || null, webUrl: webUrl() }));
+    return true;
+  }
+  if (msg.type === 'task:open') {
+    openTaskBar().then(() => sendResponse({ ok: true }), (e) => sendResponse({ error: e.message }));
+    return true;
+  }
+  if (msg.type === 'task:start') {
+    startTask(msg).then((task) => sendResponse({ task }), (e) => sendResponse({ error: e.message }));
+    return true;
+  }
+  if (msg.type === 'task:get') {
+    chrome.storage.session.get(TASK_KEY).then((r) => sendResponse({ task: r[TASK_KEY] || null, webUrl: webUrl() }));
+    return true;
+  }
+  if (msg.type === 'open:synapse') {
+    chrome.tabs.create({ url: webUrl(msg.path || '') });
+    sendResponse({ ok: true });
     return true;
   }
   if (msg.type === 'configure') {

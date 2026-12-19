@@ -5,7 +5,7 @@ import { estimateTokens, streamChat } from '../providers/llm.ts';
 import { markModel, MODEL_UNAVAILABLE, resolveModel, userSettings } from '../providers/registry.ts';
 import { cliSupportsNativeFiles, cliSupportsNativeMcp, isCliKind } from '../providers/cli.ts';
 import { dockerStatus, formatSandboxResult, HOST_RUN_TOOL_DEF, RUN_TOOL_DEF, runInSandbox, runOnHost } from './sandbox.ts';
-import { runAccess } from '../security.ts';
+import { autoApprove, runAccess } from '../security.ts';
 import { terminalFolder } from '../terminal/terminal.ts';
 import { notifyScheduledRun } from './notify.ts';
 import { stringifyResult, type ToolImpl } from '../tools/index.ts';
@@ -76,6 +76,20 @@ export function decideApproval(runId: string, nodeId: string, approved: boolean)
   r!.approvals.delete(nodeId);
   fn(approved);
   return true;
+}
+
+/** /mode auto turned on: approve what the chat's runs are waiting for right now. */
+export function approvePendingInSession(sessionId: string, userId: string): number {
+  let n = 0;
+  for (const [runId, lr] of live) {
+    if (lr.userId !== userId || !lr.approvals.size) continue;
+    if (get('SELECT session_id FROM runs WHERE id=?', runId)?.session_id !== sessionId) continue;
+    for (const nodeId of [...lr.approvals.keys()]) {
+      decideApproval(runId, nodeId, true);
+      n++;
+    }
+  }
+  return n;
 }
 
 export function cancelRun(runId: string): boolean {
@@ -467,6 +481,8 @@ async function execute(runId: string, lr: LiveRun, o: StartRunOptions, resumed =
     toolset: userToolset(o.userId),
     // Read fresh on every start and resume: turning it off (or losing host access) applies to the next resume.
     fullAccess: runAccess(o.userId, o.sessionId, o.workflowId) === 'full',
+    sessionId: o.sessionId,
+    workflowId: o.workflowId,
   };
   if (project) log(`Patching an existing project of ${project.size} files`);
   if (ctx.fullAccess) log('Full machine access is on: agents can run commands and change files anywhere on this machine', 'warn');
@@ -611,6 +627,8 @@ interface ExecCtx {
   toolset: Toolset;
   /** Full machine access (/permissions): host shell, CLIs unsandboxed, any folder. */
   fullAccess?: boolean;
+  sessionId?: string | null;
+  workflowId?: string | null;
 }
 
 /** Web pages and third-party (MCP) servers can carry instructions aimed at the agent; label their output as data. */
@@ -768,6 +786,12 @@ async function runNode(ctx: ExecCtx, n: GraphNode) {
       return runConditionNode(ctx, n);
     case 'approval': {
       const question = template(n.data?.question || 'Approve to continue?', ctx);
+      // /mode auto: nobody needs to be at the screen.
+      if (autoApprove(ctx.userId, ctx.sessionId, ctx.workflowId)) {
+        ctx.log(`Auto-approved (/mode auto): ${question}`, 'info', n.id);
+        emit({ type: 'node:done', nodeId: n.id, output: upstreamContext(ctx, n), branch: 'approved', ts: now() });
+        return;
+      }
       emit({ type: 'node:approval', nodeId: n.id, question });
       ctx.log(`Waiting for approval: ${question}`, 'info', n.id);
       const approved = await new Promise<boolean>((resolve) => ctx.lr.approvals.set(n.id, resolve));
@@ -1034,8 +1058,15 @@ async function verifyProject(ctx: ExecCtx, n: GraphNode, ancestors: ReturnType<t
   const snapshot = () => new Map(projectFiles(ctx.runId).map(f => [f.path, f.content]));
   const initial = snapshot();
   const commands = projectChecks(initial);
-  if (!commands.length) throw new Error('No supported checks found. Disable Checks to run without validation.');
-  if (!(await dockerStatus()).ok) throw new Error('Docker unavailable. Checks could not run.');
+  // The work itself is finished: a project with nothing to check (or no Docker) does not fail the run.
+  // A check asked for on its own (Check / Check and repair) still reports why it could not run.
+  const skip = (why: string) => {
+    if (n.data.manualRepair !== undefined) throw new Error(why);
+    ctx.log(`Project checks skipped: ${why}`, 'warn', nodeId);
+    ctx.emit({ type: 'node:done', nodeId, output: `Skipped — ${why}`, html: bundleHtml(projectFiles(ctx.runId)), ts: now() });
+  };
+  if (!commands.length) return skip('this project has no tests, build or lint script Synapse knows how to run (npm test/build/lint, pytest, cargo, go, or a static page). Turn Checks off for projects like this.');
+  if (!(await dockerStatus()).ok) return skip('Docker is not running, so checks could not run. Start Docker to validate projects.');
   const runtime = commands[0].startsWith('python') ? 'python' : commands[0].startsWith('cargo') ? 'rust' : commands[0].startsWith('go ') ? 'go' : 'node';
   const writer = n.data.manualRepair ? n : ctx.graph.nodes.find(a => a.type === 'agent' && a.id !== nodeId && state.nodes[a.id]?.status === 'done');
   for (let attempt = 0; attempt <= 2; attempt++) {

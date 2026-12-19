@@ -10,6 +10,7 @@ import type { ChatMessage, Graph, ModelRef, Project, RunState, RunSummary, Sessi
 import { SessionSidebar } from '@/components/SessionSidebar';
 import { PermissionsDialog, type Access } from '@/components/PermissionsDialog';
 import { accessArg, CHAT_COMMANDS, parseCommand } from '@/lib/commands';
+import { alertUser } from '@/lib/alerts';
 import { Composer, KIND_ICON, fmtSize } from '@/components/Composer';
 import { fmtIn, fmtWhen } from '@/components/ScheduleEditor';
 import { auth } from '@/lib/api';
@@ -151,6 +152,23 @@ export function ChatPage() {
   }, [messages.length, planning?.text.length]);
 
   const live = useRunStream(activeRunId);
+  // Sound + notification when the run in view asks for an approval or ends (not for what was already so).
+  const seen = useRef<{ id: string | null; status?: string }>({ id: null });
+  useEffect(() => {
+    const st = live.state?.status;
+    const prev = seen.current;
+    if (prev.id !== activeRunId) {
+      seen.current = { id: activeRunId, status: st };
+      return;
+    }
+    if (st && st !== prev.status && prev.status) {
+      const name = live.graph ? (session?.title || 'Workflow') : 'Workflow';
+      if (st === 'waiting') alertUser('approval', 'Synapse needs your approval', name);
+      else if (st === 'completed') alertUser('done', 'Run finished', name);
+      else if (st === 'failed') alertUser('failed', 'Run failed', live.state?.error || name);
+    }
+    seen.current = { id: activeRunId, status: st };
+  }, [live.state?.status, activeRunId]);
   const latestWorkflow = useMemo(() => [...messages].reverse().find((m) => m.meta.workflow)?.meta.workflow || null, [messages]);
   const [editedGraph, setEditedGraph] = useState<Graph | null>(null);
   // Keep the pending plan editable until it starts.
@@ -268,6 +286,19 @@ export function ChatPage() {
   const [pendingAccess, setPendingAccess] = useState<Access>('project');
   const access: Access = session ? session.access || 'project' : pendingAccess;
   const [permOpen, setPermOpen] = useState<{ initial?: Access } | null>(null);
+  const [pendingMode, setPendingMode] = useState<'auto' | 'manual'>('manual');
+  const chatMode: 'auto' | 'manual' = session ? session.mode || 'manual' : pendingMode;
+  const applyMode = async (next: 'auto' | 'manual') => {
+    let approved = 0;
+    if (session) {
+      const r = await api.put<{ mode: 'auto' | 'manual'; approved: number }>(`/sessions/${session.id}/mode`, { mode: next });
+      approved = r.approved;
+      setSession((s) => (s ? { ...s, mode: r.mode } : s));
+    } else setPendingMode(next);
+    say(next === 'auto'
+      ? `⚡ **Auto mode on**: approval steps in this chat approve themselves — runs keep going without you at the screen (schedules too).${approved ? ` Approved ${approved} step(s) that were waiting.` : ''} \`/mode manual\` asks you again.`
+      : '✋ **Manual mode**: approval steps wait for you again.');
+  };
   const say = (content: string, user?: string) => setMessages((m) => [
     ...m,
     ...(user ? [{ id: `cmd_q_${Date.now()}`, role: 'user' as const, content: user, meta: {}, createdAt: Date.now() }] : []),
@@ -312,6 +343,19 @@ export function ChatPage() {
           setPermOpen({ initial: want || undefined });
           return true;
         }
+        case 'mode': {
+          const a = cmd.arg.toLowerCase();
+          const want = /^(auto|autonomo|autônomo|on|yolo)$/.test(a) ? 'auto' : /^(manual|off|ask|normal)$/.test(a) ? 'manual' : null;
+          if (!want) {
+            setMessages((m) => [...m, { id: `cmd_q_${Date.now()}`, role: 'user', content, meta: {}, createdAt: Date.now() }]);
+            say(`Mode here: **${chatMode}**. Use \`/mode auto\` (approvals approve themselves) or \`/mode manual\`.`);
+            return true;
+          }
+          setMessages((m) => [...m, { id: `cmd_q_${Date.now()}`, role: 'user', content, meta: {}, createdAt: Date.now() }]);
+          if (want === chatMode) say(want === 'auto' ? 'Auto mode is already on.' : 'Already in manual mode.');
+          else await applyMode(want);
+          return true;
+        }
         case 'stop':
           if (!runId || !status || !['running', 'waiting'].includes(status)) say('No run is going in this chat.', content);
           else {
@@ -329,6 +373,7 @@ export function ChatPage() {
           return true;
         case 'new':
           setPendingAccess('project');
+          setPendingMode('manual');
           nav('/chat');
           return true;
         case 'btw': {
@@ -354,7 +399,7 @@ export function ChatPage() {
     let sid = session?.id;
     try {
       if (!sid) {
-        const s = await api.post<SessionSummary>('/sessions', { title: content.slice(0, 60), projectId: newProjectId, access: pendingAccess });
+        const s = await api.post<SessionSummary>('/sessions', { title: content.slice(0, 60), projectId: newProjectId, access: pendingAccess, mode: pendingMode });
         sid = s.id;
         skipLoad.current = s.id;
         setSession({ ...s, messages: [], runs: [] });
@@ -507,6 +552,15 @@ export function ChatPage() {
                 </div>
               ))}
             </div>
+          )}
+          {chatMode === 'auto' && (
+            <button
+              onClick={() => runCommand('/mode manual')}
+              title="Approval steps approve themselves (/mode auto). Click to go back to manual."
+              className="mb-2 mr-2 inline-flex items-center gap-1.5 rounded-full border border-amber-400/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-500/20"
+            >
+              ⚡ Auto mode
+            </button>
           )}
           {access === 'full' && (
             <button

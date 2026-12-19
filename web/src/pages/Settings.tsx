@@ -6,6 +6,7 @@ import { useApp } from '@/lib/store';
 import type { User } from '@/lib/types';
 import { Button, ModelPicker, Select, TeamPicker, Toggle, toast } from '@/components/ui';
 import { UpdateCheckButton } from '@/components/UpdateChecker';
+import { alertsOn, chime, setAlerts } from '@/lib/alerts';
 
 function Section({ title, sub, children }: { title: string; sub?: string; children: ReactNode }) {
   return (
@@ -245,6 +246,21 @@ const KINDS = [
   { value: 'webhook', label: 'Webhook (JSON POST)' },
 ];
 
+/** Sound + desktop notification in this browser when a run asks for approval or ends. */
+function BrowserAlerts() {
+  const [on, setOn] = useState(alertsOn());
+  return (
+    <label className="flex items-center gap-3 rounded-lg border border-white/[0.06] bg-ink-800/50 px-3 py-2.5 cursor-pointer">
+      <div className="min-w-0 flex-1">
+        <div className="text-[13px] text-ink-100">Sound and desktop alerts in this browser</div>
+        <div className="text-[11px] text-ink-400">A chime when the run you're viewing asks for approval or finishes; a desktop notification too when the tab is in the background.</div>
+      </div>
+      <Button size="sm" variant="ghost" onClick={(e) => { e.preventDefault(); chime('done'); }}>Test</Button>
+      <Toggle checked={on} onChange={async (v) => { await setAlerts(v); setOn(v); }} />
+    </label>
+  );
+}
+
 function Notifications({ appUrl, onAppUrl }: { appUrl?: string; onAppUrl: (v: string) => void }) {
   const [list, setList] = useState<ChannelOut[]>([]);
   const [form, setForm] = useState({ kind: 'slack', label: '', url: '', botToken: '', chatId: '' });
@@ -274,6 +290,7 @@ function Notifications({ appUrl, onAppUrl }: { appUrl?: string; onAppUrl: (v: st
   };
   return (
     <Section title="Notifications" sub="Where scheduled runs report. Each schedule chooses when: always, failures only, or when the result changes (default). URLs and tokens are stored encrypted.">
+      <BrowserAlerts />
       {list.map((c) => (
         <div key={c.id} className="flex items-center gap-3 rounded-lg border border-white/[0.06] bg-ink-800/50 px-3 py-2">
           <div className="min-w-0 flex-1">
@@ -449,25 +466,36 @@ function HostAccess() {
 
 // ---------------------------------------------------------------- image generation
 
-function ImageGeneration({ value, onSave }: { value: { providerId?: string; model?: string; size?: string }; onSave: (v: any, msg: string) => Promise<boolean> }) {
-  const [opts, setOpts] = useState<{ providers: { id: string; name: string; kind: string; suggested: string[] }[] } | null>(null);
-  const [providerId, setProviderId] = useState(value.providerId || '');
+function ImageGeneration({ value, onSave }: { value: { off?: boolean; providerId?: string; model?: string; size?: string }; onSave: (v: any, msg: string) => Promise<boolean> }) {
+  type Opts = {
+    providers: { id: string; name: string; kind: string; suggested: string[] }[];
+    current: { providerId: string; model: string; auto: boolean; label: string; subscription: boolean } | null;
+  };
+  const [opts, setOpts] = useState<Opts | null>(null);
+  // '' = automatic, 'off' = switched off, otherwise a provider id.
+  const [choice, setChoice] = useState(value.off ? 'off' : value.providerId || '');
   const [model, setModel] = useState(value.model || '');
   const [preview, setPreview] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
   const refreshTools = useApp((x) => x.refreshTools);
-  useEffect(() => {
-    api.get<any>('/image/options').then(setOpts).catch(() => {});
-  }, []);
-  const prov = opts?.providers.find((p) => p.id === providerId);
-  const store = async (pid: string, m: string) => {
-    if (await onSave(pid && m ? { providerId: pid, model: m } : {}, pid && m ? `Image model: ${m}` : 'Image generation off')) refreshTools();
+  const load = () => api.get<Opts>('/image/options').then(setOpts).catch(() => {});
+  useEffect(() => { load(); }, []);
+  const prov = opts?.providers.find((p) => p.id === choice);
+  const isCodex = prov?.kind === 'cli-codex';
+  const store = async (c: string, m: string) => {
+    const v = c === 'off' ? { off: true } : c && m ? { providerId: c, model: m } : {};
+    const msg = c === 'off' ? 'Image generation off' : c ? `Image model: ${opts?.providers.find((p) => p.id === c)?.name}` : 'Image generation: automatic';
+    if (await onSave(v, msg)) {
+      refreshTools();
+      load();
+    }
   };
+  const cur = opts?.current;
   return (
-    <Section title="Image generation" sub="The generate_image tool: any agent — Claude, Codex and the other CLI models included — creates images with an image model from one of your API providers. Images are saved with the run (Code tab → Media) and, with the media pipeline on, into its output folder.">
+    <Section title="Image generation" sub="The generate_image tool: any agent — Claude, Codex and the other CLI models included — creates images. Images are saved with the run (Code tab → Media) and, with the media pipeline on, into its output folder.">
       {opts && !opts.providers.length ? (
         <div className="text-[12px] text-ink-400">
-          Needs an API provider with image models: add an <b>OpenAI</b>, <b>Google Gemini</b>, <b>xAI</b>, <b>OpenRouter</b> or <b>Together</b> key under Providers. Subscriptions (CLIs) can't make images for Synapse.
+          Connect <b>Codex CLI</b> (uses your ChatGPT plan, no key needed) or add an <b>OpenAI</b>, <b>Google Gemini</b>, <b>xAI</b>, <b>OpenRouter</b> or <b>Together</b> key under Providers.
         </div>
       ) : (
         <>
@@ -476,24 +504,35 @@ function ImageGeneration({ value, onSave }: { value: { providerId?: string; mode
               <label className="label">Provider</label>
               <div className="mt-1.5">
                 <Select
-                  value={providerId}
+                  value={choice}
                   onChange={(v) => {
-                    setProviderId(v);
+                    setChoice(v);
                     const m = opts?.providers.find((p) => p.id === v)?.suggested[0] || '';
                     setModel(m);
                     store(v, m);
                   }}
-                  options={[{ value: '', label: 'Off' }, ...(opts?.providers || []).map((p) => ({ value: p.id, label: p.name }))]}
+                  options={[
+                    { value: '', label: 'Automatic' },
+                    ...(opts?.providers || []).map((p) => ({ value: p.id, label: p.kind === 'cli-codex' ? `${p.name} (ChatGPT plan)` : p.name })),
+                    { value: 'off', label: 'Off' },
+                  ]}
                 />
               </div>
             </div>
-            <div>
-              <label className="label">Model</label>
-              <input className="field mt-1.5 font-mono" list="image-models" value={model} disabled={!providerId} onChange={(e) => setModel(e.target.value)} onBlur={() => model !== (value.model || '') && store(providerId, model.trim())} placeholder="gpt-image-1" />
-              <datalist id="image-models">{prov?.suggested.map((m) => <option key={m} value={m} />)}</datalist>
-            </div>
+            {choice && choice !== 'off' && !isCodex && (
+              <div>
+                <label className="label">Model</label>
+                <input className="field mt-1.5 font-mono" list="image-models" value={model} onChange={(e) => setModel(e.target.value)} onBlur={() => model !== (value.model || '') && store(choice, model.trim())} placeholder="gpt-image-1" />
+                <datalist id="image-models">{prov?.suggested.map((m) => <option key={m} value={m} />)}</datalist>
+              </div>
+            )}
           </div>
-          {value.providerId && value.model && (
+          <div className="text-[12px] text-ink-400">
+            {cur
+              ? <>Agents make images with <b className="text-ink-200">{cur.label}</b>{cur.auto ? ' — picked automatically (an API image model first, else your Codex subscription)' : ''}.{cur.subscription ? ' Each image counts toward your ChatGPT plan and takes about a minute.' : ''}</>
+              : choice === 'off' ? 'Image generation is off: agents do not get generate_image.' : 'No provider can make images yet.'}
+          </div>
+          {cur && (
             <div className="flex items-center gap-3">
               <Button
                 size="sm"
@@ -544,7 +583,8 @@ function BrowserExtensionSettings() {
   // The pairing key: only an extension that brings it may take the place of the browser agents control.
   const [key, setKey] = useState<string | null>(null);
   const [showKey, setShowKey] = useState(false);
-  useEffect(() => { api.get<{ key: string }>('/browser/extension-key').then((r) => setKey(r.key)).catch(() => {}); }, []);
+  const [extFolder, setExtFolder] = useState('');
+  useEffect(() => { api.get<{ key: string; folder?: string }>('/browser/extension-key').then((r) => { setKey(r.key); setExtFolder(r.folder || ''); }).catch(() => {}); }, []);
   const rotateKey = async () => {
     if (!confirm('Make a new pairing key? The connected extension disconnects until it gets the new key.')) return;
     const r = await api.post<{ key: string }>('/browser/extension-key/rotate');
@@ -636,8 +676,8 @@ function BrowserExtensionSettings() {
               <li>Open <span className="font-mono text-lav-200 select-all">chrome://extensions</span></li>
               <li>Enable <span className="font-medium text-ink-100">Developer mode</span> (top right)</li>
               <li>Click <span className="font-medium text-ink-100">Load unpacked</span></li>
-              <li>Select the extracted folder containing <span className="font-mono text-lav-200">manifest.json</span></li>
-              <li>The downloaded copy connects by itself. A folder loaded by hand: click the extension icon, enter <span className="font-mono text-lav-200 select-all text-[11.5px]">{serverUrl}</span> and your pairing key, and connect.</li>
+              <li>Select Synapse's own extension folder{extFolder && <> — <span className="font-mono text-lav-200 select-all text-[11.5px]">{extFolder}</span></>}. <span className="text-ink-400">It updates itself whenever Synapse updates: no reinstall.</span></li>
+              <li>Click the extension icon → Connection, paste your pairing key and connect. <span className="text-ink-400">(The .zip download also works and connects by itself, but does not update itself.)</span></li>
             </ol>
           </div>
 
