@@ -20,6 +20,9 @@ interface PendingRequest {
 let activeSocket: WebSocket | null = null;
 /** The account whose extension is connected: only its runs may drive the browser. */
 let activeUserId: string | null = null;
+/** The version the connected extension reported (hello). */
+let connectedVersion = '';
+export const connectedExtensionVersion = () => (activeSocket?.readyState === WebSocket.OPEN ? connectedVersion : '');
 const pending = new Map<string, PendingRequest>();
 
 export function attachBrowserBridge(server: Server) {
@@ -72,6 +75,10 @@ export function attachBrowserBridge(server: Server) {
         clearTimeout(p.timer);
         if (msg.error) p.reject(new Error(msg.error));
         else p.resolve(msg.result);
+      }
+      if (msg.type === 'hello') {
+        connectedVersion = String(msg.version || '');
+        console.log(`[browser-bridge] extension ${connectedVersion || '(unknown version)'} — this Synapse ships ${bundledExtensionVersion() || '?'}`);
       }
       if (msg.type === 'ping') {
         ws.send(JSON.stringify({ type: 'pong' }));

@@ -115,7 +115,7 @@ test('authenticated Settings download contains a complete browser extension', as
   assert.match(response.headers.get('content-disposition')!, /attachment.*synapse-browser-extension\.zip/);
   const zip = await JSZip.loadAsync(await response.arrayBuffer(), { checkCRC32: true });
   const manifest = JSON.parse(await zip.file('manifest.json')!.async('string'));
-  for (const path of [manifest.background.service_worker, manifest.action.default_popup, 'popup.js',
+  for (const path of [manifest.background.service_worker, manifest.action.default_popup, 'popup.js', 'task.html', 'task.js',
     ...manifest.content_scripts.flatMap((item: any) => item.js), ...Object.values(manifest.icons)]) {
     assert.ok(zip.file(path), `Missing ${path}`);
   }

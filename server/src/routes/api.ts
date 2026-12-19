@@ -22,7 +22,7 @@ import { attachmentsBlock } from '../uploads.ts';
 import { bundleHtml, runFiles } from '../engine/reducer.ts';
 import { allCliStatus, cliLogin, cliStatus, isCliKind } from '../providers/cli.ts';
 import { getProvider, listProviders, userSettings, mergeModelStatus, markModel, MODEL_UNAVAILABLE, resolveModel } from '../providers/registry.ts';
-import { encrypt, hashPassword, hostExecAllowed, isOwner, requireAuth, signToken, userIdOf, verifyPassword } from '../security.ts';
+import { encrypt, hashPassword, hostExecAllowed, requireAuth, signToken, userIdOf, verifyPassword } from '../security.ts';
 import { toolCatalog } from '../tools/index.ts';
 import { userToolset } from '../tools/registry.ts';
 import { mcpRoutes, mcpPublic } from './mcp.ts';
@@ -1076,20 +1076,20 @@ api.put('/sessions/:id/mode', wrap((req, res) => {
 }));
 api.put('/workflows/:id/access', setAccess('workflows'));
 
-// ---- Remote access: tunnels to reach Synapse from outside this network (instance owner, from this machine)
+// ---- Remote access: tunnels to reach Synapse from outside this network (accounts with host access, from this machine)
 api.get('/remote', (req, res) => {
-  if (!isOwner(userIdOf(req))) return res.status(403).json({ error: 'Only the instance owner manages remote access.' });
+  if (!hostExecAllowed(userIdOf(req))) return res.status(403).json({ error: 'Remote access is for accounts allowed to run programs on this machine (Settings → Code Execution → Host access).' });
   res.json({ ...tunnelStatus(), local: isLocalRequest(req) });
 });
 api.post('/remote/start', wrap(async (req, res) => {
-  if (!isOwner(userIdOf(req))) return res.status(403).json({ error: 'Only the instance owner manages remote access.' });
+  if (!hostExecAllowed(userIdOf(req))) return res.status(403).json({ error: 'Remote access is for accounts allowed to run programs on this machine (Settings → Code Execution → Host access).' });
   if (!isLocalRequest(req)) return res.status(403).json({ error: 'Start a tunnel from the machine Synapse runs on.' });
   const b = z.object({ kind: z.enum(['tailscale', 'cloudflare', 'ngrok']), secret: z.string().max(4000).optional(), url: z.string().max(300).optional(), autoStart: z.boolean().optional() }).parse(req.body);
   if (b.url && !/^https:\/\/[\w.-]+(:\d+)?\/?$/.test(b.url.trim())) return res.status(400).json({ error: 'The address must look like https://name.example.com' });
-  res.json(await startTunnel(b.kind, b));
+  res.json(await startTunnel(b.kind, { ...b, userId: userIdOf(req) }));
 }));
 api.post('/remote/stop', wrap(async (req, res) => {
-  if (!isOwner(userIdOf(req))) return res.status(403).json({ error: 'Only the instance owner manages remote access.' });
+  if (!hostExecAllowed(userIdOf(req))) return res.status(403).json({ error: 'Remote access is for accounts allowed to run programs on this machine (Settings → Code Execution → Host access).' });
   res.json(await stopTunnel(true));
 }));
 
@@ -1409,7 +1409,7 @@ api.post('/update/apply', wrap(async (_req, res) => {
 }));
 
 // ---------------------------------------------------------------- browser extension status
-import { browserConnected, disconnectBrowser } from '../browser-bridge.ts';
+import { browserConnected, connectedExtensionVersion, disconnectBrowser } from '../browser-bridge.ts';
 import { extensionKey, rotateExtensionKey } from '../extension-key.ts';
 import { approvalPage, decideByToken } from '../engine/remote-approval.ts';
 import { startTunnel, stopTunnel, tunnelStatus } from '../tunnel.ts';
@@ -1425,7 +1425,7 @@ api.get('/browser/extension.zip', wrap(async (req, res) => {
   const extDir = path.resolve(import.meta.dirname, '../../../extension');
   const zip = new JSZip();
   // Restrict the archive to shipped assets. Fail instead of serving an incomplete extension.
-  const files = ['manifest.json', 'background.js', 'content.js', 'popup.html', 'popup.js',
+  const files = ['manifest.json', 'background.js', 'content.js', 'popup.html', 'popup.js', 'task.html', 'task.js',
     'icons/icon-16.png', 'icons/icon-48.png', 'icons/icon-128.png', 'icons/icon.svg'];
   for (const file of files) {
     const full = path.join(extDir, file);
@@ -1439,7 +1439,7 @@ api.get('/browser/extension.zip', wrap(async (req, res) => {
 }));
 
 // The extension's pairing key (shown so a folder-loaded extension can be paired by pasting it).
-api.get('/browser/extension-key', (req, res) => res.json({ key: extensionKey(userIdOf(req)), connected: browserConnected(userIdOf(req)), folder: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../extension'), version: bundledExtensionVersion() }));
+api.get('/browser/extension-key', (req, res) => res.json({ key: extensionKey(userIdOf(req)), connected: browserConnected(userIdOf(req)), folder: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../extension'), version: bundledExtensionVersion(), connectedVersion: connectedExtensionVersion() || null }));
 api.post('/browser/extension-key/rotate', (req, res) => {
   const key = rotateExtensionKey(userIdOf(req));
   disconnectBrowser(userIdOf(req));

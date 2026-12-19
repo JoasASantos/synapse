@@ -20,6 +20,8 @@ interface TunnelSettings {
   secretEnc?: Partial<Record<TunnelKind, string>>;
   /** ngrok reserved domain / cloudflare named-tunnel hostname. */
   url?: Partial<Record<TunnelKind, string>>;
+  /** Who turned it on: their notification links follow the tunnel. */
+  userId?: string;
 }
 
 const BINS: Record<TunnelKind, { bin: string; install: string; docs: string }> = {
@@ -42,9 +44,10 @@ function saveSettings(t: TunnelSettings) {
   const s = parse<any>(o.settings_json, {});
   sqlRun('UPDATE users SET settings_json=? WHERE id=?', JSON.stringify({ ...s, tunnel: t }), o.id);
 }
-/** Links in notifications and approval requests point at the tunnel while it is up. */
+/** Links in notifications and approval requests (of whoever turned the tunnel on) point at it while it is up. */
 function setAppUrl(url: string | null) {
-  const o = owner();
+  const uid = settings().userId;
+  const o = uid ? get('SELECT id, settings_json FROM users WHERE id=?', uid) : owner();
   if (!o) return;
   const s = parse<any>(o.settings_json, {});
   if (url) {
@@ -79,13 +82,14 @@ const note = (line: string) => {
 const run = (bin: string, args: string[], timeout = 20_000) =>
   new Promise<{ code: number | null; out: string }>((res) => execFile(bin, args, { timeout }, (err, stdout, stderr) => res({ code: err ? (err as any).code ?? 1 : 0, out: `${stdout}${stderr}` })));
 
-export async function startTunnel(kind: TunnelKind, opts: { secret?: string; url?: string; autoStart?: boolean } = {}) {
+export async function startTunnel(kind: TunnelKind, opts: { secret?: string; url?: string; autoStart?: boolean; userId?: string } = {}) {
   await stopTunnel();
   const bin = binOf(kind);
   if (!bin) throw new Error(`${BINS[kind].bin} is not installed. Install: ${BINS[kind].install}`);
   const t = settings();
   t.kind = kind;
   if (opts.autoStart !== undefined) t.autoStart = opts.autoStart;
+  if (opts.userId) t.userId = opts.userId;
   if (opts.secret !== undefined) t.secretEnc = { ...t.secretEnc, [kind]: opts.secret ? encrypt(opts.secret) : undefined };
   if (opts.url !== undefined) t.url = { ...t.url, [kind]: opts.url.trim() };
   saveSettings(t);

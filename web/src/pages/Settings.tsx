@@ -645,7 +645,8 @@ function BrowserExtensionSettings() {
   const [key, setKey] = useState<string | null>(null);
   const [showKey, setShowKey] = useState(false);
   const [extFolder, setExtFolder] = useState('');
-  useEffect(() => { api.get<{ key: string; folder?: string }>('/browser/extension-key').then((r) => { setKey(r.key); setExtFolder(r.folder || ''); }).catch(() => {}); }, []);
+  const [ver, setVer] = useState<{ shipped?: string; connected?: string | null }>({});
+  useEffect(() => { api.get<{ key: string; folder?: string; version?: string; connectedVersion?: string | null }>('/browser/extension-key').then((r) => { setKey(r.key); setExtFolder(r.folder || ''); setVer({ shipped: r.version, connected: r.connectedVersion }); }).catch(() => {}); }, []);
   const rotateKey = async () => {
     if (!confirm('Make a new pairing key? The connected extension disconnects until it gets the new key.')) return;
     const r = await api.post<{ key: string }>('/browser/extension-key/rotate');
@@ -723,6 +724,12 @@ function BrowserExtensionSettings() {
 
       <Section title="Installation">
         <div className="space-y-4">
+          {ver.shipped && (
+            <div className={clsx('rounded-lg px-3 py-2 text-[12px] border', ver.connected && ver.connected !== ver.shipped ? 'text-warn bg-warn/[0.06] border-warn/20' : 'text-ink-300 bg-white/[0.02] border-white/[0.06]')}>
+              This Synapse ships extension <b>v{ver.shipped}</b>.{' '}
+              {!ver.connected ? 'No extension connected right now.' : ver.connected === ver.shipped ? <>The connected extension is up to date.</> : <>The connected one is <b>v{ver.connected}</b>: versions before 0.3.0 cannot update themselves — load it once from the folder below (Load unpacked), and it keeps itself up to date from then on.</>}
+            </div>
+          )}
           <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-4 space-y-3">
             <div className="flex items-center gap-2.5">
               <div className="size-8 rounded-lg bg-gradient-to-br from-blue-400 to-blue-600 grid place-items-center">
