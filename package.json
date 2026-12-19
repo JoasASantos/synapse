@@ -2,6 +2,7 @@
   "name": "synapse",
   "private": true,
   "version": "0.2.4",
+  "license": "AGPL-3.0-only",
   "workspaces": [
     "server",
     "web"

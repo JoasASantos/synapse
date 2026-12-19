@@ -79,8 +79,6 @@ Synapse drives the official CLIs headlessly — `claude -p`, `codex exec`, `open
 
 ## Developing an existing project
 
-[Manual test checklist in Portuguese](docs/testes-0.2.0.md)
-
 In **Code**, use **Run checks** on saved files. If the check fails, **Fix errors** creates a separate run using the default model. Open **Review snapshot** to inspect the diff. In a linked project, **Apply file** publishes one reviewed file if the original has not changed. In **Timeline**, select an older entry and choose **Compare with current** to preview a complete version restore. The restore creates a new history entry.
 
 Choose **Ask** to discuss a change without launching a workflow, **Plan** to review and edit a workflow before running it, or **Build** to start automatically. Schedules created in Plan stay paused. Mention a project file with `@src/app.ts`. Up to four exact paths are included, capped at 6,000 characters each.
@@ -106,6 +104,24 @@ Failed runs keep their files for inspection. To retry, use **Redo from a step** 
 4. **Iterate or automate.** Follow-up messages change the workflow, or — when the session already produced a project — patch that project in place. Anything can be put on a schedule.
 
 ## Quick start
+
+**One-step setup** — installs Node.js (latest stable, only if yours is older than 22.18), the dependencies and the build, then offers to start Synapse:
+
+```bash
+# macOS / Linux
+curl -fsSL https://raw.githubusercontent.com/JoasASantos/synapse/main/setup.sh | bash
+# or, in a copy of the repository
+./setup.sh
+```
+
+```bat
+:: Windows — double-click setup.bat, or in a terminal:
+setup.bat
+```
+
+Node comes from Homebrew or winget when available, otherwise from the official nodejs.org build (checksum verified) into `~/.synapse/node` / `%LOCALAPPDATA%\Synapse\node` — no sudo or admin rights. Options: `--dir`, `--yes`, `--start`, `--with-clis` (Claude Code and Codex CLIs), `--no-node`, `--force-node` (Windows: `-Dir`, `-Yes`, `-Start`, `-WithClis`, `-NoNode`, `-ForceNode`).
+
+**By hand:**
 
 ```bash
 npm install
@@ -234,3 +250,11 @@ Runs stream to the browser as NDJSON (`/api/runs/:id/stream`): a snapshot, then 
 - Anthropic: no sampling parameters are sent (current Claude models reject `temperature`); thinking blocks are replayed unchanged in tool loops; `refusal` stop reasons surface as a step error.
 - OpenAI-compatible: unsupported optional params (`stream_options`, `temperature`, `max_tokens`) are retried without them automatically; reasoning models get `max_completion_tokens`.
 - Gemini: thought signatures are preserved across tool calls.
+
+## License
+
+Synapse is free software under the **GNU Affero General Public License v3.0** ([LICENSE](LICENSE)): you may use, study, modify and share it, and if you run a modified version for others over a network (for example as a hosted service), you must offer them its source code under the same license.
+
+**Commercial license:** to embed Synapse in a closed-source product or offer it as a service without the AGPL's obligations, a separate commercial license is available from the copyright holder — open an issue or contact the maintainer.
+
+Copyright © 2026 Joas A Santos.

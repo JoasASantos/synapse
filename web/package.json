@@ -1,5 +1,6 @@
 {
   "name": "@synapse/web",
+  "license": "AGPL-3.0-only",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit -p . && vite build",
