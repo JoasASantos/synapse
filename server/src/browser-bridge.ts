@@ -7,6 +7,8 @@
 import { WebSocketServer, WebSocket } from 'ws';
 import type { Server } from 'node:http';
 import { randomBytes } from 'node:crypto';
+import { verifyToken } from './security.ts';
+import { userOfExtensionKey } from './extension-key.ts';
 
 interface PendingRequest {
   resolve: (v: unknown) => void;
@@ -15,6 +17,8 @@ interface PendingRequest {
 }
 
 let activeSocket: WebSocket | null = null;
+/** The account whose extension is connected: only its runs may drive the browser. */
+let activeUserId: string | null = null;
 const pending = new Map<string, PendingRequest>();
 
 export function attachBrowserBridge(server: Server) {
@@ -23,14 +27,27 @@ export function attachBrowserBridge(server: Server) {
   server.on('upgrade', (req, socket, head) => {
     const url = new URL(req.url || '/', `http://${req.headers.host}`);
     if (url.pathname !== '/ws/browser') return;
-    wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+    const refuse = (code: number, why: string) => {
+      socket.write(`HTTP/1.1 ${code} ${why}\r\nConnection: close\r\n\r\n`);
+      socket.destroy();
+    };
+    // A web page may open WebSockets to localhost too, and its Origin header can't be faked by the page:
+    // only a browser extension (or a local program, which sends no Origin) may connect.
+    const origin = String(req.headers.origin || '');
+    if (origin && !/^(chrome|moz|safari-web)-extension:\/\//.test(origin)) return refuse(403, 'Forbidden');
+    // And it must bring its pairing key (Settings → Browser Extension) or a signed-in session token.
+    const key = url.searchParams.get('token') || '';
+    const uid = userOfExtensionKey(key) || verifyToken(key);
+    if (!uid) return refuse(401, 'Unauthorized');
+    wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req, uid));
   });
 
-  wss.on('connection', (ws) => {
+  wss.on('connection', (ws: WebSocket, _req: unknown, uid: string) => {
     if (activeSocket && activeSocket.readyState <= WebSocket.OPEN) {
       activeSocket.close(1000, 'replaced');
     }
     activeSocket = ws;
+    activeUserId = uid;
     console.log('[browser-bridge] extension connected');
 
     ws.on('message', (raw) => {
@@ -61,11 +78,20 @@ export function attachBrowserBridge(server: Server) {
   });
 }
 
-export function browserConnected(): boolean {
-  return !!activeSocket && activeSocket.readyState === WebSocket.OPEN;
+/** Whether an extension is connected (for a given account, when one is named). */
+export function browserConnected(userId?: string): boolean {
+  return !!activeSocket && activeSocket.readyState === WebSocket.OPEN && (!userId || userId === activeUserId);
 }
 
-export function sendBrowserCommand(command: string, args: Record<string, any> = {}, timeoutMs = 30000): Promise<unknown> {
+/** Drop the connected extension of an account (after its pairing key changed). */
+export function disconnectBrowser(userId: string) {
+  if (activeSocket && activeUserId === userId) activeSocket.close(4001, 'pairing key changed');
+}
+
+/** Which run a command belongs to: the extension keeps each run's tabs together in their own tab group. */
+export interface BrowserSession { id: string; title: string }
+
+export function sendBrowserCommand(command: string, args: Record<string, any> = {}, timeoutMs = 30000, session?: BrowserSession): Promise<unknown> {
   return new Promise((resolve, reject) => {
     if (!activeSocket || activeSocket.readyState !== WebSocket.OPEN) {
       return reject(new Error('Browser extension is not connected. Install the Synapse Browser Control extension and connect it to this server.'));
@@ -76,6 +102,6 @@ export function sendBrowserCommand(command: string, args: Record<string, any> = 
       reject(new Error(`Browser command "${command}" timed out after ${timeoutMs}ms`));
     }, timeoutMs);
     pending.set(id, { resolve, reject, timer });
-    activeSocket.send(JSON.stringify({ type: 'command', id, command, args }));
+    activeSocket.send(JSON.stringify({ type: 'command', id, command, args, session }));
   });
 }

@@ -127,6 +127,7 @@ if (!cols('skills').includes('overrides')) db.exec("ALTER TABLE skills ADD COLUM
 if (!cols('skills').includes('replacements_json')) db.exec("ALTER TABLE skills ADD COLUMN replacements_json TEXT NOT NULL DEFAULT '[]'");
 if (!cols('providers').includes('options_json')) db.exec("ALTER TABLE providers ADD COLUMN options_json TEXT NOT NULL DEFAULT '{}'");
 if (!cols('runs').includes('resumes')) db.exec('ALTER TABLE runs ADD COLUMN resumes INTEGER NOT NULL DEFAULT 0');
+if (!cols('users').includes('extension_key_enc')) db.exec('ALTER TABLE users ADD COLUMN extension_key_enc TEXT');
 
 // Runs interrupted by a restart are resumed at startup (see resumeInterruptedRuns) — unless they already
 // were twice, which suggests the run itself takes the server down.

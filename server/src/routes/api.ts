@@ -1318,12 +1318,13 @@ api.post('/update/apply', wrap(async (_req, res) => {
 }));
 
 // ---------------------------------------------------------------- browser extension status
-import { browserConnected } from '../browser-bridge.ts';
-api.get('/browser/status', (_req, res) => {
-  res.json({ connected: browserConnected() });
+import { browserConnected, disconnectBrowser } from '../browser-bridge.ts';
+import { extensionKey, rotateExtensionKey } from '../extension-key.ts';
+api.get('/browser/status', (req, res) => {
+  res.json({ connected: browserConnected(userIdOf(req)) });
 });
 
-api.get('/browser/extension.zip', wrap(async (_req, res) => {
+api.get('/browser/extension.zip', wrap(async (req, res) => {
   const { default: JSZip } = await import('jszip');
   const extDir = path.resolve(import.meta.dirname, '../../../extension');
   const zip = new JSZip();
@@ -1335,9 +1336,19 @@ api.get('/browser/extension.zip', wrap(async (_req, res) => {
     if (!fs.existsSync(full)) return res.status(404).json({ error: `Extension file missing: ${file}` });
     zip.file(file, await fs.promises.readFile(full));
   }
+  // Pre-paired: the extension reads this on install and connects with the account's pairing key.
+  zip.file('config.json', JSON.stringify({ serverUrl: `ws://${req.headers.host || '127.0.0.1:8787'}/ws/browser`, token: extensionKey(userIdOf(req)) }, null, 2));
   const buf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
   res.attachment('synapse-browser-extension.zip').type('application/zip').send(buf);
 }));
+
+// The extension's pairing key (shown so a folder-loaded extension can be paired by pasting it).
+api.get('/browser/extension-key', (req, res) => res.json({ key: extensionKey(userIdOf(req)), connected: browserConnected(userIdOf(req)) }));
+api.post('/browser/extension-key/rotate', (req, res) => {
+  const key = rotateExtensionKey(userIdOf(req));
+  disconnectBrowser(userIdOf(req));
+  res.json({ key });
+});
 
 // ---------------------------------------------------------------- /btw — quick conversational status
 

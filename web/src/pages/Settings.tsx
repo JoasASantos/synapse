@@ -541,6 +541,19 @@ function BrowserExtensionSettings() {
 
   useEffect(() => { checkConnection(); }, []);
 
+  // The pairing key: only an extension that brings it may take the place of the browser agents control.
+  const [key, setKey] = useState<string | null>(null);
+  const [showKey, setShowKey] = useState(false);
+  useEffect(() => { api.get<{ key: string }>('/browser/extension-key').then((r) => setKey(r.key)).catch(() => {}); }, []);
+  const rotateKey = async () => {
+    if (!confirm('Make a new pairing key? The connected extension disconnects until it gets the new key.')) return;
+    const r = await api.post<{ key: string }>('/browser/extension-key/rotate');
+    setKey(r.key);
+    setShowKey(true);
+    checkConnection();
+    toast('New pairing key made', 'ok');
+  };
+
   const serverUrl = import.meta.env.DEV ? 'ws://127.0.0.1:8787/ws/browser' : `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/browser`;
 
   return (
@@ -554,6 +567,15 @@ function BrowserExtensionSettings() {
           <button onClick={checkConnection} disabled={checking} className="ml-auto text-[12px] text-ink-300 hover:text-ink-100 transition disabled:opacity-50">
             {checking ? 'Checking...' : 'Refresh'}
           </button>
+        </div>
+      </Section>
+
+      <Section title="Pairing key" sub="The extension connects only with this key, so a web page can't pose as your browser. The downloaded .zip already contains it; for a folder you load by hand, paste it in the extension's popup.">
+        <div className="flex items-center gap-2">
+          <input readOnly value={key ? (showKey ? key : '•'.repeat(28)) : 'Loading…'} className="field font-mono text-[12px] flex-1" onFocus={(e) => showKey && e.currentTarget.select()} />
+          <button onClick={() => setShowKey((v) => !v)} className="h-9 px-3 rounded-lg text-[12px] text-ink-300 hover:text-ink-50 hover:bg-white/[0.06]">{showKey ? 'Hide' : 'Show'}</button>
+          <button disabled={!key} onClick={() => key && navigator.clipboard.writeText(key).then(() => toast('Pairing key copied', 'ok'))} className="h-9 px-3 rounded-lg text-[12px] text-ink-300 hover:text-ink-50 hover:bg-white/[0.06]">Copy</button>
+          <button onClick={rotateKey} className="h-9 px-3 rounded-lg text-[12px] text-bad hover:bg-bad/10">New key</button>
         </div>
       </Section>
 
@@ -615,7 +637,7 @@ function BrowserExtensionSettings() {
               <li>Enable <span className="font-medium text-ink-100">Developer mode</span> (top right)</li>
               <li>Click <span className="font-medium text-ink-100">Load unpacked</span></li>
               <li>Select the extracted folder containing <span className="font-mono text-lav-200">manifest.json</span></li>
-              <li>Click the extension icon and connect to: <span className="font-mono text-lav-200 select-all text-[11.5px]">{serverUrl}</span></li>
+              <li>The downloaded copy connects by itself. A folder loaded by hand: click the extension icon, enter <span className="font-mono text-lav-200 select-all text-[11.5px]">{serverUrl}</span> and your pairing key, and connect.</li>
             </ol>
           </div>
 
@@ -633,7 +655,7 @@ function BrowserExtensionSettings() {
               <li>Open <span className="font-mono text-lav-200 select-all">about:debugging#/runtime/this-firefox</span></li>
               <li>Click <span className="font-medium text-ink-100">Load Temporary Add-on</span></li>
               <li>Select <span className="font-mono text-lav-200">manifest.json</span> from the extracted folder</li>
-              <li>Click the extension icon and connect</li>
+              <li>The downloaded copy connects by itself; otherwise click the extension icon and paste your pairing key</li>
             </ol>
           </div>
         </div>

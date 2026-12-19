@@ -10,7 +10,7 @@ function refresh() {
       return;
     }
     dot.classList.toggle('on', res.connected);
-    statusText.textContent = res.connected ? 'Connected' : 'Disconnected';
+    statusText.textContent = res.connected ? 'Connected' : res.needsKey ? 'Paste your pairing key (Synapse → Settings → Browser Extension)' : 'Disconnected';
     if (!serverUrlInput.value) serverUrlInput.value = res.serverUrl || '';
   });
 }
