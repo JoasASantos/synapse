@@ -1,6 +1,8 @@
 /** MCP servers, the media pipeline's status, and binary artifacts. */
 import express, { Router } from 'express';
 import fs from 'node:fs';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
 import { z } from 'zod';
 import { all, get, parse, run as sqlRun } from '../db.ts';
 import { hostExecAllowed, isOwner, userIdOf, verifyUrl } from '../security.ts';
@@ -178,6 +180,24 @@ mcpRoutes.get('/projects/:id/artifacts', (req, res) => {
   if (!get('SELECT 1 AS ok FROM projects WHERE id=? AND user_id=?', req.params.id, userIdOf(req))) return res.status(404).json({ error: 'Not found' });
   res.json(artifactsOfProject(userIdOf(req), String(req.params.id)));
 });
+// Open the folder of a run's files on the machine Synapse runs on (Finder, Explorer or the Linux file manager).
+// Only for someone using that machine (a loopback request) who may run programs on the host.
+mcpRoutes.post('/artifacts/:id/reveal', wrap(async (req, res) => {
+  const uid = userIdOf(req);
+  const r = get('SELECT path, name FROM artifacts WHERE id=? AND user_id=?', String(req.params.id), uid);
+  if (!r) return res.status(404).json({ error: 'Not found' });
+  const local = /^(::1|127\.|::ffff:127\.)/.test(req.socket.remoteAddress || '');
+  if (!local || !hostExecAllowed(uid)) return res.status(403).json({ error: 'Opening folders works only on the computer Synapse runs on' });
+  const root = req.body?.target === 'root';
+  // The run's folder: the file's path without its run-relative name (canal-dark/ep/x.mp4 → the output folder).
+  const dir = root && r.path.endsWith('/' + r.name) ? r.path.slice(0, -r.name.length - 1) : path.dirname(r.path);
+  if (!fs.existsSync(root ? dir : r.path)) return res.status(404).json({ error: `Not found on disk: ${root ? dir : r.path}` });
+  const [bin, args] = process.platform === 'darwin' ? ['open', root ? [dir] : ['-R', r.path]]
+    : process.platform === 'win32' ? ['explorer.exe', root ? [dir] : [`/select,${r.path}`]]
+    : ['xdg-open', [root ? dir : path.dirname(r.path)]];
+  await new Promise<void>((resolve, reject) => execFile(bin, args, { timeout: 10_000 }, (e) => (e && process.platform !== 'win32' ? reject(new Error(`Could not open the folder: ${e.message}`)) : resolve())));
+  res.json({ ok: true, path: root ? dir : r.path });
+}));
 mcpRoutes.delete('/artifacts/:id', wrap((req, res) => {
   removeArtifact(userIdOf(req), String(req.params.id));
   res.json({ ok: true });

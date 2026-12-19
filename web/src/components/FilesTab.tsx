@@ -2,7 +2,8 @@ import clsx from 'clsx';
 import { ChevronDown, ChevronRight, Copy, Download, Folder, FolderOpen, Search } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import type { Artifact, RunState } from '@/lib/types';
-import { fmtSize, KIND_ICON, MediaViewer, useArtifacts } from './code/MediaPanel';
+import { fmtSize, KIND_ICON, MediaViewer, revealArtifact, useArtifacts } from './code/MediaPanel';
+import { mentionedIn, pickFinal } from '@/canvas/ResultFiles';
 import { Markdown, toast } from './ui';
 
 /** Everything a run produced on disk (renders, audio, images, scripts, scene lists, reports), by folder. */
@@ -23,13 +24,13 @@ export function FilesTab({ runId, run }: { runId?: string | null; run: RunState 
     }
     return [...m].sort(([x], [y]) => x.localeCompare(y));
   }, [list]);
-  // The deliverables first: the newest video, else the newest file.
+  // The deliverable first: what the steps' answers name (the largest video among them), else the largest video, else the newest file.
   useEffect(() => {
     if (sel && files.list.some((a) => a.id === sel)) return;
-    const vids = files.list.filter((a) => a.kind === 'video');
-    const pick = vids[vids.length - 1] || files.list[files.list.length - 1];
+    const said = Object.values(run.nodes).map((n) => n.output || '').join('\n');
+    const pick = pickFinal(mentionedIn(said, files.list), files.list) || files.list[files.list.length - 1];
     setSel(pick?.id || null);
-  }, [files.list, sel]);
+  }, [files.list, sel, run.nodes]);
   const cur = files.list.find((a) => a.id === sel);
   const root = useMemo(() => {
     const a = files.list[0];
@@ -50,14 +51,23 @@ export function FilesTab({ runId, run }: { runId?: string | null; run: RunState 
       <div className="w-[300px] shrink-0 border-r border-white/[0.06] flex flex-col min-h-0">
         <div className="p-2 border-b border-white/[0.05] space-y-1.5">
           {root && (
-            <button
-              title="Copy folder path"
-              onClick={() => navigator.clipboard.writeText(root).then(() => toast('Path copied', 'ok'))}
-              className="w-full flex items-center gap-1.5 text-[11.5px] text-ink-300 hover:text-ink-50 font-mono truncate"
-            >
-              <Copy className="size-3 shrink-0" />
-              <span className="truncate">{root}</span>
-            </button>
+            <div className="flex items-center gap-1">
+              <button
+                title="Copy folder path"
+                onClick={() => navigator.clipboard.writeText(root).then(() => toast('Path copied', 'ok'))}
+                className="min-w-0 flex-1 flex items-center gap-1.5 text-[11.5px] text-ink-300 hover:text-ink-50 font-mono truncate"
+              >
+                <Copy className="size-3 shrink-0" />
+                <span className="truncate">{root}</span>
+              </button>
+              <button
+                title="Open folder"
+                onClick={() => revealArtifact(files.list[0], 'root')}
+                className="shrink-0 h-5 px-1.5 rounded text-[10.5px] text-ink-400 hover:text-ink-50 hover:bg-white/[0.06] inline-flex items-center gap-1"
+              >
+                <FolderOpen className="size-3" /> Open
+              </button>
+            </div>
           )}
           <div className="text-[11px] text-ink-500">
             {files.list.length} files · {fmtSize(total)}

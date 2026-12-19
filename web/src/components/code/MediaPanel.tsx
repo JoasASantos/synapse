@@ -1,5 +1,5 @@
 import clsx from 'clsx';
-import { ChevronDown, ChevronRight, Copy, Download, FileAudio, FileImage, FileVideo, FileText, Trash2 } from 'lucide-react';
+import { ChevronDown, ChevronRight, Copy, Download, FileAudio, FileImage, FileVideo, FileText, FolderOpen, Trash2 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { api } from '@/lib/api';
 import type { Artifact } from '@/lib/types';
@@ -27,6 +27,11 @@ export function useArtifacts(scope: string | null, live: boolean) {
     setList((l) => l.filter((a) => a.id !== id));
   };
   return { list, remove };
+}
+
+/** Open the file's folder (target 'file': with the file selected) or the run's output folder ('root') on this computer. */
+export function revealArtifact(a: Artifact, target: 'file' | 'root' = 'file') {
+  api.post(`/artifacts/${a.id}/reveal`, { target }).catch((e: any) => toast(String(e?.message || e), 'error'));
 }
 
 export const KIND_ICON = { video: { icon: FileVideo, color: '#f472b6' }, audio: { icon: FileAudio, color: '#5ee08f' }, image: { icon: FileImage, color: '#7cc7ff' }, text: { icon: FileText, color: '#8e8e98' }, doc: { icon: FileText, color: '#c4b5fd' } };
@@ -73,6 +78,9 @@ export function MediaViewer({ a, onRemove }: { a: Artifact; onRemove: () => void
         <div className="ml-auto flex items-center gap-0.5">
           <button title="Copy path" onClick={() => navigator.clipboard.writeText(a.location).then(() => toast('Path copied', 'ok'))} className="size-6 grid place-items-center rounded text-ink-400 hover:text-ink-50 hover:bg-white/[0.06]">
             <Copy className="size-3.5" />
+          </button>
+          <button title="Show in folder" onClick={() => revealArtifact(a)} className="size-6 grid place-items-center rounded text-ink-400 hover:text-ink-50 hover:bg-white/[0.06]">
+            <FolderOpen className="size-3.5" />
           </button>
           <a title="Download" href={`${a.url}&download=1`} className="size-6 grid place-items-center rounded text-ink-400 hover:text-ink-50 hover:bg-white/[0.06]">
             <Download className="size-3.5" />

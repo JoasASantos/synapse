@@ -8,6 +8,7 @@ import { Markdown, ModelPicker, StatusBadge, toast } from '@/components/ui';
 import { api } from '@/lib/api';
 import { announceRunRestarted } from '@/lib/useRunStream';
 import { NODE_META, TOOL_ICONS } from './meta';
+import { ResultFiles } from './ResultFiles';
 
 /** Side panel with everything a node did in a run: its instructions, full answer, workers, tool calls and tokens. */
 export function NodeDetails({ node, run, runId, onClose, onPreview, focusWorkerId }: { node: GraphNode | null; run: RunState | null; runId?: string | null; onClose: () => void; onPreview?: () => void; focusWorkerId?: string }) {
@@ -29,14 +30,14 @@ export function NodeDetails({ node, run, runId, onClose, onPreview, focusWorkerI
           {node.type !== 'trigger' && runId && run && ['completed', 'failed', 'cancelled'].includes(run.status) && ['done', 'error', 'skipped'].includes(run.nodes[node.id]?.status || '') && (
             <RedoStep key={`redo-${node.id}`} node={node} runId={runId} />
           )}
-          <Body node={node} st={run?.nodes[node.id]} onClose={onClose} onPreview={onPreview} focusWorkerId={focusWorkerId} />
+          <Body node={node} st={run?.nodes[node.id]} run={run} runId={runId} onClose={onClose} onPreview={onPreview} focusWorkerId={focusWorkerId} />
         </motion.aside>
       )}
     </AnimatePresence>
   );
 }
 
-function Body({ node, st, onClose, onPreview, focusWorkerId }: { node: GraphNode; st?: NodeRunState; onClose: () => void; onPreview?: () => void; focusWorkerId?: string }) {
+function Body({ node, st, run, runId, onClose, onPreview, focusWorkerId }: { node: GraphNode; st?: NodeRunState; run?: RunState | null; runId?: string | null; onClose: () => void; onPreview?: () => void; focusWorkerId?: string }) {
   const meta = NODE_META[node.type as keyof typeof NODE_META];
   const d = node.data || {};
   const Icon = meta.icon;
@@ -44,6 +45,8 @@ function Body({ node, st, onClose, onPreview, focusWorkerId }: { node: GraphNode
   const text = st?.text || st?.output || '';
   const dur = st?.startedAt ? (st.finishedAt || Date.now()) - st.startedAt : 0;
   const copy = (t: string) => navigator.clipboard.writeText(t).then(() => toast('Copied', 'ok'));
+  // The output step shows the run's deliverable: files named by any step, else the run's largest video.
+  const filesText = node.type === 'output' && run ? [text, ...Object.values(run.nodes).map((n) => n.output || '')].join('\n') : text;
 
   return (
     <>
@@ -98,6 +101,10 @@ function Body({ node, st, onClose, onPreview, focusWorkerId }: { node: GraphNode
               ))}
             </div>
           </Section>
+        )}
+
+        {runId && st && ['done', 'error'].includes(st.status) && (node.type === 'output' || node.type === 'agent' || node.type === 'tool') && (
+          <ResultFiles key={`${runId}-${node.id}`} runId={runId} text={filesText} live={run?.status === 'running'} fallbackToRun={node.type === 'output'} />
         )}
 
         <Section
