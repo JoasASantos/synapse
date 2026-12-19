@@ -36,7 +36,11 @@ async function request<T>(method: string, path: string, body?: unknown, signal?:
     onUnauthorized();
   }
   const text = await res.text();
-  const data = text ? JSON.parse(text) : null;
+  let data: any = null;
+  try { data = text ? JSON.parse(text) : null; } catch {
+    // An HTML page instead of JSON: the dev proxy or a restarting server answered, not the API.
+    throw new ApiError(res.status || 502, res.status >= 500 || res.status === 0 ? 'Synapse did not answer (it may be restarting). Try again in a moment.' : `Unexpected answer from the server (${res.status}).`);
+  }
   if (!res.ok) throw new ApiError(res.status, data?.error || res.statusText);
   return data as T;
 }

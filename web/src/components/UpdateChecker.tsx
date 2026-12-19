@@ -46,6 +46,36 @@ function parseChangelog(body: string): string[] {
     .slice(0, 8);
 }
 
+
+type ApplyResult = { ok: boolean; status?: string; message?: string; error?: string };
+
+/** Starts the update and follows it to the end: steps, failure, or the restart and a page reload. */
+async function runUpdate(onProgress: (r: ApplyResult) => void) {
+  const start = await api.post<ApplyResult>('/update/apply', {});
+  onProgress(start);
+  if (!start.ok) return;
+  let restarting = false;
+  for (let i = 0; i < 900; i++) {
+    await new Promise((r) => setTimeout(r, 1500));
+    let st: any;
+    try { st = await api.get<any>('/update/status'); } catch {
+      // The server is restarting: wait for it to answer again, then reload.
+      if (!restarting) onProgress({ ok: true, status: 'running', message: 'Restarting Synapse…' });
+      restarting = true;
+      continue;
+    }
+    if (st.failed) return onProgress({ ok: false, error: st.error || 'Update failed' });
+    if (st.done) {
+      if (st.upToDate) return onProgress({ ok: true, status: 'up-to-date', message: st.message });
+      onProgress({ ok: true, status: 'updated', message: 'Updated. Reloading…' });
+      setTimeout(() => window.location.reload(), 2500);
+      return;
+    }
+    onProgress({ ok: true, status: 'running', message: `${st.step}…` });
+  }
+  onProgress({ ok: false, error: 'The update is taking too long. Check data/update-status.json.' });
+}
+
 export function UpdateChecker() {
   const [update, setUpdate] = useState<UpdateState | null>(null);
   const [showPopup, setShowPopup] = useState(false);
@@ -96,17 +126,7 @@ export function UpdateChecker() {
     setApplying(true);
     setApplyResult(null);
     try {
-      const r = await api.post<{ ok: boolean; status?: string; message?: string; error?: string }>('/update/apply', {});
-      setApplyResult(r);
-      if (r.ok && r.status === 'updated') {
-        setTimeout(() => {
-          const poll = setInterval(() => {
-            fetch('/api/update/version').then((res) => {
-              if (res.ok) { clearInterval(poll); window.location.reload(); }
-            }).catch(() => {});
-          }, 2000);
-        }, 1000);
-      }
+      await runUpdate(setApplyResult);
     } catch (e: any) {
       setApplyResult({ ok: false, error: e.message || 'Update failed' });
     } finally {
@@ -273,17 +293,7 @@ export function UpdateCheckButton() {
     setApplying(true);
     setApplyResult(null);
     try {
-      const r = await api.post<{ ok: boolean; status?: string; message?: string; error?: string }>('/update/apply', {});
-      setApplyResult(r);
-      if (r.ok && r.status === 'updated') {
-        setTimeout(() => {
-          const poll = setInterval(() => {
-            fetch('/api/update/version').then((res) => {
-              if (res.ok) { clearInterval(poll); window.location.reload(); }
-            }).catch(() => {});
-          }, 2000);
-        }, 1000);
-      }
+      await runUpdate(setApplyResult);
     } catch (e: any) {
       setApplyResult({ ok: false, error: e.message || 'Update failed' });
     } finally {

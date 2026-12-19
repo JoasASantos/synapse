@@ -37,34 +37,70 @@ async function uploadFile(f: File): Promise<Upload> {
 
 const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
 
-function useSpeechInput(onResult: (text: string) => void) {
+/**
+ * Dictation that writes as you speak (like Claude): interim words show up in the box right away and are
+ * replaced by the final text. It keeps listening through pauses until you press the mic again.
+ * `onText(text)` receives everything said since the mic was turned on.
+ */
+function useSpeechInput(onStart: () => void, onText: (text: string) => void) {
   const [listening, setListening] = useState(false);
   const recRef = useRef<any>(null);
-  const toggle = useCallback(() => {
-    if (!SpeechRecognition) return;
-    if (listening) {
-      recRef.current?.stop();
-      return;
-    }
+  const wantRef = useRef(false);
+  const finalRef = useRef('');
+  const ignoreRef = useRef(false);
+  const stop = useCallback(() => {
+    wantRef.current = false;
+    recRef.current?.stop();
+  }, []);
+  const begin = useCallback(() => {
     const rec = new SpeechRecognition();
     rec.continuous = true;
-    rec.interimResults = false;
+    rec.interimResults = true;
     rec.lang = navigator.language || 'pt-BR';
     rec.onresult = (e: any) => {
-      let text = '';
+      if (ignoreRef.current) return;
+      let interim = '';
       for (let i = e.resultIndex; i < e.results.length; i++) {
-        if (e.results[i].isFinal) text += e.results[i][0].transcript;
+        const t = e.results[i][0].transcript;
+        if (e.results[i].isFinal) finalRef.current += (finalRef.current && !/^\s/.test(t) ? ' ' : '') + t.trim();
+        else interim += t;
       }
-      if (text) onResult(text);
+      const sep = finalRef.current && interim && !/^\s/.test(interim) ? ' ' : '';
+      onText((finalRef.current + sep + interim.trim()).trim());
     };
-    rec.onend = () => setListening(false);
-    rec.onerror = () => { setListening(false); recRef.current = null; };
+    // The browser ends a session after a pause: start a new one while the mic is still on.
+    rec.onend = () => {
+      if (wantRef.current) { try { begin(); return; } catch { /* fall through */ } }
+      recRef.current = null;
+      setListening(false);
+    };
+    rec.onerror = (e: any) => {
+      if (e?.error === 'no-speech' || e?.error === 'aborted') return;
+      wantRef.current = false;
+      setListening(false);
+    };
     recRef.current = rec;
     rec.start();
+  }, [onText]);
+  /** Stop and drop anything still being recognized (the message was sent). */
+  const cancel = useCallback(() => {
+    if (!wantRef.current && !recRef.current) return;
+    ignoreRef.current = true;
+    wantRef.current = false;
+    try { recRef.current?.abort(); } catch { /* not running */ }
+  }, []);
+  const toggle = useCallback(() => {
+    if (!SpeechRecognition) return;
+    if (wantRef.current) return stop();
+    finalRef.current = '';
+    ignoreRef.current = false;
+    wantRef.current = true;
+    onStart();
+    begin();
     setListening(true);
-  }, [listening, onResult]);
-  useEffect(() => () => recRef.current?.stop(), []);
-  return { listening, toggle, supported: !!SpeechRecognition };
+  }, [begin, onStart, stop]);
+  useEffect(() => () => { wantRef.current = false; recRef.current?.stop(); }, []);
+  return { listening, toggle, cancel, supported: !!SpeechRecognition };
 }
 
 /** Chat input with `/skill` autocomplete and file attachments (button, drag & drop, paste). */
@@ -224,17 +260,22 @@ export function Composer({
 
   const valRef = useRef(value);
   valRef.current = value;
-  const appendSpeech = useCallback((text: string) => {
-    const cur = valRef.current;
-    onChange(cur ? cur + ' ' + text : text);
-    ta.current?.focus();
+  // What was in the box when the mic was turned on: dictated text goes after it and is rewritten live.
+  const speechBase = useRef('');
+  const startSpeech = useCallback(() => { speechBase.current = valRef.current.replace(/\s+$/, ''); }, []);
+  const speechText = useCallback((text: string) => {
+    const base = speechBase.current;
+    onChange(base && text ? `${base} ${text}` : base || text);
+    const el = ta.current;
+    if (el) { el.focus(); el.selectionStart = el.selectionEnd = el.value.length; }
   }, [onChange]);
-  const speech = useSpeechInput(appendSpeech);
+  const speech = useSpeechInput(startSpeech, speechText);
 
   const uploading = files.some((f) => f.status === 'uploading');
   const ready = files.filter((f) => f.status === 'ready');
   const canSend = (!!value.trim() || ready.length > 0) && !busy && !uploading;
   const send = () => {
+    speech.cancel();
     if (!canSend) return;
     const text = value.trim() || `Use the attached file${ready.length > 1 ? 's' : ''}.`;
     onSend(text, ready.map((f) => f.upload!.id), refsUsed.map((r) => r.id));

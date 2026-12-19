@@ -1467,26 +1467,26 @@ api.post('/sessions/:id/run', wrap((req, res) => {
 // ---------------------------------------------------------------- auto-update
 
 const GITHUB_REPO = 'JoasASantos/synapse';
-const CURRENT_VERSION: string = (() => {
-  try {
-    const pkg = JSON.parse(fs.readFileSync(path.resolve(import.meta.dirname, '../../../package.json'), 'utf8'));
-    return pkg.version || '0.0.0';
-  } catch { return '0.0.0'; }
-})();
+const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+/** Read every time: after an update the files change before the server restarts. */
+const currentVersion = (): string => {
+  try { return JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8')).version || '0.0.0'; } catch { return '0.0.0'; }
+};
+const UPDATE_STATUS = path.join(ROOT_DIR, 'data', 'update-status.json');
 
 let cachedRelease: { version: string; tag: string; url: string; body: string; publishedAt: string; checkedAt: number } | null = null;
 
 api.get('/update/check', wrap(async (req, res) => {
   const force = req.query.force === '1';
   if (cachedRelease && !force && Date.now() - cachedRelease.checkedAt < 3600_000) {
-    return res.json({ current: CURRENT_VERSION, latest: cachedRelease });
+    return res.json({ current: currentVersion(), latest: cachedRelease });
   }
   try {
     const r = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
       headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'SynapseUpdater/1.0' },
       signal: AbortSignal.timeout(10000),
     });
-    if (!r.ok) return res.json({ current: CURRENT_VERSION, latest: null, error: r.status === 404 ? 'No releases published yet' : `GitHub ${r.status}` });
+    if (!r.ok) return res.json({ current: currentVersion(), latest: null, error: r.status === 404 ? 'No releases published yet' : `GitHub ${r.status}` });
     const data: any = await r.json();
     const tag = String(data.tag_name || '').replace(/^v/, '');
     cachedRelease = {
@@ -1497,30 +1497,35 @@ api.get('/update/check', wrap(async (req, res) => {
       publishedAt: data.published_at,
       checkedAt: Date.now(),
     };
-    res.json({ current: CURRENT_VERSION, latest: cachedRelease });
+    res.json({ current: currentVersion(), latest: cachedRelease });
   } catch (e: any) {
-    res.json({ current: CURRENT_VERSION, latest: null, error: e.message });
+    res.json({ current: currentVersion(), latest: null, error: e.message });
   }
 }));
 
 api.get('/update/version', (_req, res) => {
-  res.json({ version: CURRENT_VERSION });
+  res.json({ version: currentVersion() });
 });
 
-api.post('/update/apply', wrap(async (_req, res) => {
-  const { execSync } = await import('child_process');
-  const root = path.resolve(import.meta.dirname, '../../..');
+api.get('/update/status', (_req, res) => {
+  try { res.json(JSON.parse(fs.readFileSync(UPDATE_STATUS, 'utf8'))); } catch { res.json({ step: 'idle' }); }
+});
+
+/** Starts the update in a detached process and answers at once: the UI follows it on /update/status. */
+api.post('/update/apply', wrap(async (req, res) => {
+  if (!hostExecAllowed(userIdOf(req))) return res.status(403).json({ ok: false, error: 'Only an account that may run programs on this machine can update Synapse.' });
+  if (!fs.existsSync(path.join(ROOT_DIR, '.git'))) return res.status(400).json({ ok: false, error: 'This copy of Synapse is not a git checkout, so it cannot update itself. Download the new release, or run setup.sh / setup.bat again.' });
   try {
-    const pull = execSync('git pull origin main', { cwd: root, timeout: 30000 }).toString();
-    if (pull.includes('Already up to date')) {
-      return res.json({ ok: true, status: 'up-to-date', message: 'Already on the latest version.' });
-    }
-    execSync('npm install --omit=dev', { cwd: root, timeout: 120000 });
-    res.json({ ok: true, status: 'updated', message: 'Updated successfully. Restarting…' });
-    setTimeout(() => process.exit(0), 500);
-  } catch (e: any) {
-    res.status(500).json({ ok: false, error: e.message || String(e) });
-  }
+    const cur = JSON.parse(fs.readFileSync(UPDATE_STATUS, 'utf8'));
+    if (!cur.done && Date.now() - cur.at < 15 * 60_000) return res.json({ ok: true, status: 'started', message: 'An update is already running.' });
+  } catch { /* none yet */ }
+  fs.mkdirSync(path.dirname(UPDATE_STATUS), { recursive: true });
+  fs.writeFileSync(UPDATE_STATUS, JSON.stringify({ step: 'Starting', at: Date.now(), from: currentVersion() }));
+  const { spawn } = await import('node:child_process');
+  const dev = process.execArgv.some((a) => a.startsWith('--watch')) || process.env.NODE_ENV !== 'production';
+  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(ROOT_DIR, 'server/src/updater.ts'), ROOT_DIR, UPDATE_STATUS, String(process.pid), dev ? 'dev' : 'prod'], { cwd: ROOT_DIR, detached: true, stdio: 'ignore' });
+  child.unref();
+  res.json({ ok: true, status: 'started', message: 'Updating…' });
 }));
 
 // ---------------------------------------------------------------- browser extension status
@@ -1594,7 +1599,7 @@ function gatherBtwContext(uid: string) {
   const h = Math.floor(uptime / 3600);
   const m = Math.floor((uptime % 3600) / 60);
   return [
-    `Synapse v${CURRENT_VERSION}`,
+    `Synapse v${currentVersion()}`,
     `Server uptime: ${h ? `${h}h ${m}m` : `${m}m`}, memory: ${Math.round(process.memoryUsage.rss() / 1024 / 1024)} MB`,
     `Active runs (${active.length}): ${active.length ? active.map((r: any) => `"${r.workflow_name}" (${r.status})`).join(', ') : 'none'}`,
     `Recent completed: ${completed.length}, failed: ${failed.length} (last 10 runs)`,
