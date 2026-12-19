@@ -17,7 +17,7 @@ import { auth } from '@/lib/api';
 import { announceRunRestarted, useRunStream } from '@/lib/useRunStream';
 import { GraphView } from '@/canvas/GraphView';
 import { NODE_META } from '@/canvas/meta';
-import { RunHeader, RunPanel, useLiveHtml, useNow, type RunTab } from '@/components/RunPanel';
+import { ApprovalPrompt, RunHeader, RunPanel, useLiveHtml, useNow, type RunTab } from '@/components/RunPanel';
 import { Button, IconButton, Markdown, StatusBadge, TeamPicker, Toggle, TokenPill, toast } from '@/components/ui';
 
 interface SessionDetail extends Omit<SessionSummary, "runs"> {
@@ -764,7 +764,7 @@ function Message({
   runs: RunSummary[];
   onSelectRun: (id: string) => void;
   onRerun: () => void;
-  onApprove: (nodeId: string, ok: boolean) => void;
+  onApprove: (nodeId: string, ok: boolean, reply?: string) => void;
 }) {
   const nav = useNavigate();
   if (m.role === 'user')
@@ -899,7 +899,7 @@ function Message({
   );
 }
 
-function RunCard({ runId, active, state, summary, onSelect, onApprove, onResume, graph, onRedo }: { runId: string; active: boolean; state: RunState | null; summary?: RunSummary; onSelect: () => void; onApprove: (nodeId: string, ok: boolean) => void; onResume: () => void; graph: Graph | null; onRedo: (nodeId: string, guidance?: string) => void }) {
+function RunCard({ runId, active, state, summary, onSelect, onApprove, onResume, graph, onRedo }: { runId: string; active: boolean; state: RunState | null; summary?: RunSummary; onSelect: () => void; onApprove: (nodeId: string, ok: boolean, reply?: string) => void; onResume: () => void; graph: Graph | null; onRedo: (nodeId: string, guidance?: string) => void }) {
   const [guidance, setGuidance] = useState('');
   const [redoOpen, setRedoOpen] = useState(false);
   const status = state?.status || summary?.status || 'running';
@@ -928,16 +928,8 @@ function RunCard({ runId, active, state, summary, onSelect, onApprove, onResume,
         <TokenPill input={tin} output={tout} />
       </div>
       {waiting && active && (
-        <div className="mt-2.5 rounded-lg bg-warn/[0.07] border border-warn/20 p-2.5" onClick={(e) => e.stopPropagation()}>
-          <div className="text-[12px] text-ink-50 mb-2">{waiting[1].question}</div>
-          <div className="flex gap-1.5">
-            <Button size="sm" variant="danger" icon={<X className="size-3" />} onClick={() => onApprove(waiting[0], false)}>
-              Reject
-            </Button>
-            <Button size="sm" variant="accent" icon={<Check className="size-3" />} onClick={() => onApprove(waiting[0], true)}>
-              Approve
-            </Button>
-          </div>
+        <div className="mt-2.5" onClick={(e) => e.stopPropagation()}>
+          <ApprovalPrompt key={waiting[0]} compact question={waiting[1].question || ''} choices={waiting[1].choices} onDecide={(ok, reply) => onApprove(waiting[0], ok, reply)} />
         </div>
       )}
       {(status === 'failed' || status === 'cancelled') && (

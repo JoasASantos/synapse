@@ -379,7 +379,7 @@ export function Stat({ label, value, sub }: { label: string; value: ReactNode; s
 }
 
 /** An approval step waiting for the person: its choices, a typed answer, Approve / Reject. */
-function ApprovalPrompt({ question, choices, onDecide }: { question: string; choices?: string[]; onDecide: (ok: boolean, reply?: string) => void }) {
+export function ApprovalPrompt({ question, choices, onDecide, compact }: { question: string; choices?: string[]; onDecide: (ok: boolean, reply?: string) => void; compact?: boolean }) {
   const [reply, setReply] = useState('');
   const [sent, setSent] = useState(false);
   const decide = (ok: boolean, r = reply) => {
@@ -388,13 +388,13 @@ function ApprovalPrompt({ question, choices, onDecide }: { question: string; cho
     onDecide(ok, r.trim() || undefined);
   };
   return (
-    <div className="mx-3 mt-3 rounded-xl border border-warn/25 bg-warn/[0.06] p-3 space-y-2.5">
+    <div className={clsx('rounded-xl border border-warn/25 bg-warn/[0.06] space-y-2.5', compact ? 'p-2.5' : 'mx-3 mt-3 p-3')}>
       <div className="flex items-start gap-3">
         <Hand className="size-4 text-warn shrink-0 mt-0.5" />
         <div className="text-[13px] text-ink-50 flex-1 whitespace-pre-wrap">{question}</div>
       </div>
       {!!choices?.length && (
-        <div className="flex flex-wrap gap-1.5 pl-7">
+        <div className={clsx('flex flex-wrap gap-1.5', !compact && 'pl-7')}>
           {choices.map((c) => (
             <button key={c} disabled={sent} onClick={() => decide(true, c)} className="rounded-full border border-white/[0.1] bg-white/[0.04] px-3 py-1.5 text-[12.5px] text-ink-100 hover:bg-lav-400/15 hover:border-lav-400/40 disabled:opacity-50">
               {c}
@@ -402,9 +402,9 @@ function ApprovalPrompt({ question, choices, onDecide }: { question: string; cho
           ))}
         </div>
       )}
-      <div className="flex items-center gap-2 pl-7">
+      <div className={clsx('flex items-center gap-2', compact ? 'flex-wrap' : 'pl-7')}>
         <input
-          className="field flex-1 !py-1.5 !text-[12.5px]"
+          className={clsx('field flex-1 !py-1.5 !text-[12.5px]', compact && 'basis-full')}
           value={reply}
           disabled={sent}
           onChange={(e) => setReply(e.target.value)}
