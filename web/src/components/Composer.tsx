@@ -1,3 +1,4 @@
+import { CHAT_COMMANDS } from '@/lib/commands';
 import clsx from 'clsx';
 import { AnimatePresence, motion } from 'motion/react';
 import { ArrowUp, File, FileArchive, FileAudio, FileImage, FileSpreadsheet, FileText, Loader2, Mic, MicOff, Paperclip, Presentation, Radar, Sparkles, X, AlertTriangle, Upload as UploadIcon, AtSign, MessageSquare } from 'lucide-react';
@@ -102,10 +103,10 @@ export function Composer({
   }, [mention, mentions]);
   const refsUsed = picked.filter((r) => value.includes(`@${r.title}`));
 
-  const builtinCommands: Skill[] = useMemo(() => [{
-    id: '__btw', name: 'btw', title: 'Quick status', description: 'Check how things are — runs, server health, extension',
-    instructions: '', tools: [], color: '#7cc7ff', uses: 0, createdAt: 0, updatedAt: 0,
-  }], []);
+  const builtinCommands: Skill[] = useMemo(() => CHAT_COMMANDS.map((c) => ({
+    id: `__${c.name}`, name: c.name, title: c.title, description: c.usage ? `${c.description} · ${c.usage}` : c.description,
+    instructions: '', tools: [], color: c.color, uses: 0, createdAt: 0, updatedAt: 0,
+  })), []);
   const matches = useMemo(() => {
     if (!slash) return [];
     const q = slash.q.toLowerCase();

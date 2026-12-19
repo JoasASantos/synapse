@@ -117,3 +117,57 @@ export const RUN_TOOL_DEF: ToolDef = {
 
 export const formatSandboxResult = (r: SandboxResult) =>
   `${r.timedOut ? 'TIMED OUT' : `exit code ${r.exitCode}`} · ${(r.durationMs / 1000).toFixed(1)}s\n${r.output || '(no output)'}`;
+
+/**
+ * Full machine access (/permissions): run one shell command straight on the host, in `dir`, as the user
+ * Synapse runs as. The process group is killed on timeout or when the run stops.
+ */
+export function runOnHost(o: { dir: string; command: string; timeoutMs?: number; signal?: AbortSignal }): Promise<SandboxResult> {
+  const timeout = Math.min(Math.max(o.timeoutMs || 180_000, 5_000), 3_600_000);
+  const shell = process.env.SHELL && fs.existsSync(process.env.SHELL) ? process.env.SHELL : '/bin/sh';
+  const started = Date.now();
+  return new Promise((resolve) => {
+    const child = spawn(shell, ['-lc', o.command], { cwd: o.dir, env: { ...process.env, CI: '1' }, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+    let out = '';
+    const take = (c: Buffer) => {
+      out += c.toString('utf8');
+      if (out.length > MAX_OUT * 4) out = out.slice(-MAX_OUT * 2);
+    };
+    child.stdout.on('data', take);
+    child.stderr.on('data', take);
+    let timedOut = false;
+    const kill = () => {
+      try { process.kill(-child.pid!, 'SIGTERM'); } catch {}
+      setTimeout(() => { try { process.kill(-child.pid!, 'SIGKILL'); } catch {} }, 3000).unref();
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      kill();
+    }, timeout);
+    o.signal?.addEventListener('abort', kill, { once: true });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      o.signal?.removeEventListener('abort', kill);
+      const text = out.length > MAX_OUT ? `…[${out.length - MAX_OUT} earlier characters cut]\n${out.slice(-MAX_OUT)}` : out;
+      resolve({ exitCode: timedOut ? null : code, output: text.trimEnd(), timedOut, durationMs: Date.now() - started });
+    });
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      resolve({ exitCode: null, output: `Could not start ${shell}: ${e.message}`, timedOut: false, durationMs: Date.now() - started });
+    });
+  });
+}
+
+export const HOST_RUN_TOOL_DEF: ToolDef = {
+  name: 'run_command',
+  description:
+    "Run a shell command directly on the user's machine (full machine access is on for this run). It starts in the folder this run works in; use absolute paths or cd for anything elsewhere. Network, installed programs and every folder are available. Never delete, overwrite or move the user's existing files unless the task asks for it.",
+  parameters: {
+    type: 'object',
+    properties: {
+      command: { type: 'string', description: 'e.g. "ls ~/Projects && git -C ~/Projects/app status"' },
+      timeout_seconds: { type: 'number', description: 'default 180, max 3600' },
+    },
+    required: ['command'],
+  },
+};

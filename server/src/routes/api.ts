@@ -22,7 +22,7 @@ import { attachmentsBlock } from '../uploads.ts';
 import { bundleHtml, runFiles } from '../engine/reducer.ts';
 import { allCliStatus, cliLogin, cliStatus, isCliKind } from '../providers/cli.ts';
 import { getProvider, listProviders, userSettings, mergeModelStatus, markModel, MODEL_UNAVAILABLE, resolveModel } from '../providers/registry.ts';
-import { encrypt, hashPassword, requireAuth, signToken, userIdOf, verifyPassword } from '../security.ts';
+import { encrypt, hashPassword, hostExecAllowed, requireAuth, signToken, userIdOf, verifyPassword } from '../security.ts';
 import { toolCatalog } from '../tools/index.ts';
 import { userToolset } from '../tools/registry.ts';
 import { mcpRoutes, mcpPublic } from './mcp.ts';
@@ -404,6 +404,7 @@ const workflowOut = (w: Record<string, any>, withGraph = true) => {
     name: w.name,
     description: w.description,
     kind: w.kind || 'workflow',
+    access: w.access === 'full' ? 'full' : 'project',
     ...(withGraph ? { graph } : {}),
     stats: { nodes: graph.nodes.length, agents: graph.nodes.filter((n) => n.type === 'agent').length },
     preview: graph.nodes.map((n) => ({ type: n.type, x: n.position.x, y: n.position.y })),
@@ -806,6 +807,7 @@ const sessionOut = (s: Record<string, any>) => ({
   createdAt: s.created_at,
   updatedAt: s.updated_at,
   projectId: s.project_id || null,
+  access: s.access === 'full' ? 'full' : 'project',
   runs: get('SELECT COUNT(*) AS c FROM runs WHERE session_id=?', s.id)!.c,
 });
 
@@ -998,9 +1000,29 @@ api.get('/sessions', (req, res) => res.json(all('SELECT * FROM sessions WHERE us
 api.post('/sessions', wrap((req, res) => {
   const uid = userIdOf(req);
   const sid = newId('ses_');
-  sqlRun('INSERT INTO sessions (id,user_id,title,project_id,created_at,updated_at) VALUES (?,?,?,?,?,?)', sid, uid, String(req.body?.title || 'New session').slice(0, 120), ownProject(uid, req.body?.projectId), now(), now());
+  const access = req.body?.access === 'full' && hostExecAllowed(uid) ? 'full' : 'project';
+  sqlRun('INSERT INTO sessions (id,user_id,title,project_id,access,created_at,updated_at) VALUES (?,?,?,?,?,?,?)', sid, uid, String(req.body?.title || 'New session').slice(0, 120), ownProject(uid, req.body?.projectId), access, now(), now());
   res.json(sessionOut(get('SELECT * FROM sessions WHERE id=?', sid)!));
 }));
+
+// ---- /permissions: how far a chat's (and its workflow's) agents may reach on this machine
+api.get('/permissions', (req, res) => res.json({ canFull: hostExecAllowed(userIdOf(req)) }));
+
+const setAccess = (table: 'sessions' | 'workflows') => wrap((req, res) => {
+  const uid = userIdOf(req);
+  const access = z.object({ access: z.enum(['project', 'full']) }).parse(req.body).access;
+  if (access === 'full' && !hostExecAllowed(uid))
+    return res.status(403).json({ error: 'This account may not run programs on the Synapse host, so full machine access is not available.' });
+  const row = get(`SELECT id${table === 'sessions' ? ', workflow_id' : ''} FROM ${table} WHERE id=? AND user_id=?`, req.params.id, uid);
+  if (!row) return res.status(404).json({ error: 'Not found' });
+  sqlRun(`UPDATE ${table} SET access=? WHERE id=?`, access, row.id);
+  // A chat's setting follows its workflow, so scheduled and webhook runs of it get the same access.
+  if (table === 'sessions' && row.workflow_id) sqlRun('UPDATE workflows SET access=? WHERE id=? AND user_id=?', access, row.workflow_id, uid);
+  console.log(`[permissions] ${table.slice(0, -1)} ${row.id} → ${access}`);
+  res.json({ access });
+});
+api.put('/sessions/:id/access', setAccess('sessions'));
+api.put('/workflows/:id/access', setAccess('workflows'));
 
 api.get('/sessions/:id', (req, res) => {
   const s = get('SELECT * FROM sessions WHERE id=? AND user_id=?', req.params.id, userIdOf(req));

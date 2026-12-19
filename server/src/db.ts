@@ -128,6 +128,9 @@ if (!cols('skills').includes('replacements_json')) db.exec("ALTER TABLE skills A
 if (!cols('providers').includes('options_json')) db.exec("ALTER TABLE providers ADD COLUMN options_json TEXT NOT NULL DEFAULT '{}'");
 if (!cols('runs').includes('resumes')) db.exec('ALTER TABLE runs ADD COLUMN resumes INTEGER NOT NULL DEFAULT 0');
 if (!cols('users').includes('extension_key_enc')) db.exec('ALTER TABLE users ADD COLUMN extension_key_enc TEXT');
+// How far a run's agents may reach: 'project' (confined, the default) or 'full' (the whole host machine).
+if (!cols('sessions').includes('access')) db.exec("ALTER TABLE sessions ADD COLUMN access TEXT NOT NULL DEFAULT 'project'");
+if (!cols('workflows').includes('access')) db.exec("ALTER TABLE workflows ADD COLUMN access TEXT NOT NULL DEFAULT 'project'");
 
 // Runs interrupted by a restart are resumed at startup (see resumeInterruptedRuns) — unless they already
 // were twice, which suggests the run itself takes the server down.

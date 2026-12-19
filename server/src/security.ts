@@ -95,6 +95,21 @@ export function hostExecAllowed(userId: string): boolean {
   }
 }
 
+export type Access = 'project' | 'full';
+
+/**
+ * Whether a run's agents get the whole machine: shell with no sandbox, any folder, network. Set per chat
+ * (/permissions) or per workflow, read fresh every time a run starts or resumes, and only for accounts that may
+ * run programs on the host — revoking host access turns it off for runs already set to full.
+ */
+export function runAccess(userId: string, sessionId?: string | null, workflowId?: string | null): Access {
+  if (!hostExecAllowed(userId)) return 'project';
+  const s = sessionId ? get('SELECT access FROM sessions WHERE id=? AND user_id=?', sessionId, userId) : undefined;
+  if (s?.access === 'full') return 'full';
+  const w = workflowId ? get('SELECT access FROM workflows WHERE id=? AND user_id=?', workflowId, userId) : undefined;
+  return w?.access === 'full' ? 'full' : 'project';
+}
+
 export const isOwner = (userId: string) => get('SELECT id FROM users ORDER BY created_at LIMIT 1')?.id === userId;
 
 export function userIdOf(req: Request): string {

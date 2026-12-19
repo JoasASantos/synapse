@@ -32,6 +32,8 @@ interface BuildExtras {
   allowedTools?: string[];
   /** Claude Code: load ~/.claude user settings and skills. */
   userSettings?: boolean;
+  /** Full machine access: the CLI's own shell and every tool, no sandbox, any folder, network. */
+  full?: boolean;
 }
 
 interface Driver {
@@ -49,11 +51,11 @@ interface Driver {
   models: ModelInfo[];
   listModels?: (bin: string) => Promise<ModelInfo[]>;
   /** Extra environment for headless runs (e.g. to lock down the CLI's own tools). */
-  env?: Record<string, string> | ((native: boolean) => Record<string, string>);
+  env?: Record<string, string> | ((native: boolean, full: boolean) => Record<string, string>);
   /** At most this many headless processes at once (OpenCode's local database can't take parallel writers). */
   maxParallel?: number;
   /** Added to the system prompt: what the CLI's own tools may and may not do here. */
-  note?: string | ((native: boolean) => string);
+  note?: string | ((native: boolean, full: boolean) => string);
   auth?: (bin: string) => Promise<AuthState>;
   login?: string[];
   loginHint: string;
@@ -67,6 +69,14 @@ export interface AuthState {
 
 const m = (id: string, name = id, contextWindow?: number): ModelInfo => ({ id, name, contextWindow });
 const DEFAULT = m('default', 'CLI default');
+
+/** CLIs Synapse knows how to unlock for full machine access (/permissions). The others stay as they are. */
+export const FULL_ACCESS_KINDS = new Set(['cli-claude', 'cli-codex', 'cli-gemini', 'cli-opencode']);
+const FULL_ACCESS_NOTE = [
+  'Full machine access is on for this run: you may use your own shell and tools, read and write any folder and use the network.',
+  'Your current folder is where this run works; use absolute paths for anything elsewhere.',
+  "Do not delete, overwrite or move the user's existing files unless the task asks for it, and never run destructive commands (rm -rf on broad paths, disk or system changes) on your own initiative.",
+].join(' ');
 
 const DRIVERS: Record<string, Driver> = {
   'cli-claude': {
@@ -84,9 +94,11 @@ const DRIVERS: Record<string, Driver> = {
       return {
         args: [
           '-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
-          // Native: --restricted removes Bash & co and keeps edits inside the working folder.
-          ...(x.native ? ['--restricted', '--permission-mode', 'acceptEdits'] : []),
-          '--tools', builtin,
+          // Full access: every built-in tool (Bash included), no permission prompts, the whole disk.
+          ...(x.full
+            ? ['--permission-mode', 'bypassPermissions', '--add-dir', '/']
+            // Native: --restricted removes Bash & co and keeps edits inside the working folder.
+            : [...(x.native ? ['--restricted', '--permission-mode', 'acceptEdits'] : []), '--tools', builtin]),
           '--strict-mcp-config', ...(x.mcpConfig ? ['--mcp-config', x.mcpConfig] : []),
           ...(x.allowedTools?.length ? ['--allowedTools', x.allowedTools.join(',')] : []),
           '--setting-sources', x.userSettings ? 'user' : '', '--no-session-persistence',
@@ -120,11 +132,12 @@ const DRIVERS: Record<string, Driver> = {
   'cli-codex': {
     parser: 'codex',
     nativeFiles: true,
-    build: (model, prompt, _system, { native }) => ({
+    build: (model, prompt, _system, { native, full }) => ({
       args: [
         'exec', '--json', '--skip-git-repo-check',
+        // Full access: no sandbox at all (any folder, network).
         // Native: writes only inside the working folder (no /tmp exceptions), no network.
-        ...(native
+        ...(full ? ['--sandbox', 'danger-full-access'] : native
           ? ['--sandbox', 'workspace-write', '-c', 'sandbox_workspace_write.exclude_slash_tmp=true', '-c', 'sandbox_workspace_write.exclude_tmpdir_env_var=true', '-c', 'sandbox_workspace_write.network_access=false']
           : ['--sandbox', 'read-only']),
         '--color', 'never', ...(model ? ['-m', model] : []), '-',
@@ -150,8 +163,8 @@ const DRIVERS: Record<string, Driver> = {
   },
   'cli-gemini': {
     parser: 'gemini',
-    build: (model, prompt) => ({
-      args: ['-p', 'Respond to the request above.', '-o', 'stream-json', '--approval-mode', 'plan', '--skip-trust', ...(model ? ['-m', model] : [])],
+    build: (model, prompt, _system, { full }) => ({
+      args: ['-p', 'Respond to the request above.', '-o', 'stream-json', '--approval-mode', full ? 'yolo' : 'plan', '--skip-trust', ...(model ? ['-m', model] : [])],
       stdin: prompt,
     }),
     models: [DEFAULT, m('gemini-2.5-pro', 'Gemini 2.5 Pro', 1_048_576), m('gemini-3.5-flash', 'Gemini 3.5 Flash', 1_048_576)],
@@ -194,11 +207,13 @@ const DRIVERS: Record<string, Driver> = {
     build: (model, prompt) => ({ args: ['run', '--format', 'json', '--pure', ...(model ? ['-m', model] : []), prompt] }),
     // Read-only: no shell, no edits, nothing outside its folder. Synapse's own tools are bridged in instead.
     nativeFiles: true,
-    note: (native) =>
-      native
+    note: (native, full) =>
+      full ? '' : native
         ? 'Your shell and web tools are switched off here: do not try them. Read, search and edit files in the current folder only, using relative paths.'
         : 'Your own shell, file-editing and web tools are switched off here: do not try them. You may read and search files in the current folder only, using relative paths.',
-    env: (native) => ({ OPENCODE_CONFIG_CONTENT: JSON.stringify({ permission: { bash: 'deny', edit: native ? 'allow' : 'deny', webfetch: 'deny', external_directory: 'deny' } }) }),
+    env: (native, full) => ({ OPENCODE_CONFIG_CONTENT: JSON.stringify({ permission: full
+      ? { bash: 'allow', edit: 'allow', webfetch: 'allow', external_directory: 'allow' }
+      : { bash: 'deny', edit: native ? 'allow' : 'deny', webfetch: 'deny', external_directory: 'deny' } }) }),
     models: [DEFAULT],
     listModels: async (bin) => {
       const out = await run(bin, ['models'], 30_000);
@@ -505,12 +520,14 @@ async function cliStreamOnce(p: ProviderRecord, o: StreamOptions): Promise<Strea
   if (!argv0) throw new Error(`\`${p.baseUrl}\` is not installed or not on PATH${d.install ? `. Install: ${d.install}` : ''}`);
 
   const native = !!o.nativeFiles && !!d.nativeFiles;
+  const full = !!o.fullAccess && FULL_ACCESS_KINDS.has(p.kind);
   const userSettings = p.kind === 'cli-claude' && !!p.options?.userSettings;
   const mcp = d.nativeMcp && o.mcp ? o.mcp : undefined;
   const note = [
-    typeof d.note === 'function' ? d.note(native) : d.note || '',
+    full ? FULL_ACCESS_NOTE : typeof d.note === 'function' ? d.note(native, false) : d.note || '',
     mcp ? 'MCP tools from the configured servers are available to you directly: call them yourself when they help. Synapse tools named in your instructions (run_media_pipeline, generate_image, web_fetch, ...) are the mcp__synapse__* tools.' : '',
-    userSettings ? 'Your skills from ~/.claude/skills are available through the Skill tool. You cannot run shell commands here: when a skill says to run a script with Bash, use the run_media_pipeline tool instead if it is offered.' : '',
+    userSettings && !full ? 'Your skills from ~/.claude/skills are available through the Skill tool. You cannot run shell commands here: when a skill says to run a script with Bash, use the run_media_pipeline tool instead if it is offered.' : '',
+    userSettings && full ? 'Your skills from ~/.claude/skills are available through the Skill tool, and you can run the scripts they mention yourself.' : '',
   ].filter(Boolean).join('\n');
   const system = [o.system, note, o.tools?.length ? toolProtocol(o.tools) : ''].filter(Boolean).join('\n\n');
   const transcript = renderTranscript(o.messages);
@@ -523,7 +540,7 @@ async function cliStreamOnce(p: ProviderRecord, o: StreamOptions): Promise<Strea
     mcpFile = path.join(MCP_DIR, `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}.json`);
     fs.writeFileSync(mcpFile, JSON.stringify(mcp.config), { mode: 0o600 });
   }
-  const built = d.build(model, prompt, system, { native, mcpConfig: mcpFile, allowedTools: mcp?.allowedTools, userSettings });
+  const built = d.build(model, prompt, system, { native, full, mcpConfig: mcpFile, allowedTools: mcp?.allowedTools, userSettings });
   try {
     return await spawnAndParse(p, o, d, argv0, extra, built, system, prompt);
   } finally {
@@ -533,9 +550,10 @@ async function cliStreamOnce(p: ProviderRecord, o: StreamOptions): Promise<Strea
 
 async function spawnAndParse(p: ProviderRecord, o: StreamOptions, d: Driver, argv0: string, extra: string[], built: Built, system: string, prompt: string): Promise<StreamResult> {
   const native = !!o.nativeFiles && !!d.nativeFiles;
+  const unlocked = !!o.fullAccess && FULL_ACCESS_KINDS.has(p.kind);
 
   const cwd = o.cwd && fs.existsSync(o.cwd) ? o.cwd : WORKDIR;
-  const child = spawn(argv0, [...extra, ...built.args], { cwd, env: { ...childEnv(cwd), ...(typeof d.env === 'function' ? d.env(native) : d.env) }, stdio: ['pipe', 'pipe', 'pipe'] });
+  const child = spawn(argv0, [...extra, ...built.args], { cwd, env: { ...childEnv(cwd), ...(typeof d.env === 'function' ? d.env(native, unlocked) : d.env) }, stdio: ['pipe', 'pipe', 'pipe'] });
   let full = '';
   let shown = 0;
   let usage: Usage | null = null;

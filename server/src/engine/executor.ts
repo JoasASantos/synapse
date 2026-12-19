@@ -4,7 +4,9 @@ import { all, get, id as newId, now, parse, run as sqlRun } from '../db.ts';
 import { estimateTokens, streamChat } from '../providers/llm.ts';
 import { markModel, MODEL_UNAVAILABLE, resolveModel, userSettings } from '../providers/registry.ts';
 import { cliSupportsNativeFiles, cliSupportsNativeMcp, isCliKind } from '../providers/cli.ts';
-import { dockerStatus, formatSandboxResult, RUN_TOOL_DEF, runInSandbox } from './sandbox.ts';
+import { dockerStatus, formatSandboxResult, HOST_RUN_TOOL_DEF, RUN_TOOL_DEF, runInSandbox, runOnHost } from './sandbox.ts';
+import { runAccess } from '../security.ts';
+import { terminalFolder } from '../terminal/terminal.ts';
 import { notifyScheduledRun } from './notify.ts';
 import { stringifyResult, type ToolImpl } from '../tools/index.ts';
 import { userToolset, type Toolset } from '../tools/registry.ts';
@@ -463,8 +465,11 @@ async function execute(runId: string, lr: LiveRun, o: StartRunOptions, resumed =
     userId: o.userId, runId, signal, emit, log, lr, graph, nodes, incoming, edgeActive, defaultModel: o.defaultModel, input: o.input, project, memory: o.memory,
     allowPrivate: userSettings(o.userId).allowPrivateNetwork === true,
     toolset: userToolset(o.userId),
+    // Read fresh on every start and resume: turning it off (or losing host access) applies to the next resume.
+    fullAccess: runAccess(o.userId, o.sessionId, o.workflowId) === 'full',
   };
   if (project) log(`Patching an existing project of ${project.size} files`);
+  if (ctx.fullAccess) log('Full machine access is on: agents can run commands and change files anywhere on this machine', 'warn');
 
   try {
     const ancestors = dependencies(graph);
@@ -604,6 +609,8 @@ interface ExecCtx {
   allowPrivate?: boolean;
   /** Built-in, media and MCP tools available to this run. */
   toolset: Toolset;
+  /** Full machine access (/permissions): host shell, CLIs unsandboxed, any folder. */
+  fullAccess?: boolean;
 }
 
 /** Web pages and third-party (MCP) servers can carry instructions aimed at the agent; label their output as data. */
@@ -839,13 +846,16 @@ async function agentLoop(
   // confined tools in one process, instead of one CLI process per emulated tool call.
   const native = !!ctx.project && isCliKind(provider.kind) && cliSupportsNativeFiles(provider.kind);
   // Project runs can execute commands (tests, builds) in a sandbox container when Docker is available.
-  const canRun = !!ctx.project && !opts.repair && (await dockerStatus()).ok;
+  const canRun = !opts.repair && (ctx.fullAccess || (!!ctx.project && (await dockerStatus()).ok));
+  const runDef = ctx.fullAccess ? HOST_RUN_TOOL_DEF : RUN_TOOL_DEF;
+  // Where full-access work happens when there is no project copy: the folder the run's files are in.
+  const hostDir = ctx.fullAccess && !ctx.project ? terminalFolder(ctx.userId, ctx.runId).dir : undefined;
   // Route third-party MCP tools through the same tracked bridge as built-ins.
   const impls = ctx.toolset.expand(opts.tools);
   let mcp: { config: any; allowedTools: string[] } | undefined;
   const prior = recovery(ctx.lr.state.nodes[n.id].tools, opts.workerId);
   let collectNativeEdits: (() => void) | undefined;
-  const defs: ToolDef[] = [...impls.map((t) => t.def), ...(ctx.project && !native ? [...PROJECT_TOOL_DEFS, ...EDIT_TOOL_DEFS] : []), ...(canRun ? [RUN_TOOL_DEF] : [])];
+  const defs: ToolDef[] = [...impls.map((t) => t.def), ...(ctx.project && !native ? [...PROJECT_TOOL_DEFS, ...EDIT_TOOL_DEFS] : []), ...(canRun ? [runDef] : [])];
   if (native) opts = { ...opts, system: opts.system.replace(PATCH_RULES, NATIVE_PATCH_RULES) };
   const execCall = async (call: { id: string; name: string; args: Record<string, any> }) => {
         const impl = impls.find((t) => t.def.name === call.name);
@@ -863,14 +873,17 @@ async function agentLoop(
         try {
           const projectTool = !!ctx.project && isProjectTool(call.name);
           const editTool = !!ctx.project && isEditTool(call.name);
-          const runTool = canRun && call.name === RUN_TOOL_DEF.name;
+          const runTool = canRun && call.name === runDef.name;
           if (!projectTool && !editTool && !runTool && !impl) throw new Error(`Tool ${call.name} is not enabled for this agent`);
           if ('__invalid_json' in call.args) throw new Error('Arguments were not valid JSON; re-issue the call.');
           let out: string;
           if (runTool) {
             // Its own copy of the project (dependencies installed there persist for the run; nothing flows back).
-            const dir = syncWorkingCopy(ctx.runId, currentProject(ctx), 'exec-' + (opts.workerId || n.id));
-            const r = await runInSandbox({ dir, command: String(call.args.command || ''), runtime: call.args.runtime, timeoutMs: (Number(call.args.timeout_seconds) || 180) * 1000, signal: ctx.signal });
+            const dir = hostDir || syncWorkingCopy(ctx.runId, currentProject(ctx), 'exec-' + (opts.workerId || n.id));
+            const timeoutMs = (Number(call.args.timeout_seconds) || 180) * 1000;
+            const r = ctx.fullAccess
+              ? await runOnHost({ dir, command: String(call.args.command || ''), timeoutMs, signal: ctx.signal })
+              : await runInSandbox({ dir, command: String(call.args.command || ''), runtime: call.args.runtime, timeoutMs, signal: ctx.signal });
             ctx.log(`${label(n)} ran \`${String(call.args.command).slice(0, 80)}\` → ${r.timedOut ? 'timed out' : `exit ${r.exitCode}`}`, r.exitCode === 0 ? 'info' : 'warn', n.id);
             out = formatSandboxResult(r);
             if (r.timedOut || r.exitCode !== 0) throw new Error(out);
@@ -968,8 +981,9 @@ async function agentLoop(
       temperature: opts.temperature,
       maxTokens: Number(n.data?.maxTokens) || undefined,
       signal: ctx.signal,
-      cwd,
+      cwd: cwd || hostDir,
       nativeFiles: native,
+      fullAccess: ctx.fullAccess,
       mcp,
       onDelta: (text) => ctx.emit({ type: 'node:delta', nodeId: n.id, workerId: opts.workerId, text }),
     });

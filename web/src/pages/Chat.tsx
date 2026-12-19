@@ -8,6 +8,8 @@ import { fmtDuration, fmtTokens, timeAgo } from '@/lib/format';
 import { useApp } from '@/lib/store';
 import type { ChatMessage, Graph, ModelRef, Project, RunState, RunSummary, SessionSummary } from '@/lib/types';
 import { SessionSidebar } from '@/components/SessionSidebar';
+import { PermissionsDialog, type Access } from '@/components/PermissionsDialog';
+import { accessArg, CHAT_COMMANDS, parseCommand } from '@/lib/commands';
 import { Composer, KIND_ICON, fmtSize } from '@/components/Composer';
 import { fmtIn, fmtWhen } from '@/components/ScheduleEditor';
 import { auth } from '@/lib/api';
@@ -259,30 +261,100 @@ export function ChatPage() {
   messagesLen.current = messages.length;
   const sendingRef = useRef(false);
 
+  // ---- slash commands handled by Synapse itself (/help, /permissions, /stop, /resume, /new, /btw)
+  const [canFull, setCanFull] = useState(false);
+  useEffect(() => { api.get<{ canFull: boolean }>('/permissions').then((r) => setCanFull(r.canFull)).catch(() => {}); }, []);
+  // Chosen before the chat exists: applied when its first message creates the session.
+  const [pendingAccess, setPendingAccess] = useState<Access>('project');
+  const access: Access = session ? session.access || 'project' : pendingAccess;
+  const [permOpen, setPermOpen] = useState<{ initial?: Access } | null>(null);
+  const say = (content: string, user?: string) => setMessages((m) => [
+    ...m,
+    ...(user ? [{ id: `cmd_q_${Date.now()}`, role: 'user' as const, content: user, meta: {}, createdAt: Date.now() }] : []),
+    { id: `cmd_a_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, role: 'assistant' as const, content, meta: {}, createdAt: Date.now() },
+  ]);
+  const applyAccess = async (next: Access) => {
+    if (session) {
+      const r = await api.put<{ access: Access }>(`/sessions/${session.id}/access`, { access: next });
+      setSession((s) => (s ? { ...s, access: r.access } : s));
+      setSessions((list) => list.map((x) => (x.id === session.id ? { ...x, access: r.access } : x)));
+    } else setPendingAccess(next);
+    const running = live.state && ['running', 'waiting'].includes(live.state.status);
+    say(next === 'full'
+      ? `🔓 **Full machine access is on** for this chat. Agents can run commands with no sandbox, in any folder, with network.${running ? ' The run in progress keeps its current access; it applies from the next run (or resume).' : ''} Use \`/permissions project\` to turn it off.`
+      : `🔒 **Agents stay in the project** again: CLIs run sandboxed and commands run in Docker.${running ? ' The run in progress keeps its current access until it ends or resumes.' : ''}`);
+  };
+  const runCommand = async (content: string): Promise<boolean> => {
+    const cmd = parseCommand(content);
+    if (!cmd) return false;
+    const runId = activeRunId;
+    const status = live.state?.status;
+    try {
+      switch (cmd.name) {
+        case 'help':
+          say(['**Commands**', '', ...CHAT_COMMANDS.map((c) => `- \`${c.usage || '/' + c.name}\` — ${c.description}`), '', `Permissions here: **${access === 'full' ? 'whole machine' : 'project'}**. Type \`/\` to see skills too.`].join('\n'), content);
+          return true;
+        case 'permissions': {
+          const want = cmd.arg ? accessArg(cmd.arg) : null;
+          if (cmd.arg && !want) {
+            say('Use `/permissions project` or `/permissions full`, or just `/permissions` to choose.', content);
+            return true;
+          }
+          if (want === 'project') {
+            if (access === 'project') say('Agents already stay in the project.', content);
+            else await applyAccess('project');
+            return true;
+          }
+          if (want === 'full' && access === 'full') {
+            say('Full machine access is already on for this chat. `/permissions project` turns it off.', content);
+            return true;
+          }
+          setPermOpen({ initial: want || undefined });
+          return true;
+        }
+        case 'stop':
+          if (!runId || !status || !['running', 'waiting'].includes(status)) say('No run is going in this chat.', content);
+          else {
+            await api.post(`/runs/${runId}/cancel`, {});
+            say('⏹ Stopping the run — finished steps are kept. `/resume` continues it.', content);
+          }
+          return true;
+        case 'resume':
+          if (!runId) say('There is no run in this chat to resume.', content);
+          else if (status && ['running', 'waiting'].includes(status)) say('The run is still going.', content);
+          else {
+            await resumeRun(runId);
+            say('▶ Resuming the run — finished steps are kept.', content);
+          }
+          return true;
+        case 'new':
+          setPendingAccess('project');
+          nav('/chat');
+          return true;
+        case 'btw': {
+          setMessages((m) => [...m, { id: `btw_q_${Date.now()}`, role: 'user', content, meta: {}, createdAt: Date.now() }]);
+          const r = await api.post<{ answer: string | null; context: string }>('/btw', { question: cmd.arg });
+          say(r.answer || r.context);
+          return true;
+        }
+      }
+    } catch (e: any) {
+      say(`⚠️ ${e.message}`);
+      return true;
+    }
+    return false;
+  };
+
   const send = async (text?: string, attachments: string[] = [], refs: string[] = []) => {
     const content = (text ?? input).trim();
     if (!content) return;
     setInput('');
 
-    if (/^\/btw\b/i.test(content)) {
-      const question = content.replace(/^\/btw\s*/i, '').trim();
-      const userMsg: ChatMessage = { id: `btw_q_${Date.now()}`, role: 'user', content, meta: {}, createdAt: Date.now() };
-      setMessages((m) => [...m, userMsg]);
-      try {
-        const r = await api.post<{ answer: string | null; context: string }>('/btw', { question });
-        const text = r.answer || r.context;
-        const reply: ChatMessage = { id: `btw_a_${Date.now()}`, role: 'assistant', content: text, meta: {}, createdAt: Date.now() };
-        setMessages((m) => [...m, reply]);
-      } catch (e: any) {
-        const reply: ChatMessage = { id: `btw_e_${Date.now()}`, role: 'assistant', content: `Could not fetch status: ${e.message}`, meta: {}, createdAt: Date.now() };
-        setMessages((m) => [...m, reply]);
-      }
-      return;
-    }
+    if (await runCommand(content)) return;
     let sid = session?.id;
     try {
       if (!sid) {
-        const s = await api.post<SessionSummary>('/sessions', { title: content.slice(0, 60), projectId: newProjectId });
+        const s = await api.post<SessionSummary>('/sessions', { title: content.slice(0, 60), projectId: newProjectId, access: pendingAccess });
         sid = s.id;
         skipLoad.current = s.id;
         setSession({ ...s, messages: [], runs: [] });
@@ -436,13 +508,23 @@ export function ChatPage() {
               ))}
             </div>
           )}
+          {access === 'full' && (
+            <button
+              onClick={() => setPermOpen({})}
+              title="Agents in this chat can use the whole machine. Click to change (/permissions)."
+              className="mb-2 inline-flex items-center gap-1.5 rounded-full border border-red-400/40 bg-red-500/10 px-2.5 py-1 text-[11px] font-medium text-red-200 hover:bg-red-500/20"
+            >
+              <span className="size-1.5 rounded-full bg-red-400" /> Full machine access
+            </button>
+          )}
+          <PermissionsDialog open={!!permOpen} current={access} initial={permOpen?.initial} canFull={canFull} onClose={() => setPermOpen(null)} onSave={applyAccess} />
           <Composer
             value={input}
             onChange={setInput}
             busy={false}
             onSend={(text, ids, refs) => send(text, ids, refs)}
             mentions={mentionable}
-            placeholder={latestWorkflow ? 'Ask for changes, or describe a new workflow…  (/ skills · @ files or chats)' : 'Describe what your agents should do…  (/ skills · @ files or chats · drop files)'}
+            placeholder={latestWorkflow ? 'Ask for changes, or describe a new workflow…  (/ commands & skills · @ files or chats)' : 'Describe what your agents should do…  (/ commands & skills · @ files or chats · drop files)'}
             left={
               <>
                 <div className="min-w-0 flex-1 flex items-center @max-[375px]:order-first @max-[375px]:flex-none @max-[375px]:w-full [&>div]:max-w-full">

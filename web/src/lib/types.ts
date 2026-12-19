@@ -189,6 +189,8 @@ export interface SessionSummary {
   updatedAt: number;
   runs: number;
   projectId?: string | null;
+  /** How far this chat's agents may reach: confined to the project, or the whole machine (/permissions). */
+  access?: 'project' | 'full';
 }
 
 export interface Project {
